@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=driveway
+Comment=Sincronizador bidirecional de Google Drive
+Comment[en]=Bidirectional Google Drive synchronizer
+Exec=/usr/bin/driveway ui
+Icon=driveway
+Terminal=false
+Categories=Network;FileTransfer;
+StartupNotify=true

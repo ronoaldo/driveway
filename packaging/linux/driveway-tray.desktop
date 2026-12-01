@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=driveway (Bandeja)
+Comment=Indicador na bandeja do sistema para o driveway
+Comment[en]=System tray indicator for driveway
+Exec=/usr/bin/driveway tray
+Icon=driveway
+Terminal=false
+X-KDE-autostart-after=panel
+OnlyShowIn=KDE;GNOME;XFCE;LXQt;MATE;Cinnamon;

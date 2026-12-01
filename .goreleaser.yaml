@@ -1,0 +1,64 @@
+version: 2
+
+project_name: driveway
+
+builds:
+  - id: driveway
+    main: ./cmd/driveway
+    binary: driveway
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.ShortCommit}} -X main.buildDate={{.Date}}
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    files:
+      - README.md
+      - docs/setup-oauth.md
+      - packaging/linux/*
+
+checksum:
+  name_template: 'checksums.txt'
+
+nfpms:
+  - id: driveway-deb
+    package_name: driveway
+    ids:
+      - driveway
+    formats:
+      - deb
+    homepage: https://github.com/ronoaldo/driveway
+    maintainer: Ronoaldo Pereira <ronoaldo@users.noreply.github.com>
+    description: |-
+      driveway — Sincronizador bidirecional de Google Drive para Linux em Go puro (sem CGO/GTK).
+      driveway is a lightweight bidirectional Google Drive sync daemon, system tray and local web UI for Linux.
+    section: utils
+    priority: optional
+    license: MIT
+    contents:
+      - src: packaging/linux/driveway.desktop
+        dst: /usr/share/applications/driveway.desktop
+        file_info:
+          mode: 0644
+      - src: packaging/linux/driveway-tray.desktop
+        dst: /etc/xdg/autostart/driveway-tray.desktop
+        file_info:
+          mode: 0644
+      - src: packaging/linux/driveway.svg
+        dst: /usr/share/icons/hicolor/scalable/apps/driveway.svg
+        file_info:
+          mode: 0644
+      - src: packaging/linux/drivewayd.service
+        dst: /usr/lib/systemd/user/drivewayd.service
+        file_info:
+          mode: 0644

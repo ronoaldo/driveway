@@ -1,0 +1,5 @@
+# Padrões ignorados personalizados para testes
+*.bak
+*.cache
+rascunhos/
+secret-*.tmp

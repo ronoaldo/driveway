@@ -1,0 +1,14 @@
+[Unit]
+Description=driveway Daemon - Sincronizador bidirecional de Google Drive
+Documentation=https://github.com/ronoaldo/driveway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/driveway daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

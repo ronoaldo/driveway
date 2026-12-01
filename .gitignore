@@ -1,0 +1,19 @@
+# Build artifacts
+bin/
+dist/
+
+# Vendored dependencies (generated locally via `go mod vendor` if needed)
+vendor/
+
+# Local secrets & runtime files
+credentials.json
+token.json
+*.db
+*.db-wal
+*.db-shm
+*.sock
+
+# OS / editor noise
+.DS_Store
+*.swp
+*~

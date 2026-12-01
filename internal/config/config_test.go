@@ -1,0 +1,433 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+
+	"github.com/ronoaldo/driveway/internal/model"
+)
+
+func TestResolvePaths_WithXDGEnv(t *testing.T) {
+	base := t.TempDir()
+	cfgHome := filepath.Join(base, "cfg")
+	dataHome := filepath.Join(base, "data")
+	runDir := filepath.Join(base, "run")
+
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+
+	paths, err := ResolvePaths()
+	if err != nil {
+		t.Fatalf("ResolvePaths() error = %v", err)
+	}
+
+	wantConfigDir := filepath.Join(cfgHome, "driveway")
+	wantDataDir := filepath.Join(dataHome, "driveway")
+	wantRuntimeDir := runDir
+
+	if paths.ConfigDir != wantConfigDir {
+		t.Errorf("ConfigDir = %q, want %q", paths.ConfigDir, wantConfigDir)
+	}
+	if paths.DataDir != wantDataDir {
+		t.Errorf("DataDir = %q, want %q", paths.DataDir, wantDataDir)
+	}
+	if paths.RuntimeDir != wantRuntimeDir {
+		t.Errorf("RuntimeDir = %q, want %q", paths.RuntimeDir, wantRuntimeDir)
+	}
+	if paths.ConfigFile != filepath.Join(wantConfigDir, "config.json") {
+		t.Errorf("ConfigFile = %q, want %q", paths.ConfigFile, filepath.Join(wantConfigDir, "config.json"))
+	}
+	if paths.TokenFile != filepath.Join(wantConfigDir, "token.json") {
+		t.Errorf("TokenFile = %q, want %q", paths.TokenFile, filepath.Join(wantConfigDir, "token.json"))
+	}
+	if paths.CredentialsFile != filepath.Join(wantConfigDir, "credentials.json") {
+		t.Errorf("CredentialsFile = %q, want %q", paths.CredentialsFile, filepath.Join(wantConfigDir, "credentials.json"))
+	}
+	if paths.DBFile != filepath.Join(wantDataDir, "state.db") {
+		t.Errorf("DBFile = %q, want %q", paths.DBFile, filepath.Join(wantDataDir, "state.db"))
+	}
+	if paths.SocketFile != filepath.Join(wantRuntimeDir, "driveway.sock") {
+		t.Errorf("SocketFile = %q, want %q", paths.SocketFile, filepath.Join(wantRuntimeDir, "driveway.sock"))
+	}
+}
+
+func TestResolvePaths_Fallbacks(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "relative/path/ignored")
+	t.Setenv("XDG_RUNTIME_DIR", "")
+
+	paths, err := ResolvePaths()
+	if err != nil {
+		t.Fatalf("ResolvePaths() error = %v", err)
+	}
+
+	wantConfigDir := filepath.Join(home, ".config", "driveway")
+	wantDataDir := filepath.Join(home, ".local", "share", "driveway")
+	wantRuntimeDir := "/tmp"
+	wantSocketFile := filepath.Join("/tmp", fmt.Sprintf("driveway-%d.sock", os.Getuid()))
+
+	if paths.ConfigDir != wantConfigDir {
+		t.Errorf("ConfigDir = %q, want %q", paths.ConfigDir, wantConfigDir)
+	}
+	if paths.DataDir != wantDataDir {
+		t.Errorf("DataDir = %q, want %q", paths.DataDir, wantDataDir)
+	}
+	if paths.RuntimeDir != wantRuntimeDir {
+		t.Errorf("RuntimeDir = %q, want %q", paths.RuntimeDir, wantRuntimeDir)
+	}
+	if paths.SocketFile != wantSocketFile {
+		t.Errorf("SocketFile = %q, want %q", paths.SocketFile, wantSocketFile)
+	}
+}
+
+func TestDefaultConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	cfg := DefaultConfig()
+	if err := Validate(cfg); err != nil {
+		t.Fatalf("DefaultConfig() failed validation: %v", err)
+	}
+
+	wantRoot := filepath.Join(home, "Drive")
+	if cfg.LocalRoot != wantRoot {
+		t.Errorf("LocalRoot = %q, want %q", cfg.LocalRoot, wantRoot)
+	}
+	if cfg.PollIntervalSec != 30 {
+		t.Errorf("PollIntervalSec = %d, want 30", cfg.PollIntervalSec)
+	}
+	if cfg.FullScanIntervalMin != 15 {
+		t.Errorf("FullScanIntervalMin = %d, want 15", cfg.FullScanIntervalMin)
+	}
+	if cfg.WorkspaceMode != model.WorkspaceDownloadOnly {
+		t.Errorf("WorkspaceMode = %q, want %q", cfg.WorkspaceMode, model.WorkspaceDownloadOnly)
+	}
+	if cfg.ExportFormat != model.FormatODF {
+		t.Errorf("ExportFormat = %q, want %q", cfg.ExportFormat, model.FormatODF)
+	}
+	if cfg.SyncAllMyDrive {
+		t.Errorf("SyncAllMyDrive = true, want false")
+	}
+	if !cfg.DesktopNotify {
+		t.Errorf("DesktopNotify = false, want true")
+	}
+}
+
+func TestLoad_NonExistentReturnsDefault(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	missing := filepath.Join(home, "nonexistent", "config.json")
+	cfg, err := Load(missing)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	want := DefaultConfig()
+	if !reflect.DeepEqual(cfg, want) {
+		t.Errorf("Load() = %+v, want %+v", cfg, want)
+	}
+}
+
+func TestSaveAndLoad_RoundTripAndPermissions(t *testing.T) {
+	base := t.TempDir()
+	cfgDir := filepath.Join(base, "nested", "driveway")
+	cfgPath := filepath.Join(cfgDir, "config.json")
+
+	want := model.Config{
+		LocalRoot:           filepath.Join(base, "MyDrive"),
+		CredentialsPath:     filepath.Join(base, "creds.json"),
+		PollIntervalSec:     45,
+		FullScanIntervalMin: 10,
+		WorkspaceMode:       model.WorkspaceBidirectional,
+		ExportFormat:        model.FormatOOXML,
+		SyncAllMyDrive:      true,
+		IgnorePatterns:      []string{"*.log", "node_modules/"},
+		DesktopNotify:       false,
+	}
+
+	if err := Save(cfgPath, want); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+
+	dirInfo, err := os.Stat(cfgDir)
+	if err != nil {
+		t.Fatalf("stat config dir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Errorf("config dir perm = %#o, want 0700", perm)
+	}
+
+	fileInfo, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatalf("stat config file: %v", err)
+	}
+	if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+		t.Errorf("config file perm = %#o, want 0600", perm)
+	}
+
+	// Ensure no temporary files remain in cfgDir.
+	entries, err := os.ReadDir(cfgDir)
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "config.json" {
+		t.Errorf("unexpected entries in config dir: %v", entries)
+	}
+
+	got, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Load() = %+v, want %+v", got, want)
+	}
+}
+
+func TestLoad_PartialJSONAndBooleans(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	t.Run("omitted desktop_notify keeps default true", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "config.json")
+		content := `{"local_root": "~/MySync", "poll_interval_sec": 0, "workspace_mode": ""}`
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.LocalRoot != filepath.Join(home, "MySync") {
+			t.Errorf("LocalRoot = %q, want %q", cfg.LocalRoot, filepath.Join(home, "MySync"))
+		}
+		if cfg.PollIntervalSec != 30 {
+			t.Errorf("PollIntervalSec = %d, want 30", cfg.PollIntervalSec)
+		}
+		if cfg.FullScanIntervalMin != 15 {
+			t.Errorf("FullScanIntervalMin = %d, want 15", cfg.FullScanIntervalMin)
+		}
+		if cfg.WorkspaceMode != model.WorkspaceDownloadOnly {
+			t.Errorf("WorkspaceMode = %q, want %q", cfg.WorkspaceMode, model.WorkspaceDownloadOnly)
+		}
+		if cfg.ExportFormat != model.FormatODF {
+			t.Errorf("ExportFormat = %q, want %q", cfg.ExportFormat, model.FormatODF)
+		}
+		if !cfg.DesktopNotify {
+			t.Errorf("DesktopNotify = false, want true when omitted")
+		}
+		if cfg.SyncAllMyDrive {
+			t.Errorf("SyncAllMyDrive = true, want false when omitted")
+		}
+	})
+
+	t.Run("explicit desktop_notify false is preserved", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "config.json")
+		content := `{"desktop_notify": false, "sync_all_my_drive": true}`
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.DesktopNotify {
+			t.Errorf("DesktopNotify = true, want false")
+		}
+		if !cfg.SyncAllMyDrive {
+			t.Errorf("SyncAllMyDrive = false, want true")
+		}
+		if cfg.LocalRoot != filepath.Join(home, "Drive") {
+			t.Errorf("LocalRoot = %q, want default %q", cfg.LocalRoot, filepath.Join(home, "Drive"))
+		}
+	})
+
+	t.Run("invalid JSON returns error", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "bad.json")
+		if err := os.WriteFile(p, []byte(`{not valid json`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p); err == nil {
+			t.Fatal("expected error for malformed JSON, got nil")
+		}
+	})
+
+	t.Run("invalid poll interval in file returns error", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "bad_poll.json")
+		if err := os.WriteFile(p, []byte(`{"poll_interval_sec": 2}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p); err == nil {
+			t.Fatal("expected error for poll_interval_sec=2, got nil")
+		}
+	})
+}
+
+func TestValidate(t *testing.T) {
+	base := DefaultConfig()
+
+	tests := []struct {
+		name    string
+		mutate  func(*model.Config)
+		wantErr bool
+	}{
+		{name: "valid default", mutate: func(*model.Config) {}, wantErr: false},
+		{name: "valid shortcut pdf", mutate: func(c *model.Config) {
+			c.WorkspaceMode = model.WorkspaceShortcut
+			c.ExportFormat = model.FormatPDF
+		}, wantErr: false},
+		{name: "valid ignore ooxml", mutate: func(c *model.Config) {
+			c.WorkspaceMode = model.WorkspaceIgnore
+			c.ExportFormat = model.FormatOOXML
+		}, wantErr: false},
+		{name: "empty local root", mutate: func(c *model.Config) { c.LocalRoot = "" }, wantErr: true},
+		{name: "whitespace local root", mutate: func(c *model.Config) { c.LocalRoot = "   " }, wantErr: true},
+		{name: "poll interval too small", mutate: func(c *model.Config) { c.PollIntervalSec = 4 }, wantErr: true},
+		{name: "poll interval negative", mutate: func(c *model.Config) { c.PollIntervalSec = -1 }, wantErr: true},
+		{name: "poll interval boundary 5", mutate: func(c *model.Config) { c.PollIntervalSec = 5 }, wantErr: false},
+		{name: "full scan interval zero", mutate: func(c *model.Config) { c.FullScanIntervalMin = 0 }, wantErr: true},
+		{name: "full scan interval boundary 1", mutate: func(c *model.Config) { c.FullScanIntervalMin = 1 }, wantErr: false},
+		{name: "invalid workspace mode", mutate: func(c *model.Config) { c.WorkspaceMode = "unknown" }, wantErr: true},
+		{name: "invalid export format", mutate: func(c *model.Config) { c.ExportFormat = "rtf" }, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			tc.mutate(&cfg)
+			err := Validate(cfg)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("Validate() error = %v, wantErr = %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestSave_RejectsInvalidConfig(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	cfg := DefaultConfig()
+	cfg.PollIntervalSec = 1
+
+	if err := Save(cfgPath, cfg); err == nil {
+		t.Fatal("Save() expected error for invalid config, got nil")
+	}
+	if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
+		t.Fatalf("expected config file not to be created on validation failure, err = %v", err)
+	}
+}
+
+func TestDefaultIgnorePatterns_ReturnsCopy(t *testing.T) {
+	p1 := DefaultIgnorePatterns()
+	if len(p1) == 0 {
+		t.Fatal("DefaultIgnorePatterns() returned empty slice")
+	}
+	orig := p1[0]
+	p1[0] = "mutated"
+
+	p2 := DefaultIgnorePatterns()
+	if p2[0] != orig {
+		t.Errorf("DefaultIgnorePatterns() was mutated: got %q, want %q", p2[0], orig)
+	}
+}
+
+func TestIgnoreMatcher_SampleDrivewayIgnoreAndDefaults(t *testing.T) {
+	samplePath := filepath.Join("..", "..", "testdata", "ignore", "sample.drivewayignore")
+	m, err := NewIgnoreMatcher([]string{"docs/*.draft", "/root-only.txt", "build/out/"}, samplePath)
+	if err != nil {
+		t.Fatalf("NewIgnoreMatcher() error = %v", err)
+	}
+
+	tests := []struct {
+		relPath string
+		isDir   bool
+		want    bool
+	}{
+		// Built-in default patterns
+		{".~lock.report.odt#", false, true},
+		{"work/.~lock.sheet.ods#", false, true},
+		{"temp.tmp", false, true},
+		{"downloads/movie.part", false, true},
+		{"downloads/file.crdownload", false, true},
+		{"notes/.readme.md.swp", false, true},
+		{"notes/todo.txt~", false, true},
+		{".DS_Store", false, true},
+		{"photos/Thumbs.db", false, true},
+		{".git", true, true},
+		{".git/config", false, true},
+		{"repo/.git", true, true},
+		{"repo/.git/objects/ab/1234", false, true},
+		{".git", false, false}, // directory-only pattern does not match regular file
+		{".driveway.tmp.999", false, true},
+		{"sub/.driveway.tmp.abc", false, true},
+
+		// Patterns from testdata/ignore/sample.drivewayignore
+		{"backup.bak", false, true},
+		{"deep/dir/old.bak", false, true},
+		{"app.cache", false, true},
+		{"rascunhos", true, true},
+		{"rascunhos/ideia.odt", false, true},
+		{"docs/rascunhos", true, true},
+		{"docs/rascunhos/v1/nota.txt", false, true},
+		{"rascunhos", false, false}, // file named "rascunhos" does not match dir pattern "rascunhos/"
+		{"secret-123.tmp", false, true},
+		{"dir/secret-abc.tmp", false, true},
+
+		// Extra relative path & anchored patterns
+		{"docs/plan.draft", false, true},
+		{"other/docs/plan.draft", false, false},
+		{"root-only.txt", false, true},
+		{"nested/root-only.txt", false, false},
+		{"build/out", true, true},
+		{"build/out/app.bin", false, true},
+		{"build/out", false, false},
+		{"x/build/out", true, false},
+
+		// Normalization edge cases
+		{"./rascunhos/a.txt", false, true},
+		{"/backup.bak", false, true},
+		{"", false, false},
+		{".", true, false},
+
+		// Regular non-ignored files
+		{"document.odt", false, false},
+		{"docs/report.pdf", false, false},
+		{"photos/vacation.jpg", false, false},
+		{"projects/app/main.go", false, false},
+	}
+
+	for _, tc := range tests {
+		got := m.Match(tc.relPath, tc.isDir)
+		if got != tc.want {
+			t.Errorf("Match(%q, isDir=%v) = %v, want %v", tc.relPath, tc.isDir, got, tc.want)
+		}
+	}
+}
+
+func TestIgnoreMatcher_MissingFileAndErrors(t *testing.T) {
+	// Missing ignore file should be silently skipped.
+	m, err := NewIgnoreMatcher(nil, filepath.Join(t.TempDir(), "does-not-exist.drivewayignore"))
+	if err != nil {
+		t.Fatalf("NewIgnoreMatcher() unexpected error for missing file: %v", err)
+	}
+	if !m.Match("foo.tmp", false) {
+		t.Error("expected default pattern *.tmp to still match")
+	}
+
+	// Nil matcher should safely return false.
+	var nilMatcher *IgnoreMatcher
+	if nilMatcher.Match("foo.tmp", false) {
+		t.Error("nil IgnoreMatcher.Match() should return false")
+	}
+
+	// Invalid glob pattern should return error.
+	if _, err := NewIgnoreMatcher([]string{"[unclosed"}, ""); err == nil {
+		t.Error("expected error for malformed glob pattern, got nil")
+	}
+}

@@ -1,0 +1,1067 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"github.com/ronoaldo/driveway/internal/autostart"
+	"github.com/ronoaldo/driveway/internal/config"
+	"github.com/ronoaldo/driveway/internal/daemon"
+	"github.com/ronoaldo/driveway/internal/ipc"
+	"github.com/ronoaldo/driveway/internal/model"
+	"github.com/ronoaldo/driveway/internal/tray"
+)
+
+var (
+	version   = "dev"
+	commit    = "none"
+	buildDate = "unknown"
+)
+
+const (
+	ipcRequestTimeout   = 15 * time.Second
+	daemonStartTimeout  = 5 * time.Second
+	daemonPollInterval  = 100 * time.Millisecond
+	pingShortTimeout    = 500 * time.Millisecond
+)
+
+type cliApp struct {
+	stdout      io.Writer
+	stderr      io.Writer
+	openURL     func(string) error
+	spawnDaemon func(socketPath string) error
+}
+
+func defaultCLIApp() *cliApp {
+	return &cliApp{
+		stdout:      os.Stdout,
+		stderr:      os.Stderr,
+		openURL:     openWithXDG,
+		spawnDaemon: spawnDetachedDaemon,
+	}
+}
+
+func main() {
+	app := defaultCLIApp()
+	os.Exit(app.run(context.Background(), os.Args[1:]))
+}
+
+func (a *cliApp) run(ctx context.Context, args []string) int {
+	if len(args) == 0 {
+		if err := a.cmdUI(ctx, "", nil); err != nil {
+			fmt.Fprintf(a.stderr, "Erro: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	// Support optional global --socket flag before the subcommand.
+	var globalSocket string
+	for len(args) > 0 {
+		switch {
+		case args[0] == "-h" || args[0] == "--help" || args[0] == "help":
+			a.printUsage()
+			return 0
+		case args[0] == "--socket" && len(args) >= 2:
+			globalSocket = args[1]
+			args = args[2:]
+		case strings.HasPrefix(args[0], "--socket="):
+			globalSocket = strings.TrimPrefix(args[0], "--socket=")
+			args = args[1:]
+		default:
+			goto dispatch
+		}
+	}
+
+dispatch:
+	if len(args) == 0 {
+		if err := a.cmdUI(ctx, globalSocket, nil); err != nil {
+			fmt.Fprintf(a.stderr, "Erro: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	sub := args[0]
+	rest := args[1:]
+
+	var err error
+	switch sub {
+	case "daemon":
+		err = a.cmdDaemon(ctx, globalSocket, rest)
+	case "tray":
+		err = a.cmdTray(ctx, globalSocket, rest)
+	case "ui":
+		err = a.cmdUI(ctx, globalSocket, rest)
+	case "status":
+		err = a.cmdStatus(ctx, globalSocket, rest)
+	case "sync":
+		err = a.cmdSync(ctx, globalSocket, rest)
+	case "pause":
+		err = a.cmdPause(ctx, globalSocket, rest)
+	case "resume":
+		err = a.cmdResume(ctx, globalSocket, rest)
+	case "auth":
+		err = a.cmdAuth(ctx, globalSocket, rest)
+	case "folders":
+		err = a.cmdFolders(ctx, globalSocket, rest)
+	case "config":
+		err = a.cmdConfig(ctx, globalSocket, rest)
+	case "autostart":
+		err = a.cmdAutostart(ctx, globalSocket, rest)
+	case "shutdown":
+		err = a.cmdShutdown(ctx, globalSocket, rest)
+	case "version", "--version", "-v":
+		a.cmdVersion()
+		return 0
+	default:
+		fmt.Fprintf(a.stderr, "Comando desconhecido: %q\n\n", sub)
+		a.printUsage()
+		return 2
+	}
+
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintf(a.stderr, "Erro: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func (a *cliApp) printUsage() {
+	fmt.Fprintf(a.stdout, `driveway — Sincronizador bidirecional de Google Drive para Linux
+
+Uso:
+  driveway [comando] [opções]
+
+Sem argumentos, abre a interface web local (equivalente a "driveway ui").
+
+Comandos disponíveis:
+  daemon        Executa o daemon de sincronização em segundo plano
+  tray          Inicia o ícone nativo na bandeja do sistema (D-Bus StatusNotifierItem)
+  ui            Abre a interface web local no navegador (inicia o daemon se necessário)
+  status        Exibe o estado atual do daemon e da sincronização
+  sync          Dispara imediatamente um ciclo de sincronização
+  pause         Pausa temporariamente a sincronização automática
+  resume        Retoma a sincronização automática
+  auth          Gerencia credenciais e autenticação OAuth 2.0 (credentials, login, logout, status)
+  folders       Lista e consulta pastas remotas para sincronização seletiva (list, selected)
+  config        Visualiza ou altera configurações (show, set)
+  autostart     Gerencia inicialização automática do usuário (enable, disable, status)
+  shutdown      Encerra o daemon em execução com segurança
+  version       Exibe versão, commit e data de compilação
+
+Use "driveway <comando> --help" para detalhes de cada comando.
+`)
+}
+
+func (a *cliApp) newFlagSet(name string, usage func(io.Writer)) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(a.stderr)
+	if usage != nil {
+		fs.Usage = func() {
+			usage(a.stderr)
+		}
+	}
+	return fs
+}
+
+func resolveSocketPath(override string) (string, error) {
+	if override != "" {
+		return override, nil
+	}
+	paths, err := config.ResolvePaths()
+	if err != nil {
+		return "", fmt.Errorf("não foi possível resolver caminhos XDG: %w", err)
+	}
+	return paths.SocketFile, nil
+}
+
+func (a *cliApp) cmdDaemon(ctx context.Context, globalSocket string, args []string) error {
+	fs := a.newFlagSet("daemon", func(w io.Writer) {
+		fmt.Fprintf(w, "Uso: driveway daemon [--config-dir <dir>] [--socket <caminho>]\n\nExecuta o daemon de sincronização até receber SIGINT ou SIGTERM.\n")
+	})
+	configDir := fs.String("config-dir", "", "Diretório alternativo de configuração")
+	socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var customPaths config.Paths
+	if *configDir != "" {
+		absDir, err := filepath.Abs(*configDir)
+		if err != nil {
+			return fmt.Errorf("diretório de configuração inválido: %w", err)
+		}
+		customPaths.ConfigDir = absDir
+	}
+	if *socketPath != "" {
+		customPaths.SocketFile = *socketPath
+	}
+
+	d, err := daemon.New(daemon.Options{
+		Paths: customPaths,
+	})
+	if err != nil {
+		return err
+	}
+
+	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	logger := log.New(a.stderr, "driveway: ", log.LstdFlags)
+	go func() {
+		select {
+		case <-d.Ready():
+			logger.Printf("daemon iniciado (socket: %s, interface web: %s)", d.SocketPath(), redactWebUIURL(d.WebUIURL()))
+		case <-sigCtx.Done():
+		}
+	}()
+
+	err = d.Start(sigCtx)
+	if errors.Is(err, ipc.ErrAlreadyRunning) {
+		return fmt.Errorf("o daemon já está em execução no socket %s", d.SocketPath())
+	}
+	if err != nil {
+		return err
+	}
+	logger.Printf("daemon encerrado com segurança")
+	return nil
+}
+
+func (a *cliApp) cmdTray(ctx context.Context, globalSocket string, args []string) error {
+	fs := a.newFlagSet("tray", func(w io.Writer) {
+		fmt.Fprintf(w, "Uso: driveway tray [--socket <caminho>]\n\nExecuta o ícone na bandeja do sistema até receber SIGINT ou SIGTERM.\n")
+	})
+	socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	sock, err := resolveSocketPath(*socketPath)
+	if err != nil {
+		return err
+	}
+
+	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	runner := tray.New(tray.Options{
+		SocketPath: sock,
+	})
+	return runner.Run(sigCtx)
+}
+
+func (a *cliApp) cmdUI(ctx context.Context, globalSocket string, args []string) error {
+	fs := a.newFlagSet("ui", func(w io.Writer) {
+		fmt.Fprintf(w, "Uso: driveway ui [--socket <caminho>]\n\nInicia o daemon em segundo plano (se necessário) e abre a interface web local.\n")
+	})
+	socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	sock, err := resolveSocketPath(*socketPath)
+	if err != nil {
+		return err
+	}
+
+	client := ipc.NewClient(sock)
+	defer client.Close()
+
+	pingCtx, pingCancel := context.WithTimeout(ctx, pingShortTimeout)
+	pingErr := client.Ping(pingCtx)
+	pingCancel()
+
+	if pingErr != nil {
+		fmt.Fprintf(a.stdout, "Daemon não está em execução; iniciando em segundo plano...\n")
+		if err := a.spawnDaemon(*socketPath); err != nil {
+			return fmt.Errorf("falha ao iniciar o daemon em segundo plano: %w", err)
+		}
+		if err := waitForDaemon(ctx, client, daemonStartTimeout); err != nil {
+			return fmt.Errorf("daemon não respondeu após %s: %w", daemonStartTimeout, err)
+		}
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
+	defer cancel()
+
+	snap, err := client.Status(reqCtx)
+	if err != nil {
+		return formatIPCError(err)
+	}
+	if snap.WebUIURL == "" {
+		return errors.New("o daemon não informou o endereço da interface web")
+	}
+
+	fmt.Fprintf(a.stdout, "Interface web disponível em: %s\n", snap.WebUIURL)
+	if a.openURL != nil {
+		if err := a.openURL(snap.WebUIURL); err != nil {
+			fmt.Fprintf(a.stderr, "Aviso: não foi possível abrir o navegador automaticamente (%v). Abra o link acima manualmente.\n", err)
+		}
+	}
+	return nil
+}
+
+func (a *cliApp) cmdStatus(ctx context.Context, globalSocket string, args []string) error {
+	fs := a.newFlagSet("status", func(w io.Writer) {
+		fmt.Fprintf(w, "Uso: driveway status [--json] [--socket <caminho>]\n\nExibe o estado atual da sincronização.\n")
+	})
+	asJSON := fs.Bool("json", false, "Exibir saída em formato JSON")
+	socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	client, err := dialClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+
+	reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
+	defer cancel()
+
+	snap, err := client.Status(reqCtx)
+	if err != nil {
+		return formatIPCError(err)
+	}
+
+	if *asJSON {
+		return writeJSON(a.stdout, snap)
+	}
+
+	fmt.Fprintf(a.stdout, "Estado:            %s\n", formatSyncStatePTBR(snap.State))
+	if snap.AccountEmail != "" {
+		fmt.Fprintf(a.stdout, "Conta Google:      %s\n", snap.AccountEmail)
+	} else {
+		fmt.Fprintf(a.stdout, "Conta Google:      (não conectada)\n")
+	}
+	fmt.Fprintf(a.stdout, "Pasta local:       %s\n", snap.LocalRoot)
+	if snap.WebUIURL != "" {
+		fmt.Fprintf(a.stdout, "Interface web:     %s\n", snap.WebUIURL)
+	}
+	fmt.Fprintf(a.stdout, "Início automático: %s\n", boolPTBR(snap.AutostartOn))
+	if snap.CurrentFile != "" {
+		fmt.Fprintf(a.stdout, "Arquivo atual:     %s\n", snap.CurrentFile)
+	}
+	if snap.ProgressTotal > 0 {
+		fmt.Fprintf(a.stdout, "Progresso:         %d/%d\n", snap.ProgressDone, snap.ProgressTotal)
+	}
+	if snap.PendingCount > 0 {
+		fmt.Fprintf(a.stdout, "Pendentes:         %d\n", snap.PendingCount)
+	}
+	if snap.LastSyncAt != nil {
+		fmt.Fprintf(a.stdout, "Última sinc.:      %s\n", snap.LastSyncAt.Local().Format("2006-01-02 15:04:05"))
+	} else {
+		fmt.Fprintf(a.stdout, "Última sinc.:      nunca\n")
+	}
+	if snap.LastError != "" {
+		fmt.Fprintf(a.stdout, "Último erro:       %s\n", snap.LastError)
+	}
+	if len(snap.RecentActivity) > 0 {
+		fmt.Fprintf(a.stdout, "\nAtividades recentes:\n")
+		limit := len(snap.RecentActivity)
+		if limit > 10 {
+			limit = 10
+		}
+		for _, act := range snap.RecentActivity[:limit] {
+			ts := act.Timestamp.Local().Format("15:04:05")
+			if act.Detail != "" {
+				fmt.Fprintf(a.stdout, "  [%s] %-12s %s (%s)\n", ts, act.Action, act.Path, act.Detail)
+			} else {
+				fmt.Fprintf(a.stdout, "  [%s] %-12s %s\n", ts, act.Action, act.Path)
+			}
+		}
+	}
+	return nil
+}
+
+func (a *cliApp) cmdSync(ctx context.Context, globalSocket string, args []string) error {
+	fs := a.newFlagSet("sync", func(w io.Writer) {
+		fmt.Fprintf(w, "Uso: driveway sync [--socket <caminho>]\n\nDispara imediatamente uma sincronização.\n")
+	})
+	socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	client, err := dialClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+
+	reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
+	defer cancel()
+
+	if err := client.SyncNow(reqCtx); err != nil {
+		return formatIPCError(err)
+	}
+	fmt.Fprintf(a.stdout, "Sincronização solicitada com sucesso.\n")
+	return nil
+}
+
+func (a *cliApp) cmdPause(ctx context.Context, globalSocket string, args []string) error {
+	fs := a.newFlagSet("pause", func(w io.Writer) {
+		fmt.Fprintf(w, "Uso: driveway pause [--socket <caminho>]\n\nPausa a sincronização automática.\n")
+	})
+	socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	client, err := dialClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+
+	reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
+	defer cancel()
+
+	if err := client.Pause(reqCtx); err != nil {
+		return formatIPCError(err)
+	}
+	fmt.Fprintf(a.stdout, "Sincronização pausada.\n")
+	return nil
+}
+
+func (a *cliApp) cmdResume(ctx context.Context, globalSocket string, args []string) error {
+	fs := a.newFlagSet("resume", func(w io.Writer) {
+		fmt.Fprintf(w, "Uso: driveway resume [--socket <caminho>]\n\nRetoma a sincronização automática.\n")
+	})
+	socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	client, err := dialClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+
+	reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
+	defer cancel()
+
+	if err := client.Resume(reqCtx); err != nil {
+		return formatIPCError(err)
+	}
+	fmt.Fprintf(a.stdout, "Sincronização retomada.\n")
+	return nil
+}
+
+func (a *cliApp) cmdAuth(ctx context.Context, globalSocket string, args []string) error {
+	usage := func(w io.Writer) {
+		fmt.Fprintf(w, `Uso:
+  driveway auth credentials <caminho> [--socket <caminho>]
+  driveway auth login [--socket <caminho>]
+  driveway auth logout [--socket <caminho>]
+  driveway auth status [--socket <caminho>]
+`)
+	}
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		usage(a.stdout)
+		return nil
+	}
+
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "credentials":
+		fs := a.newFlagSet("auth credentials", usage)
+		socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if fs.NArg() != 1 {
+			usage(a.stderr)
+			return errors.New("informe o caminho do arquivo credentials.json")
+		}
+		credPath := fs.Arg(0)
+		raw, err := os.ReadFile(credPath)
+		if err != nil {
+			return fmt.Errorf("falha ao ler credenciais em %s: %w", credPath, err)
+		}
+
+		client, err := dialClient(*socketPath)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+
+		reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
+		defer cancel()
+
+		if err := client.SaveCredentials(reqCtx, raw); err != nil {
+			return formatIPCError(err)
+		}
+		fmt.Fprintf(a.stdout, "Credenciais OAuth salvas com sucesso.\n")
+		return nil
+
+	case "login":
+		fs := a.newFlagSet("auth login", usage)
+		socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+
+		client, err := dialClient(*socketPath)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+
+		reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
+		defer cancel()
+
+		authURL, err := client.StartAuth(reqCtx)
+		if err != nil {
+			return formatIPCError(err)
+		}
+		fmt.Fprintf(a.stdout, "Abra a URL abaixo no navegador para autorizar sua conta Google:\n%s\n", authURL)
+		if a.openURL != nil {
+			if err := a.openURL(authURL); err != nil {
+				fmt.Fprintf(a.stderr, "Aviso: não foi possível abrir o navegador automaticamente (%v).\n", err)
+			}
+		}
+		return nil
+
+	case "logout":
+		fs := a.newFlagSet("auth logout", usage)
+		socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+
+		client, err := dialClient(*socketPath)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+
+		reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
+		defer cancel()
+
+		if err := client.Logout(reqCtx); err != nil {
+			return formatIPCError(err)
+		}
+		fmt.Fprintf(a.stdout, "Sessão encerrada com sucesso.\n")
+		return nil
+
+	case "status":
+		fs := a.newFlagSet("auth status", usage)
+		socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+
+		client, err := dialClient(*socketPath)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+
+		reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
+		defer cancel()
+
+		snap, err := client.Status(reqCtx)
+		if err != nil {
+			return formatIPCError(err)
+		}
+		if snap.State == model.StateUnauth {
+			fmt.Fprintf(a.stdout, "Não autenticado.\n")
+		} else {
+			fmt.Fprintf(a.stdout, "Autenticado como: %s\n", snap.AccountEmail)
+		}
+		return nil
+
+	default:
+		usage(a.stderr)
+		return fmt.Errorf("subcomando auth desconhecido: %q", sub)
+	}
+}
+
+func (a *cliApp) cmdFolders(ctx context.Context, globalSocket string, args []string) error {
+	usage := func(w io.Writer) {
+		fmt.Fprintf(w, `Uso:
+  driveway folders list [--parent <id>] [--shared] [--json] [--socket <caminho>]
+  driveway folders selected [--json] [--socket <caminho>]
+`)
+	}
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		usage(a.stdout)
+		return nil
+	}
+
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "list":
+		fs := a.newFlagSet("folders list", usage)
+		parentID := fs.String("parent", "", "ID da pasta pai no Google Drive")
+		shared := fs.Bool("shared", false, "Listar pastas compartilhadas comigo")
+		asJSON := fs.Bool("json", false, "Exibir saída em formato JSON")
+		socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+
+		client, err := dialClient(*socketPath)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+
+		reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
+		defer cancel()
+
+		folders, err := client.ListRemoteFolders(reqCtx, *parentID, *shared)
+		if err != nil {
+			return formatIPCError(err)
+		}
+		if *asJSON {
+			return writeJSON(a.stdout, folders)
+		}
+		if len(folders) == 0 {
+			fmt.Fprintf(a.stdout, "Nenhuma pasta encontrada.\n")
+			return nil
+		}
+
+		tw := tabwriter.NewWriter(a.stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintf(tw, "ID\tNOME\tCOMPARTILHADA\tSUBPASTAS\n")
+		for _, f := range folders {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", f.DriveID, f.Name, boolPTBR(f.IsShared), boolPTBR(f.HasKids))
+		}
+		return tw.Flush()
+
+	case "selected":
+		fs := a.newFlagSet("folders selected", usage)
+		asJSON := fs.Bool("json", false, "Exibir saída em formato JSON")
+		socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+
+		client, err := dialClient(*socketPath)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+
+		reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
+		defer cancel()
+
+		folders, err := client.GetSelectedFolders(reqCtx)
+		if err != nil {
+			return formatIPCError(err)
+		}
+		if *asJSON {
+			return writeJSON(a.stdout, folders)
+		}
+		if len(folders) == 0 {
+			fmt.Fprintf(a.stdout, "Nenhuma pasta específica selecionada.\n")
+			return nil
+		}
+
+		tw := tabwriter.NewWriter(a.stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintf(tw, "ID\tNOME\tSUBPASTA LOCAL\tCOMPARTILHADA\n")
+		for _, f := range folders {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", f.DriveID, f.Name, f.LocalSubdir, boolPTBR(f.IsShared))
+		}
+		return tw.Flush()
+
+	default:
+		usage(a.stderr)
+		return fmt.Errorf("subcomando folders desconhecido: %q", sub)
+	}
+}
+
+func (a *cliApp) cmdConfig(ctx context.Context, globalSocket string, args []string) error {
+	usage := func(w io.Writer) {
+		fmt.Fprintf(w, `Uso:
+  driveway config show [--json] [--socket <caminho>]
+  driveway config set [opções]
+
+Opções de "config set":
+  --local-root <dir>              Diretório local de sincronização
+  --workspace-mode <modo>         Modo Google Workspace (bidirectional, download_only, shortcut, ignore)
+  --export-format <formato>       Formato de exportação Workspace (odf, ooxml, pdf)
+  --poll-interval <segundos>      Intervalo de verificação incremental em segundos
+  --full-scan-interval <minutos>  Intervalo de varredura completa em minutos
+  --sync-all-my-drive <bool>      Sincronizar todo o Meu Drive (true/false)
+  --desktop-notify <bool>         Habilitar notificações na área de trabalho (true/false)
+  --socket <caminho>              Caminho do socket Unix IPC
+`)
+	}
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		usage(a.stdout)
+		return nil
+	}
+
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "show":
+		fs := a.newFlagSet("config show", usage)
+		asJSON := fs.Bool("json", false, "Exibir saída em formato JSON")
+		socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+
+		client, err := dialClient(*socketPath)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+
+		reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
+		defer cancel()
+
+		cfg, err := client.GetConfig(reqCtx)
+		if err != nil {
+			return formatIPCError(err)
+		}
+		if *asJSON {
+			return writeJSON(a.stdout, cfg)
+		}
+
+		fmt.Fprintf(a.stdout, "Pasta local:          %s\n", cfg.LocalRoot)
+		fmt.Fprintf(a.stdout, "Credenciais:          %s\n", cfg.CredentialsPath)
+		fmt.Fprintf(a.stdout, "Intervalo polling:    %ds\n", cfg.PollIntervalSec)
+		fmt.Fprintf(a.stdout, "Varredura completa:   %dmin\n", cfg.FullScanIntervalMin)
+		fmt.Fprintf(a.stdout, "Modo Workspace:       %s\n", cfg.WorkspaceMode)
+		fmt.Fprintf(a.stdout, "Formato exportação:   %s\n", cfg.ExportFormat)
+		fmt.Fprintf(a.stdout, "Sinc. todo Meu Drive: %s\n", boolPTBR(cfg.SyncAllMyDrive))
+		fmt.Fprintf(a.stdout, "Notificações desktop: %s\n", boolPTBR(cfg.DesktopNotify))
+		return nil
+
+	case "set":
+		fs := a.newFlagSet("config set", usage)
+		localRoot := fs.String("local-root", "", "Diretório local de sincronização")
+		workspaceMode := fs.String("workspace-mode", "", "Modo Google Workspace (bidirectional, download_only, shortcut, ignore)")
+		exportFormat := fs.String("export-format", "", "Formato de exportação (odf, ooxml, pdf)")
+		pollInterval := fs.Int("poll-interval", 0, "Intervalo de polling em segundos")
+		fullScanInterval := fs.Int("full-scan-interval", 0, "Intervalo de varredura completa em minutos")
+		syncAllMyDrive := fs.Bool("sync-all-my-drive", false, "Sincronizar todo o Meu Drive")
+		desktopNotify := fs.Bool("desktop-notify", false, "Notificações na área de trabalho")
+		socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+
+		visited := make(map[string]bool)
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name != "socket" {
+				visited[f.Name] = true
+			}
+		})
+		if len(visited) == 0 {
+			usage(a.stderr)
+			return errors.New("informe ao menos uma opção de configuração para alterar")
+		}
+
+		client, err := dialClient(*socketPath)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+
+		reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
+		defer cancel()
+
+		cfg, err := client.GetConfig(reqCtx)
+		if err != nil {
+			return formatIPCError(err)
+		}
+
+		if visited["local-root"] {
+			cfg.LocalRoot = *localRoot
+		}
+		if visited["workspace-mode"] {
+			cfg.WorkspaceMode = model.WorkspaceMode(*workspaceMode)
+		}
+		if visited["export-format"] {
+			cfg.ExportFormat = model.ExportFormat(*exportFormat)
+		}
+		if visited["poll-interval"] {
+			cfg.PollIntervalSec = *pollInterval
+		}
+		if visited["full-scan-interval"] {
+			cfg.FullScanIntervalMin = *fullScanInterval
+		}
+		if visited["sync-all-my-drive"] {
+			cfg.SyncAllMyDrive = *syncAllMyDrive
+		}
+		if visited["desktop-notify"] {
+			cfg.DesktopNotify = *desktopNotify
+		}
+
+		updated, err := client.UpdateConfig(reqCtx, cfg)
+		if err != nil {
+			return formatIPCError(err)
+		}
+		fmt.Fprintf(a.stdout, "Configuração atualizada com sucesso.\n")
+		return writeJSON(a.stdout, updated)
+
+	default:
+		usage(a.stderr)
+		return fmt.Errorf("subcomando config desconhecido: %q", sub)
+	}
+}
+
+func (a *cliApp) cmdAutostart(ctx context.Context, globalSocket string, args []string) error {
+	usage := func(w io.Writer) {
+		fmt.Fprintf(w, `Uso:
+  driveway autostart enable [--socket <caminho>]
+  driveway autostart disable [--socket <caminho>]
+  driveway autostart status [--socket <caminho>]
+`)
+	}
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		usage(a.stdout)
+		return nil
+	}
+
+	sub := args[0]
+	rest := args[1:]
+
+	fs := a.newFlagSet("autostart "+sub, usage)
+	socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+	if err := fs.Parse(rest); err != nil {
+		return err
+	}
+
+	// Prefer talking to the running daemon so Web UI and tray stay in sync;
+	// fall back cleanly to local autostart.Manager when the daemon is offline.
+	client, sockErr := dialClient(*socketPath)
+	if sockErr == nil {
+		defer client.Close()
+		pingCtx, pingCancel := context.WithTimeout(ctx, pingShortTimeout)
+		if client.Ping(pingCtx) == nil {
+			pingCancel()
+			reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
+			defer cancel()
+
+			switch sub {
+			case "enable":
+				if err := client.SetAutostart(reqCtx, true); err != nil {
+					return formatIPCError(err)
+				}
+				fmt.Fprintf(a.stdout, "Inicialização automática ativada.\n")
+				return nil
+			case "disable":
+				if err := client.SetAutostart(reqCtx, false); err != nil {
+					return formatIPCError(err)
+				}
+				fmt.Fprintf(a.stdout, "Inicialização automática desativada.\n")
+				return nil
+			case "status":
+				snap, err := client.Status(reqCtx)
+				if err != nil {
+					return formatIPCError(err)
+				}
+				if snap.AutostartOn {
+					fmt.Fprintf(a.stdout, "Inicialização automática: ativada\n")
+				} else {
+					fmt.Fprintf(a.stdout, "Inicialização automática: desativada\n")
+				}
+				return nil
+			default:
+				usage(a.stderr)
+				return fmt.Errorf("subcomando autostart desconhecido: %q", sub)
+			}
+		}
+		pingCancel()
+	}
+
+	mgr, err := autostart.NewManager("")
+	if err != nil {
+		return err
+	}
+	switch sub {
+	case "enable":
+		if err := mgr.Enable(); err != nil {
+			return err
+		}
+		fmt.Fprintf(a.stdout, "Inicialização automática ativada.\n")
+		return nil
+	case "disable":
+		if err := mgr.Disable(); err != nil {
+			return err
+		}
+		fmt.Fprintf(a.stdout, "Inicialização automática desativada.\n")
+		return nil
+	case "status":
+		if mgr.IsEnabled() {
+			fmt.Fprintf(a.stdout, "Inicialização automática: ativada\n")
+		} else {
+			fmt.Fprintf(a.stdout, "Inicialização automática: desativada\n")
+		}
+		return nil
+	default:
+		usage(a.stderr)
+		return fmt.Errorf("subcomando autostart desconhecido: %q", sub)
+	}
+}
+
+func (a *cliApp) cmdShutdown(ctx context.Context, globalSocket string, args []string) error {
+	fs := a.newFlagSet("shutdown", func(w io.Writer) {
+		fmt.Fprintf(w, "Uso: driveway shutdown [--socket <caminho>]\n\nSolicita o encerramento seguro do daemon.\n")
+	})
+	socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	client, err := dialClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+
+	reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
+	defer cancel()
+
+	if err := client.Shutdown(reqCtx); err != nil {
+		return formatIPCError(err)
+	}
+	fmt.Fprintf(a.stdout, "Encerramento do daemon solicitado.\n")
+	return nil
+}
+
+func (a *cliApp) cmdVersion() {
+	fmt.Fprintf(a.stdout, "driveway %s (commit: %s, build: %s)\n", version, commit, buildDate)
+}
+
+func dialClient(socketOverride string) (*ipc.Client, error) {
+	sock, err := resolveSocketPath(socketOverride)
+	if err != nil {
+		return nil, err
+	}
+	return ipc.NewClient(sock), nil
+}
+
+func waitForDaemon(ctx context.Context, client *ipc.Client, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		pingCtx, cancel := context.WithTimeout(ctx, pingShortTimeout)
+		err := client.Ping(pingCtx)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(daemonPollInterval):
+		}
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	return errors.New("tempo limite esgotado aguardando o socket IPC")
+}
+
+func spawnDetachedDaemon(socketPath string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	args := []string{"daemon"}
+	if socketPath != "" {
+		args = append(args, "--socket", socketPath)
+	}
+	cmd := exec.Command(exe, args...)
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
+}
+
+func openWithXDG(target string) error {
+	cmd := exec.Command("xdg-open", target)
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
+}
+
+func writeJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func formatSyncStatePTBR(st model.SyncState) string {
+	switch st {
+	case model.StateIdle:
+		return "Atualizado (idle)"
+	case model.StateSyncing:
+		return "Sincronizando"
+	case model.StatePaused:
+		return "Pausado"
+	case model.StateError:
+		return "Erro"
+	case model.StateUnauth:
+		return "Não autenticado"
+	default:
+		return string(st)
+	}
+}
+
+func boolPTBR(v bool) string {
+	if v {
+		return "Sim"
+	}
+	return "Não"
+}
+
+func formatIPCError(err error) error {
+	var apiErr *ipc.APIError
+	if errors.As(err, &apiErr) {
+		return errors.New(apiErr.Message)
+	}
+	if errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), "no such file") || strings.Contains(err.Error(), "connection refused") {
+		return fmt.Errorf("não foi possível conectar ao daemon (verifique se \"driveway daemon\" está em execução): %w", err)
+	}
+	return err
+}
+
+func redactWebUIURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	return fmt.Sprintf("%s://%s", u.Scheme, u.Host)
+}

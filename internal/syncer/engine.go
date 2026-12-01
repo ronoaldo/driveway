@@ -1,0 +1,705 @@
+package syncer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ronoaldo/driveway/internal/config"
+	"github.com/ronoaldo/driveway/internal/drive"
+	"github.com/ronoaldo/driveway/internal/fsutil"
+	"github.com/ronoaldo/driveway/internal/model"
+	"github.com/ronoaldo/driveway/internal/store"
+)
+
+const (
+	defaultDebounce     = 1500 * time.Millisecond
+	minSuppressTTL      = 200 * time.Millisecond
+	defaultPollSec      = 30
+	defaultFullScanMin  = 15
+	kvStartPageToken    = "start_page_token"
+	kvScopeSignature    = "scope_signature"
+	recentActivityLimit = 25
+)
+
+// ErrUnauthenticated is returned when a Drive operation is attempted before authentication.
+var ErrUnauthenticated = errors.New("syncer: Google Drive client not authenticated")
+
+// Options configures a new Engine instance.
+type Options struct {
+	Config        model.Config
+	Drive         drive.Client
+	Store         *store.Store
+	TrashDataHome string
+	Debounce      time.Duration
+	Now           func() time.Time
+	OnStatus      func(model.StatusSnapshot)
+	OnActivity    func(model.ActivityEntry)
+}
+
+// Engine orchestrates filesystem watching, incremental Drive Changes API polling,
+// periodic full scans, selective folder management, and 3-way reconciliation.
+type Engine struct {
+	store         *store.Store
+	trashDataHome string
+	debounce      time.Duration
+	nowFn         func() time.Time
+	onStatus      func(model.StatusSnapshot)
+	onActivity    func(model.ActivityEntry)
+
+	syncMu sync.Mutex
+
+	mu            sync.Mutex
+	cfg           model.Config
+	drive         drive.Client
+	accountEmail  string
+	state         model.SyncState
+	paused        bool
+	needsFullScan bool
+	scanGen       uint64
+	currentFile   string
+	progressDone  int
+	progressTotal int
+	pendingCount  int
+	lastSyncAt    *time.Time
+	lastError     string
+
+	watcherMu sync.Mutex
+	watcher   *fsutil.Watcher
+
+	syncNowCh       chan struct{}
+	configChangedCh chan struct{}
+}
+
+// NewEngine constructs a new synchronization Engine with the provided options.
+func NewEngine(opts Options) *Engine {
+	debounce := opts.Debounce
+	if debounce <= 0 {
+		debounce = defaultDebounce
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	initState := model.StateIdle
+	if opts.Drive == nil {
+		initState = model.StateUnauth
+	}
+
+	return &Engine{
+		store:           opts.Store,
+		trashDataHome:   opts.TrashDataHome,
+		debounce:        debounce,
+		nowFn:           nowFn,
+		onStatus:        opts.OnStatus,
+		onActivity:      opts.OnActivity,
+		cfg:             cloneConfig(opts.Config),
+		drive:           opts.Drive,
+		state:           initState,
+		needsFullScan:   true,
+		syncNowCh:       make(chan struct{}, 1),
+		configChangedCh: make(chan struct{}, 1),
+	}
+}
+
+// SetDriveClient attaches or clears the authenticated Google Drive client and account email.
+// Passing nil puts the engine into StateUnauth (e.g. on logout).
+func (e *Engine) SetDriveClient(client drive.Client, accountEmail string) {
+	e.mu.Lock()
+	e.drive = client
+	e.accountEmail = accountEmail
+	if client == nil {
+		e.state = model.StateUnauth
+		e.lastError = ""
+		e.currentFile = ""
+		e.progressDone = 0
+		e.progressTotal = 0
+		e.pendingCount = 0
+	} else {
+		e.needsFullScan = true
+		e.scanGen++
+		e.lastError = ""
+		if e.paused {
+			e.state = model.StatePaused
+		} else {
+			e.state = model.StateIdle
+		}
+	}
+	shouldTrigger := client != nil && !e.paused
+	e.mu.Unlock()
+
+	e.emitStatus()
+	if shouldTrigger {
+		e.TriggerSync()
+	}
+}
+
+// UpdateConfig updates the engine's runtime configuration.
+// Changes to LocalRoot, IgnorePatterns, polling intervals, or sync scope/Workspace settings
+// are applied safely to the running watcher and next reconciliation cycle.
+func (e *Engine) UpdateConfig(cfg model.Config) {
+	nextCfg := cloneConfig(cfg)
+
+	e.mu.Lock()
+	prev := e.cfg
+	e.cfg = nextCfg
+	if prev.SyncAllMyDrive != nextCfg.SyncAllMyDrive ||
+		prev.WorkspaceMode != nextCfg.WorkspaceMode ||
+		prev.ExportFormat != nextCfg.ExportFormat ||
+		prev.LocalRoot != nextCfg.LocalRoot ||
+		!slices.Equal(prev.IgnorePatterns, nextCfg.IgnorePatterns) {
+		e.needsFullScan = true
+		e.scanGen++
+	}
+	e.mu.Unlock()
+
+	e.emitStatus()
+	select {
+	case e.configChangedCh <- struct{}{}:
+	default:
+	}
+}
+
+// Start runs the filesystem watcher, incremental polling ticker, periodic full scan ticker,
+// and manual sync trigger handler until ctx is cancelled.
+func (e *Engine) Start(ctx context.Context) error {
+	e.mu.Lock()
+	curCfg := cloneConfig(e.cfg)
+	e.mu.Unlock()
+
+	w, err := e.startWatcher(curCfg)
+	if err != nil {
+		return err
+	}
+	defer e.closeWatcher()
+
+	pollInterval := pollDuration(curCfg.PollIntervalSec)
+	fullScanInterval := fullScanDuration(curCfg.FullScanIntervalMin)
+
+	pollTicker := time.NewTicker(pollInterval)
+	defer pollTicker.Stop()
+
+	fullScanTicker := time.NewTicker(fullScanInterval)
+	defer fullScanTicker.Stop()
+
+	// Run an initial sync pass on startup when authenticated and not paused.
+	_ = e.SyncOnce(ctx)
+
+	watchEvents := w.Events()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+
+		case ev, ok := <-watchEvents:
+			if !ok {
+				watchEvents = nil
+				continue
+			}
+			overflow := ev.Op&fsutil.OpOverflow != 0
+			// Coalesce any additional ready events into a single reconciliation pass.
+		drainLoop:
+			for {
+				select {
+				case nextEv, nextOK := <-watchEvents:
+					if !nextOK {
+						watchEvents = nil
+						break drainLoop
+					}
+					if nextEv.Op&fsutil.OpOverflow != 0 {
+						overflow = true
+					}
+				default:
+					break drainLoop
+				}
+			}
+			if overflow {
+				e.markNeedsFullScan()
+			}
+			_ = e.SyncOnce(ctx)
+
+		case <-e.syncNowCh:
+			_ = e.SyncOnce(ctx)
+
+		case <-pollTicker.C:
+			_ = e.SyncOnce(ctx)
+
+		case <-fullScanTicker.C:
+			e.markNeedsFullScan()
+			_ = e.SyncOnce(ctx)
+
+		case <-e.configChangedCh:
+			e.mu.Lock()
+			newCfg := cloneConfig(e.cfg)
+			e.mu.Unlock()
+
+			newPoll := pollDuration(newCfg.PollIntervalSec)
+			if newPoll != pollInterval {
+				pollInterval = newPoll
+				pollTicker.Reset(pollInterval)
+			}
+			newFull := fullScanDuration(newCfg.FullScanIntervalMin)
+			if newFull != fullScanInterval {
+				fullScanInterval = newFull
+				fullScanTicker.Reset(fullScanInterval)
+			}
+
+			if newCfg.LocalRoot != curCfg.LocalRoot || !slices.Equal(newCfg.IgnorePatterns, curCfg.IgnorePatterns) {
+				e.closeWatcher()
+				nw, err := e.startWatcher(newCfg)
+				if err != nil {
+					e.setError(fmt.Errorf("syncer: restart watcher: %w", err))
+				} else {
+					watchEvents = nw.Events()
+				}
+			}
+			curCfg = newCfg
+			_ = e.SyncOnce(ctx)
+		}
+	}
+}
+
+// SyncOnce performs one serialized incremental (or full, when required) synchronization cycle.
+// Concurrent calls serialize safely via syncMu.
+func (e *Engine) SyncOnce(ctx context.Context) error {
+	e.syncMu.Lock()
+	defer e.syncMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	e.mu.Lock()
+	client := e.drive
+	cfg := cloneConfig(e.cfg)
+	paused := e.paused
+	needFull := e.needsFullScan
+	startGen := e.scanGen
+	email := e.accountEmail
+	if client == nil {
+		e.state = model.StateUnauth
+		e.mu.Unlock()
+		e.emitStatus()
+		return nil
+	}
+	if paused {
+		e.state = model.StatePaused
+		e.mu.Unlock()
+		e.emitStatus()
+		return nil
+	}
+	e.state = model.StateSyncing
+	e.lastError = ""
+	e.currentFile = ""
+	e.progressDone = 0
+	e.progressTotal = 0
+	e.pendingCount = 0
+	e.mu.Unlock()
+
+	e.emitStatus()
+
+	if email == "" {
+		if fetched, err := client.AboutEmail(ctx); err == nil && fetched != "" {
+			e.mu.Lock()
+			if e.accountEmail == "" {
+				e.accountEmail = fetched
+			}
+			e.mu.Unlock()
+		}
+	}
+
+	if err := e.runSyncPass(ctx, client, cfg, needFull); err != nil {
+		if ctx.Err() != nil {
+			e.finishCancelled()
+			return ctx.Err()
+		}
+		e.setError(err)
+		return err
+	}
+
+	now := e.nowFn().UTC()
+	e.mu.Lock()
+	if e.scanGen == startGen {
+		e.needsFullScan = false
+	}
+	e.lastSyncAt = &now
+	e.lastError = ""
+	e.currentFile = ""
+	e.progressDone = 0
+	e.progressTotal = 0
+	e.pendingCount = 0
+	switch {
+	case e.drive == nil:
+		e.state = model.StateUnauth
+	case e.paused:
+		e.state = model.StatePaused
+	default:
+		e.state = model.StateIdle
+	}
+	e.mu.Unlock()
+
+	e.emitStatus()
+	return nil
+}
+
+func (e *Engine) runSyncPass(ctx context.Context, client drive.Client, cfg model.Config, forceFull bool) error {
+	if e.store == nil {
+		return errors.New("syncer: store must not be nil")
+	}
+
+	scopes, err := resolveScopes(ctx, client, e.store, cfg)
+	if err != nil {
+		return err
+	}
+
+	scopeSig := computeScopeSignature(cfg, scopes)
+
+	storedToken, hasToken, err := e.store.GetKV(ctx, kvStartPageToken)
+	if err != nil {
+		return fmt.Errorf("syncer: load start_page_token: %w", err)
+	}
+	storedSig, hasSig, err := e.store.GetKV(ctx, kvScopeSignature)
+	if err != nil {
+		return fmt.Errorf("syncer: load scope_signature: %w", err)
+	}
+
+	fullScan := forceFull || !hasToken || !hasSig || storedSig != scopeSig
+	if !fullScan {
+		// Ensure newly added selected folders without baseline entries always trigger a full scan.
+		for _, sc := range scopes {
+			if sc.LocalSubdir == "" {
+				continue
+			}
+			node, gErr := e.store.GetNodeByDriveID(ctx, sc.DriveID)
+			if gErr != nil {
+				return gErr
+			}
+			if node == nil {
+				fullScan = true
+				break
+			}
+		}
+	}
+
+	var (
+		changes  []drive.Change
+		newToken string
+	)
+	if !hasToken {
+		tok, tokErr := client.GetStartPageToken(ctx)
+		if tokErr != nil {
+			return fmt.Errorf("syncer: get start page token: %w", tokErr)
+		}
+		newToken = tok
+	} else {
+		ch, _, nextStart, chErr := client.ListChanges(ctx, storedToken)
+		if chErr != nil {
+			return fmt.Errorf("syncer: list Drive changes: %w", chErr)
+		}
+		changes = ch
+		if nextStart != "" {
+			newToken = nextStart
+		} else {
+			newToken = storedToken
+		}
+	}
+
+	err = reconcile(ctx, reconcileParams{
+		Client:        client,
+		Store:         e.store,
+		Config:        cfg,
+		Scopes:        scopes,
+		TrashDataHome: e.trashDataHome,
+		Changes:       changes,
+		FullScan:      fullScan,
+		Now:           e.nowFn,
+		Suppress:      e.suppressPath,
+		OnActivity:    e.onActivity,
+		OnProgress:    e.onProgress,
+	})
+	if err != nil {
+		return err
+	}
+
+	if newToken != "" {
+		if err := e.store.SetKV(ctx, kvStartPageToken, newToken); err != nil {
+			return fmt.Errorf("syncer: save start_page_token: %w", err)
+		}
+	}
+	if err := e.store.SetKV(ctx, kvScopeSignature, scopeSig); err != nil {
+		return fmt.Errorf("syncer: save scope_signature: %w", err)
+	}
+	return nil
+}
+
+// Pause suspends synchronization until Resume is called.
+func (e *Engine) Pause() {
+	e.mu.Lock()
+	e.paused = true
+	if e.drive != nil {
+		e.state = model.StatePaused
+	}
+	e.mu.Unlock()
+	e.emitStatus()
+}
+
+// Resume resumes synchronization and triggers a sync pass.
+func (e *Engine) Resume() {
+	e.mu.Lock()
+	e.paused = false
+	if e.drive != nil {
+		e.state = model.StateIdle
+	} else {
+		e.state = model.StateUnauth
+	}
+	shouldTrigger := e.drive != nil
+	e.mu.Unlock()
+
+	e.emitStatus()
+	if shouldTrigger {
+		e.TriggerSync()
+	}
+}
+
+// IsPaused reports whether synchronization is currently paused.
+func (e *Engine) IsPaused() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.paused
+}
+
+// TriggerSync requests an asynchronous synchronization pass (coalesced if already pending).
+func (e *Engine) TriggerSync() {
+	select {
+	case e.syncNowCh <- struct{}{}:
+	default:
+	}
+}
+
+// Status returns a point-in-time snapshot of the engine's status and recent activity.
+func (e *Engine) Status() model.StatusSnapshot {
+	e.mu.Lock()
+	snap := model.StatusSnapshot{
+		State:         e.state,
+		AccountEmail:  e.accountEmail,
+		LocalRoot:     e.cfg.LocalRoot,
+		CurrentFile:   e.currentFile,
+		ProgressDone:  e.progressDone,
+		ProgressTotal: e.progressTotal,
+		PendingCount:  e.pendingCount,
+		LastError:     e.lastError,
+	}
+	if e.lastSyncAt != nil {
+		t := *e.lastSyncAt
+		snap.LastSyncAt = &t
+	}
+	e.mu.Unlock()
+
+	if e.store != nil {
+		if recent, err := e.store.ListRecentActivity(context.Background(), recentActivityLimit); err == nil {
+			snap.RecentActivity = recent
+		}
+	}
+	return snap
+}
+
+// ListRemoteFolders lists remote Drive folders using the engine's active Drive client.
+func (e *Engine) ListRemoteFolders(ctx context.Context, parentID string, shared bool) ([]model.RemoteFolderInfo, error) {
+	e.mu.Lock()
+	client := e.drive
+	e.mu.Unlock()
+
+	return ListRemoteFolders(ctx, client, parentID, shared)
+}
+
+// GetSelectedFolders returns the currently configured selective-sync folders from the store.
+func (e *Engine) GetSelectedFolders(ctx context.Context) ([]model.SelectedFolder, error) {
+	if e.store == nil {
+		return nil, errors.New("syncer: store must not be nil")
+	}
+	return e.store.ListSelectedFolders(ctx)
+}
+
+// SetSelectedFolders updates the selective-sync folder selection, clears baseline nodes
+// for deselected folders, optionally trashes deselected local folders, and triggers a full sync.
+func (e *Engine) SetSelectedFolders(ctx context.Context, folders []model.SelectedFolder, trashUnselected bool) error {
+	e.syncMu.Lock()
+	defer e.syncMu.Unlock()
+
+	e.mu.Lock()
+	localRoot := e.cfg.LocalRoot
+	e.mu.Unlock()
+
+	if err := ApplySelectedFolders(ctx, e.store, localRoot, e.trashDataHome, folders, trashUnselected); err != nil {
+		return err
+	}
+
+	e.markNeedsFullScan()
+	e.TriggerSync()
+	return nil
+}
+
+// --- Internal helpers ---
+
+func (e *Engine) startWatcher(cfg model.Config) (*fsutil.Watcher, error) {
+	if err := os.MkdirAll(cfg.LocalRoot, 0o755); err != nil {
+		return nil, fmt.Errorf("syncer: create local root %q: %w", cfg.LocalRoot, err)
+	}
+	matcher, err := config.NewIgnoreMatcher(cfg.IgnorePatterns, filepath.Join(cfg.LocalRoot, ".drivewayignore"))
+	if err != nil {
+		return nil, fmt.Errorf("syncer: init watcher ignore matcher: %w", err)
+	}
+	w, err := fsutil.NewWatcher(cfg.LocalRoot, e.debounce, matcher.Match)
+	if err != nil {
+		return nil, fmt.Errorf("syncer: start filesystem watcher: %w", err)
+	}
+	e.watcherMu.Lock()
+	e.watcher = w
+	e.watcherMu.Unlock()
+	return w, nil
+}
+
+func (e *Engine) closeWatcher() {
+	e.watcherMu.Lock()
+	w := e.watcher
+	e.watcher = nil
+	e.watcherMu.Unlock()
+	if w != nil {
+		_ = w.Close()
+	}
+}
+
+func (e *Engine) suppressPath(relPath string) {
+	e.watcherMu.Lock()
+	w := e.watcher
+	e.watcherMu.Unlock()
+	if w == nil {
+		return
+	}
+	ttl := e.debounce
+	if ttl < minSuppressTTL {
+		ttl = minSuppressTTL
+	}
+	w.Suppress(relPath, ttl)
+}
+
+func (e *Engine) markNeedsFullScan() {
+	e.mu.Lock()
+	e.needsFullScan = true
+	e.scanGen++
+	e.mu.Unlock()
+}
+
+func (e *Engine) onProgress(currentFile string, done, total int) {
+	e.mu.Lock()
+	e.currentFile = currentFile
+	e.progressDone = done
+	e.progressTotal = total
+	if total >= done {
+		e.pendingCount = total - done
+	} else {
+		e.pendingCount = 0
+	}
+	e.mu.Unlock()
+	e.emitStatus()
+}
+
+func (e *Engine) setError(err error) {
+	msg := err.Error()
+	e.mu.Lock()
+	e.state = model.StateError
+	e.lastError = msg
+	e.currentFile = ""
+	e.progressDone = 0
+	e.progressTotal = 0
+	e.pendingCount = 0
+	e.mu.Unlock()
+
+	if e.store != nil {
+		entry := model.ActivityEntry{
+			Timestamp: e.nowFn().UTC(),
+			Action:    "error",
+			Path:      "",
+			Detail:    msg,
+		}
+		saved, addErr := e.store.AddActivity(context.Background(), entry)
+		if addErr == nil {
+			entry = saved
+		}
+		if e.onActivity != nil {
+			e.onActivity(entry)
+		}
+	}
+	e.emitStatus()
+}
+
+func (e *Engine) finishCancelled() {
+	e.mu.Lock()
+	e.currentFile = ""
+	e.progressDone = 0
+	e.progressTotal = 0
+	e.pendingCount = 0
+	switch {
+	case e.drive == nil:
+		e.state = model.StateUnauth
+	case e.paused:
+		e.state = model.StatePaused
+	default:
+		e.state = model.StateIdle
+	}
+	e.mu.Unlock()
+	e.emitStatus()
+}
+
+func (e *Engine) emitStatus() {
+	if e.onStatus == nil {
+		return
+	}
+	e.onStatus(e.Status())
+}
+
+func pollDuration(sec int) time.Duration {
+	if sec <= 0 {
+		sec = defaultPollSec
+	}
+	return time.Duration(sec) * time.Second
+}
+
+func fullScanDuration(mins int) time.Duration {
+	if mins <= 0 {
+		mins = defaultFullScanMin
+	}
+	return time.Duration(mins) * time.Minute
+}
+
+func cloneConfig(cfg model.Config) model.Config {
+	out := cfg
+	if cfg.IgnorePatterns != nil {
+		out.IgnorePatterns = slices.Clone(cfg.IgnorePatterns)
+	}
+	return out
+}
+
+func computeScopeSignature(cfg model.Config, scopes []syncScope) string {
+	parts := make([]string, 0, len(scopes)+3)
+	parts = append(parts,
+		fmt.Sprintf("all=%t", cfg.SyncAllMyDrive),
+		fmt.Sprintf("wmode=%s", cfg.WorkspaceMode),
+		fmt.Sprintf("wfmt=%s", cfg.ExportFormat),
+	)
+	scopeParts := make([]string, 0, len(scopes))
+	for _, s := range scopes {
+		scopeParts = append(scopeParts, fmt.Sprintf("%s|%s|%s", s.DriveID, s.ShortcutID, s.LocalSubdir))
+	}
+	sort.Strings(scopeParts)
+	parts = append(parts, scopeParts...)
+	return strings.Join(parts, ";")
+}
