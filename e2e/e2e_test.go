@@ -660,12 +660,16 @@ func TestE2E2_BidirectionalIncrementalAndIgnore(t *testing.T) {
 		t.Fatalf("SyncNow for incremental remote changes: %v", err)
 	}
 
-	env.waitFor(8*time.Second, "incremental remote changes applied locally", func() bool {
+	env.waitFor(8*time.Second, "incremental remote changes applied locally and start_page_token advanced", func() bool {
 		b1, err1 := os.ReadFile(env.localPath(env.myDriveRel("remoto_novo.txt")))
 		b2, err2 := os.ReadFile(env.localPath(env.myDriveRel("existente.txt")))
-		return err1 == nil && err2 == nil &&
-			bytes.Equal(b1, remoteAddedData) &&
-			bytes.Equal(b2, remoteEditedData)
+		if err1 != nil || err2 != nil ||
+			!bytes.Equal(b1, remoteAddedData) ||
+			!bytes.Equal(b2, remoteEditedData) {
+			return false
+		}
+		tokenNow, _, err := env.daemon.Store().GetKV(ctx, "start_page_token")
+		return err == nil && tokenNow != tokenBefore
 	})
 
 	env.assertLocalBytes(env.myDriveRel("remoto_novo.txt"), remoteAddedData)
