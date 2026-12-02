@@ -3,9 +3,12 @@ package syncer_test
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -766,6 +769,376 @@ func TestEngineAutomaticOriginMigrationAndSyncRootFilesUpdate(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(localRoot, email, "Drive", "Sub")); !os.IsNotExist(err) {
 		t.Fatalf("expected Sub folder NOT downloaded under SyncRootFiles=true")
 	}
+}
+
+type mockExportControlClient struct {
+	drive.Client
+	exportErr        error
+	exportCalls      atomic.Int32
+	exportLinkBytes  []byte
+	exportLinkErr    error
+	trashCalls       atomic.Int32
+	slowDownloadOnce chan struct{}
+	downloadStarted  chan struct{}
+}
+
+func (c *mockExportControlClient) ExportFile(ctx context.Context, fileID, exportMime string, w io.Writer) error {
+	c.exportCalls.Add(1)
+	if c.exportErr != nil {
+		return c.exportErr
+	}
+	return c.Client.ExportFile(ctx, fileID, exportMime, w)
+}
+
+func (c *mockExportControlClient) ExportFileViaLink(ctx context.Context, fileID, exportMime string, w io.Writer) error {
+	if c.exportLinkErr != nil {
+		return c.exportLinkErr
+	}
+	_, err := w.Write(c.exportLinkBytes)
+	return err
+}
+
+func (c *mockExportControlClient) TrashFile(ctx context.Context, fileID string) error {
+	c.trashCalls.Add(1)
+	return c.Client.TrashFile(ctx, fileID)
+}
+
+func (c *mockExportControlClient) DownloadFile(ctx context.Context, fileID string, w io.Writer) error {
+	if c.slowDownloadOnce != nil {
+		if c.downloadStarted != nil {
+			select {
+			case c.downloadStarted <- struct{}{}:
+			default:
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.slowDownloadOnce:
+		}
+	}
+	return c.Client.DownloadFile(ctx, fileID, w)
+}
+
+func TestIgnoreMatcherRemoteAndBaselineNeverTrashesDirectoryFile(t *testing.T) {
+	srv := fakedrive.NewServer()
+	defer srv.Close()
+	const email = "kde@example.com"
+	srv.SetAccountEmail(email)
+
+	dotDir := srv.AddFile(".directory", "root", "text/plain", []byte("[Desktop Entry]\nIcon=folder\n"))
+	okFile := srv.AddFile("notes.txt", "root", "text/plain", []byte("hello"))
+
+	baseClient := drive.NewHTTPClient(nil,
+		drive.WithBaseURL(srv.URL()+"/drive/v3"),
+		drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+		drive.WithRetryBaseDelay(time.Millisecond),
+	)
+	client := &mockExportControlClient{Client: baseClient}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	localRoot := t.TempDir()
+	eng := syncer.NewEngine(syncer.Options{
+		Config: model.Config{
+			LocalRoot:           localRoot,
+			PollIntervalSec:     30,
+			FullScanIntervalMin: 15,
+			WorkspaceMode:       model.WorkspaceDownloadOnly,
+			ExportFormat:        model.FormatODF,
+			SyncAllMyDrive:      true,
+			SyncRootFiles:       true,
+		},
+		Drive:         client,
+		Store:         st,
+		TrashDataHome: t.TempDir(),
+	})
+	eng.SetDriveClient(client, email)
+
+	ctx := context.Background()
+	if err := eng.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce 1: %v", err)
+	}
+
+	// .directory must NOT be downloaded locally and must NOT enter baseline.
+	if _, err := os.Stat(filepath.Join(localRoot, email, "Drive", ".directory")); !os.IsNotExist(err) {
+		t.Fatalf("expected remote .directory to be ignored locally")
+	}
+	if node, _ := st.GetNodeByDriveID(ctx, dotDir.ID); node != nil {
+		t.Fatalf("expected remote .directory NOT in baseline, got %+v", node)
+	}
+	if data, err := os.ReadFile(filepath.Join(localRoot, email, "Drive", "notes.txt")); err != nil || string(data) != "hello" {
+		t.Fatalf("expected notes.txt synced, err=%v data=%q", err, string(data))
+	}
+
+	// Simulate a legacy baseline entry for .directory (from before this fix):
+	// next sync must clean up the baseline without calling TrashFile on Drive.
+	if err := st.UpsertNode(ctx, model.SyncNode{
+		DriveID:      dotDir.ID,
+		LocalRelPath: email + "/Drive/.directory",
+		Name:         ".directory",
+		MimeType:     "text/plain",
+		RemoteMD5:    dotDir.MD5Checksum,
+		LastSyncedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("UpsertNode(.directory): %v", err)
+	}
+	if err := eng.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce 2: %v", err)
+	}
+	if got := client.trashCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 TrashFile calls for ignored .directory, got %d", got)
+	}
+	if node, _ := st.GetNodeByDriveID(ctx, dotDir.ID); node != nil {
+		t.Fatalf("expected legacy .directory baseline cleaned up")
+	}
+	if got, gErr := baseClient.GetFile(ctx, dotDir.ID); gErr != nil || got == nil || got.Trashed {
+		t.Fatalf("expected remote .directory untouched on Drive, got %+v (err=%v)", got, gErr)
+	}
+	if got, gErr := baseClient.GetFile(ctx, okFile.ID); gErr != nil || got == nil || got.Trashed {
+		t.Fatalf("expected notes.txt untouched, got %+v (err=%v)", got, gErr)
+	}
+}
+
+func TestItemErrorIsolationEndOfQueueAndCooldown(t *testing.T) {
+	srv := fakedrive.NewServer()
+	defer srv.Close()
+	const email = "err@example.com"
+	srv.SetAccountEmail(email)
+
+	// A_big sorts before B_ok; without isolation, B_ok would be starved forever.
+	srv.AddWorkspaceFile("A_big", "root", drive.SlideMime, map[string][]byte{
+		"application/vnd.oasis.opendocument.presentation": []byte("unused"),
+	})
+	srv.AddFile("B_ok.txt", "root", "text/plain", []byte("ok-data"))
+
+	baseClient := drive.NewHTTPClient(nil,
+		drive.WithBaseURL(srv.URL()+"/drive/v3"),
+		drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+		drive.WithRetryBaseDelay(time.Millisecond),
+	)
+	client := &mockExportControlClient{
+		Client: baseClient,
+		exportErr: &drive.APIError{
+			StatusCode: http.StatusForbidden,
+			Message:    "This file is too large to be exported.",
+		},
+		exportLinkErr: errors.New("no export link"),
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 12, 2, 18, 0, 0, 0, time.UTC)
+	localRoot := t.TempDir()
+	eng := syncer.NewEngine(syncer.Options{
+		Config: model.Config{
+			LocalRoot:           localRoot,
+			PollIntervalSec:     30,
+			FullScanIntervalMin: 15,
+			WorkspaceMode:       model.WorkspaceDownloadOnly,
+			ExportFormat:        model.FormatODF,
+			SyncAllMyDrive:      true,
+			SyncRootFiles:       true,
+		},
+		Drive:         client,
+		Store:         st,
+		TrashDataHome: t.TempDir(),
+		Now:           func() time.Time { return now },
+	})
+	eng.SetDriveClient(client, email)
+
+	ctx := context.Background()
+	err = eng.SyncOnce(ctx)
+	if err == nil {
+		t.Fatalf("expected SyncOnce to report item error for A_big")
+	}
+	// End-of-queue retry means ExportFile was attempted twice (initial + end of queue).
+	if got := client.exportCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 export attempts (initial + end-of-queue), got %d", got)
+	}
+	// B_ok.txt MUST still be downloaded despite A_big failing!
+	if data, rErr := os.ReadFile(filepath.Join(localRoot, email, "Drive", "B_ok.txt")); rErr != nil || string(data) != "ok-data" {
+		t.Fatalf("expected B_ok.txt synced despite A_big failure, err=%v data=%q", rErr, string(data))
+	}
+	// Must NOT create .desktop for exportable format.
+	if _, sErr := os.Stat(filepath.Join(localRoot, email, "Drive", "A_big.desktop")); !os.IsNotExist(sErr) {
+		t.Fatalf("expected no .desktop fallback for exportable format")
+	}
+
+	// Next sync within cooldown (10s later): A_big is skipped, C_ok.txt syncs cleanly.
+	now = now.Add(10 * time.Second)
+	srv.AddFile("C_ok.txt", "root", "text/plain", []byte("c-data"))
+	if err := eng.SyncOnce(ctx); err != nil {
+		t.Fatalf("expected SyncOnce 2 to succeed while A_big is in cooldown, got %v", err)
+	}
+	if got := client.exportCalls.Load(); got != 2 {
+		t.Fatalf("expected A_big skipped during cooldown (still 2 calls), got %d", got)
+	}
+	if data, rErr := os.ReadFile(filepath.Join(localRoot, email, "Drive", "C_ok.txt")); rErr != nil || string(data) != "c-data" {
+		t.Fatalf("expected C_ok.txt synced, err=%v data=%q", rErr, string(data))
+	}
+}
+
+func TestExportSizeLimitFallsBackToExportLinks(t *testing.T) {
+	srv := fakedrive.NewServer()
+	defer srv.Close()
+	const email = "links@example.com"
+	srv.SetAccountEmail(email)
+
+	srv.AddWorkspaceFile("Deck", "root", drive.SlideMime, map[string][]byte{
+		"application/vnd.oasis.opendocument.presentation": []byte("unused"),
+	})
+
+	baseClient := drive.NewHTTPClient(nil,
+		drive.WithBaseURL(srv.URL()+"/drive/v3"),
+		drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+		drive.WithRetryBaseDelay(time.Millisecond),
+	)
+	client := &mockExportControlClient{
+		Client: baseClient,
+		exportErr: &drive.APIError{
+			StatusCode: http.StatusForbidden,
+			Message:    "This file is too large to be exported.",
+		},
+		exportLinkBytes: []byte("odp-via-export-links"),
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	localRoot := t.TempDir()
+	eng := syncer.NewEngine(syncer.Options{
+		Config: model.Config{
+			LocalRoot:           localRoot,
+			PollIntervalSec:     30,
+			FullScanIntervalMin: 15,
+			WorkspaceMode:       model.WorkspaceDownloadOnly,
+			ExportFormat:        model.FormatODF,
+			SyncAllMyDrive:      true,
+			SyncRootFiles:       true,
+		},
+		Drive:         client,
+		Store:         st,
+		TrashDataHome: t.TempDir(),
+	})
+	eng.SetDriveClient(client, email)
+
+	if err := eng.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce with exportLinks fallback failed: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(localRoot, email, "Drive", "Deck.odp")); err != nil || string(data) != "odp-via-export-links" {
+		t.Fatalf("expected Deck.odp from exportLinks, err=%v data=%q", err, string(data))
+	}
+}
+
+func TestSetSelectedFoldersAndPausePreemptActiveSync(t *testing.T) {
+	srv := fakedrive.NewServer()
+	defer srv.Close()
+	const email = "preempt@example.com"
+	srv.SetAccountEmail(email)
+
+	sub := srv.AddFolder("Sub", "root")
+	srv.AddFile("slow.bin", "root", "application/octet-stream", []byte("slow"))
+
+	baseClient := drive.NewHTTPClient(nil,
+		drive.WithBaseURL(srv.URL()+"/drive/v3"),
+		drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+		drive.WithRetryBaseDelay(time.Millisecond),
+	)
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	client := &mockExportControlClient{
+		Client:           baseClient,
+		slowDownloadOnce: release,
+		downloadStarted:  started,
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	eng := syncer.NewEngine(syncer.Options{
+		Config: model.Config{
+			LocalRoot:           t.TempDir(),
+			PollIntervalSec:     30,
+			FullScanIntervalMin: 15,
+			WorkspaceMode:       model.WorkspaceDownloadOnly,
+			ExportFormat:        model.FormatODF,
+			SyncAllMyDrive:      true,
+			SyncRootFiles:       true,
+		},
+		Drive:         client,
+		Store:         st,
+		TrashDataHome: t.TempDir(),
+	})
+	eng.SetDriveClient(client, email)
+
+	syncDone := make(chan error, 1)
+	go func() {
+		syncDone <- eng.SyncOnce(context.Background())
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for slow download to start")
+	}
+
+	setDone := make(chan error, 1)
+	go func() {
+		setDone <- eng.SetSelectedFolders(context.Background(), []model.SelectedFolder{
+			{DriveID: sub.ID, Name: sub.Name, Recursive: true},
+		}, false)
+	}()
+
+	select {
+	case err := <-setDone:
+		if err != nil {
+			t.Fatalf("SetSelectedFolders failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("SetSelectedFolders deadlocked/hung waiting on active SyncOnce")
+	}
+
+	select {
+	case <-syncDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("SyncOnce did not exit promptly after preemption")
+	}
+
+	// Pause must also preempt an active sync without hanging.
+	go func() {
+		_ = eng.SyncOnce(context.Background())
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		// If SyncOnce is downloading slow.bin under new scope or skipped, ensure Pause still returns fast.
+	}
+	pauseDone := make(chan struct{})
+	go func() {
+		eng.Pause()
+		close(pauseDone)
+	}()
+	select {
+	case <-pauseDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Pause hung waiting on active SyncOnce")
+	}
+	close(release)
 }
 
 func waitFor(t *testing.T, timeout time.Duration, desc string, cond func() bool) {

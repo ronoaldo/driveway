@@ -13,42 +13,26 @@ const (
 	directoryEntryName = ".directory"
 )
 
-// FolderIconSVG is a KDE Breeze-inspired folder icon with the driveway
-// rounded-hexagon bidirectional sync emblem as a bottom-right overlay.
+// FolderIconSVG is the driveway project logo (KDE Breeze + Go palette rounded
+// hexagon badge with bidirectional sync arrows) used for the local sync root.
 const FolderIconSVG = `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="driveway folder">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="driveway">
   <defs>
-    <linearGradient id="folderBack" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#2980B9"/>
-      <stop offset="100%" stop-color="#1D6FA5"/>
-    </linearGradient>
-    <linearGradient id="folderFront" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#52B6F5"/>
-      <stop offset="100%" stop-color="#2794DF"/>
-    </linearGradient>
-    <linearGradient id="drivewayEmblem" x1="0%" y1="0%" x2="100%" y2="100%">
+    <linearGradient id="drivewayBg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#1D99F3"/>
       <stop offset="100%" stop-color="#00ADD8"/>
     </linearGradient>
   </defs>
 
-  <!-- Folder back tab -->
-  <path d="M12 28C12 23.6 15.6 20 20 20H48L57 30H108C112.4 30 116 33.6 116 38V50H12V28Z" fill="url(#folderBack)"/>
+  <!-- Rounded hexagon badge in KDE Breeze + Go palette -->
+  <path d="M54 15.8Q64 10 74 15.8L100.8 31.2Q110.8 37 110.8 48.5V79.5Q110.8 91 100.8 96.8L74 112.2Q64 118 54 112.2L27.2 96.8Q17.2 91 17.2 79.5V48.5Q17.2 37 27.2 31.2Z" fill="url(#drivewayBg)"/>
 
-  <!-- Folder front body -->
-  <rect x="10" y="38" width="108" height="72" rx="8" fill="url(#folderFront)"/>
-  <path d="M10 46H118" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="2"/>
-
-  <!-- Driveway hexagon emblem overlay (bottom-right) -->
-  <g transform="translate(66 64)">
-    <path d="M24 3.4Q29 0.5 34 3.4L47.4 11.1Q52.4 14 52.4 19.8V35.2Q52.4 41 47.4 43.9L34 51.6Q29 54.5 24 51.6L10.6 43.9Q5.6 41 5.6 35.2V19.8Q5.6 14 10.6 11.1Z" fill="#FFFFFF"/>
-    <path d="M24.6 5.9Q29 3.4 33.4 5.9L45.1 12.7Q49.5 15.2 49.5 20.3V34.7Q49.5 39.8 45.1 42.3L33.4 49.1Q29 51.6 24.6 49.1L12.9 42.3Q8.5 39.8 8.5 34.7V20.3Q8.5 15.2 12.9 12.7Z" fill="url(#drivewayEmblem)"/>
-    <g fill="none" stroke="#FFFFFF" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M18.5 22.5H39"/>
-      <path d="M34 18L39 22.5L34 27"/>
-      <path d="M39.5 33H19"/>
-      <path d="M24 28.5L19 33L24 37.5"/>
-    </g>
+  <!-- Bidirectional sync arrows -->
+  <g fill="none" stroke="#FFFFFF" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M40 48H86"/>
+    <path d="M75 38L86 48L75 58"/>
+    <path d="M88 80H42"/>
+    <path d="M53 70L42 80L53 90"/>
   </g>
 </svg>
 `

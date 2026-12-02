@@ -83,6 +83,22 @@ func IsNotFound(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
 }
 
+// IsExportSizeLimitError reports whether err represents an HTTP 403 export size limit error.
+func IsExportSizeLimitError(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
+		return false
+	}
+	msg := strings.ToLower(apiErr.Message + " " + apiErr.Body)
+	return strings.Contains(msg, "too large to be exported") || strings.Contains(msg, "exportsizelimitexceeded")
+}
+
+// ExportLinkClient is an optional extension of Client that supports exporting
+// large Workspace files via the file metadata's exportLinks URLs.
+type ExportLinkClient interface {
+	ExportFileViaLink(ctx context.Context, fileID, exportMime string, w io.Writer) error
+}
+
 // Client defines the Google Drive API v3 operations required by driveway.
 type Client interface {
 	AboutEmail(ctx context.Context) (string, error)
@@ -376,6 +392,28 @@ func (c *HTTPClient) ExportFile(ctx context.Context, fileID, exportMime string, 
 	}
 	endpoint := c.baseURL + "/files/" + url.PathEscape(fileID) + "/export?" + q.Encode()
 	return c.streamGET(ctx, endpoint, w)
+}
+
+// ExportFileViaLink fetches exportLinks for fileID and streams the exportMime URL into w.
+// This can succeed for Workspace exports exceeding the 10 MB limit of files.export.
+func (c *HTTPClient) ExportFileViaLink(ctx context.Context, fileID, exportMime string, w io.Writer) error {
+	q := url.Values{
+		"fields":            {"exportLinks"},
+		"supportsAllDrives": {"true"},
+	}
+	endpoint := c.baseURL + "/files/" + url.PathEscape(fileID) + "?" + q.Encode()
+
+	var resp struct {
+		ExportLinks map[string]string `json:"exportLinks"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
+		return err
+	}
+	link := strings.TrimSpace(resp.ExportLinks[exportMime])
+	if link == "" {
+		return fmt.Errorf("drive: export link not available for %s", exportMime)
+	}
+	return c.streamGET(ctx, link, w)
 }
 
 func (c *HTTPClient) streamGET(ctx context.Context, endpoint string, w io.Writer) error {

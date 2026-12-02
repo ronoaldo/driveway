@@ -44,6 +44,16 @@ type Options struct {
 	OnActivity    func(model.ActivityEntry)
 }
 
+const (
+	maxItemFailureCooldown = 15 * time.Minute
+)
+
+type itemFailure struct {
+	Attempts  int
+	NextRetry time.Time
+	LastErr   string
+}
+
 // Engine orchestrates filesystem watching, incremental Drive Changes API polling,
 // periodic full scans, selective folder management, and 3-way reconciliation.
 type Engine struct {
@@ -64,6 +74,8 @@ type Engine struct {
 	paused        bool
 	needsFullScan bool
 	scanGen       uint64
+	syncCancel    context.CancelFunc
+	itemFailures  map[string]itemFailure
 	currentFile   string
 	progressDone  int
 	progressTotal int
@@ -154,6 +166,7 @@ func (e *Engine) UpdateConfig(cfg model.Config) {
 	e.mu.Lock()
 	prev := e.cfg
 	e.cfg = nextCfg
+	e.itemFailures = nil
 	if prev.SyncAllMyDrive != nextCfg.SyncAllMyDrive ||
 		prev.SyncRootFiles != nextCfg.SyncRootFiles ||
 		prev.WorkspaceMode != nextCfg.WorkspaceMode ||
@@ -311,12 +324,20 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 	e.progressDone = 0
 	e.progressTotal = 0
 	e.pendingCount = 0
+	passCtx, passCancel := context.WithCancel(ctx)
+	e.syncCancel = passCancel
 	e.mu.Unlock()
+	defer func() {
+		passCancel()
+		e.mu.Lock()
+		e.syncCancel = nil
+		e.mu.Unlock()
+	}()
 
 	e.emitStatus()
 
 	if email == "" {
-		if fetched, err := client.AboutEmail(ctx); err == nil && fetched != "" {
+		if fetched, err := client.AboutEmail(passCtx); err == nil && fetched != "" {
 			e.mu.Lock()
 			if e.accountEmail == "" {
 				e.accountEmail = fetched
@@ -326,26 +347,42 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 		}
 	}
 
-	if err := e.runSyncPass(ctx, client, cfg, email, needFull); err != nil {
+	now := e.nowFn().UTC()
+	skipKeys, retryReady := e.prepareFailureState(now)
+	res, err := e.runSyncPass(passCtx, client, cfg, email, needFull || retryReady, skipKeys)
+	if err != nil {
 		if ctx.Err() != nil {
 			e.finishCancelled()
 			return ctx.Err()
+		}
+		if passCtx.Err() != nil {
+			e.finishCancelled()
+			return passCtx.Err()
 		}
 		e.setError(err)
 		return err
 	}
 
-	now := e.nowFn().UTC()
+	doneAt := e.nowFn().UTC()
+	e.applyPassFailures(doneAt, res)
 	e.mu.Lock()
 	if e.scanGen == startGen {
 		e.needsFullScan = false
 	}
-	e.lastSyncAt = &now
-	e.lastError = ""
+	e.lastSyncAt = &doneAt
 	e.currentFile = ""
 	e.progressDone = 0
 	e.progressTotal = 0
 	e.pendingCount = 0
+	if len(res.ItemErrors) > 0 {
+		lastItemErr := res.ItemErrors[len(res.ItemErrors)-1]
+		e.lastError = fmt.Sprintf("%d item(ns) com erro na sincronização (último: %v)", len(res.ItemErrors), lastItemErr.Err)
+		e.state = model.StateError
+		e.mu.Unlock()
+		e.emitStatus()
+		return res.ItemErrors[0].Err
+	}
+	e.lastError = ""
 	switch {
 	case e.drive == nil:
 		e.state = model.StateUnauth
@@ -360,9 +397,67 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 	return nil
 }
 
-func (e *Engine) runSyncPass(ctx context.Context, client drive.Client, cfg model.Config, accountEmail string, forceFull bool) error {
+func (e *Engine) cancelActiveSync() {
+	e.mu.Lock()
+	cancel := e.syncCancel
+	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (e *Engine) prepareFailureState(now time.Time) (skipKeys map[string]bool, retryReady bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.itemFailures) == 0 {
+		return nil, false
+	}
+	skipKeys = make(map[string]bool)
+	for k, f := range e.itemFailures {
+		if now.Before(f.NextRetry) {
+			skipKeys[k] = true
+		} else {
+			retryReady = true
+		}
+	}
+	return skipKeys, retryReady
+}
+
+func (e *Engine) applyPassFailures(now time.Time, res reconcileResult) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.itemFailures == nil {
+		e.itemFailures = make(map[string]itemFailure)
+	}
+	for _, k := range res.SucceededKeys {
+		delete(e.itemFailures, k)
+	}
+	for _, ie := range res.ItemErrors {
+		prev := e.itemFailures[ie.Key]
+		attempts := prev.Attempts + 1
+		cooldown := failureCooldown(attempts)
+		e.itemFailures[ie.Key] = itemFailure{
+			Attempts:  attempts,
+			NextRetry: now.Add(cooldown),
+			LastErr:   ie.Err.Error(),
+		}
+	}
+}
+
+func failureCooldown(attempts int) time.Duration {
+	switch {
+	case attempts <= 1:
+		return 1 * time.Minute
+	case attempts == 2:
+		return 5 * time.Minute
+	default:
+		return maxItemFailureCooldown
+	}
+}
+
+func (e *Engine) runSyncPass(ctx context.Context, client drive.Client, cfg model.Config, accountEmail string, forceFull bool, skipKeys map[string]bool) (reconcileResult, error) {
 	if e.store == nil {
-		return errors.New("syncer: store must not be nil")
+		return reconcileResult{}, errors.New("syncer: store must not be nil")
 	}
 
 	if accountEmail != "" {
@@ -372,7 +467,7 @@ func (e *Engine) runSyncPass(ctx context.Context, client drive.Client, cfg model
 		}
 		if !e.migratedAccounts[migKey] {
 			if err := MigrateOriginPrefixes(ctx, e.store, cfg.LocalRoot, accountEmail); err != nil {
-				return err
+				return reconcileResult{}, err
 			}
 			e.migratedAccounts[migKey] = true
 		}
@@ -380,18 +475,18 @@ func (e *Engine) runSyncPass(ctx context.Context, client drive.Client, cfg model
 
 	scopes, err := resolveScopes(ctx, client, e.store, cfg, accountEmail)
 	if err != nil {
-		return err
+		return reconcileResult{}, err
 	}
 
 	scopeSig := computeScopeSignature(cfg, scopes)
 
 	storedToken, hasToken, err := e.store.GetKV(ctx, kvStartPageToken)
 	if err != nil {
-		return fmt.Errorf("syncer: load start_page_token: %w", err)
+		return reconcileResult{}, fmt.Errorf("syncer: load start_page_token: %w", err)
 	}
 	storedSig, hasSig, err := e.store.GetKV(ctx, kvScopeSignature)
 	if err != nil {
-		return fmt.Errorf("syncer: load scope_signature: %w", err)
+		return reconcileResult{}, fmt.Errorf("syncer: load scope_signature: %w", err)
 	}
 
 	fullScan := forceFull || !hasToken || !hasSig || storedSig != scopeSig
@@ -403,7 +498,7 @@ func (e *Engine) runSyncPass(ctx context.Context, client drive.Client, cfg model
 			}
 			node, gErr := e.store.GetNodeByDriveID(ctx, sc.DriveID)
 			if gErr != nil {
-				return gErr
+				return reconcileResult{}, gErr
 			}
 			if node == nil {
 				fullScan = true
@@ -419,13 +514,13 @@ func (e *Engine) runSyncPass(ctx context.Context, client drive.Client, cfg model
 	if !hasToken {
 		tok, tokErr := client.GetStartPageToken(ctx)
 		if tokErr != nil {
-			return fmt.Errorf("syncer: get start page token: %w", tokErr)
+			return reconcileResult{}, fmt.Errorf("syncer: get start page token: %w", tokErr)
 		}
 		newToken = tok
 	} else {
 		ch, _, nextStart, chErr := client.ListChanges(ctx, storedToken)
 		if chErr != nil {
-			return fmt.Errorf("syncer: list Drive changes: %w", chErr)
+			return reconcileResult{}, fmt.Errorf("syncer: list Drive changes: %w", chErr)
 		}
 		changes = ch
 		if nextStart != "" {
@@ -435,7 +530,7 @@ func (e *Engine) runSyncPass(ctx context.Context, client drive.Client, cfg model
 		}
 	}
 
-	err = reconcile(ctx, reconcileParams{
+	res, err := reconcileWithResult(ctx, reconcileParams{
 		Client:        client,
 		Store:         e.store,
 		Config:        cfg,
@@ -444,32 +539,37 @@ func (e *Engine) runSyncPass(ctx context.Context, client drive.Client, cfg model
 		TrashDataHome: e.trashDataHome,
 		Changes:       changes,
 		FullScan:      fullScan,
+		SkipKeys:      skipKeys,
 		Now:           e.nowFn,
 		Suppress:      e.suppressPath,
 		OnActivity:    e.onActivity,
 		OnProgress:    e.onProgress,
 	})
 	if err != nil {
-		return err
+		return reconcileResult{}, err
 	}
 
 	if newToken != "" {
 		if err := e.store.SetKV(ctx, kvStartPageToken, newToken); err != nil {
-			return fmt.Errorf("syncer: save start_page_token: %w", err)
+			return reconcileResult{}, fmt.Errorf("syncer: save start_page_token: %w", err)
 		}
 	}
 	if err := e.store.SetKV(ctx, kvScopeSignature, scopeSig); err != nil {
-		return fmt.Errorf("syncer: save scope_signature: %w", err)
+		return reconcileResult{}, fmt.Errorf("syncer: save scope_signature: %w", err)
 	}
-	return nil
+	return res, nil
 }
 
-// Pause suspends synchronization until Resume is called, waiting for any
-// in-flight sync pass to finish so local and remote state are quiescent.
+// Pause suspends synchronization until Resume is called, cancelling any
+// in-flight sync pass so control operations do not block.
 func (e *Engine) Pause() {
 	e.mu.Lock()
 	e.paused = true
+	cancel := e.syncCancel
 	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 
 	e.syncMu.Lock()
 	e.mu.Lock()
@@ -563,6 +663,7 @@ func (e *Engine) GetSelectedFolders(ctx context.Context) ([]model.SelectedFolder
 // when authenticated, clears baseline nodes for deselected folders, optionally trashes deselected
 // local folders, records activity entries, and triggers a full sync.
 func (e *Engine) SetSelectedFolders(ctx context.Context, folders []model.SelectedFolder, trashUnselected bool) error {
+	e.cancelActiveSync()
 	e.syncMu.Lock()
 	defer e.syncMu.Unlock()
 
@@ -570,6 +671,7 @@ func (e *Engine) SetSelectedFolders(ctx context.Context, folders []model.Selecte
 	localRoot := e.cfg.LocalRoot
 	client := e.drive
 	email := e.accountEmail
+	e.itemFailures = nil
 	e.mu.Unlock()
 
 	if client != nil && email == "" {

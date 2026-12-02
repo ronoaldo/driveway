@@ -25,18 +25,24 @@ type gtkWebKitLibs struct {
 	webkitHandle  uintptr
 
 	gtkInitCheck            func(argc *int32, argv *uintptr) int32
-	gtkWindowNew            func(windowType int32) uintptr
-	gtkWindowSetTitle       func(window uintptr, title string)
-	gtkWindowSetDefaultSize func(window uintptr, width, height int32)
-	gtkWindowPresent        func(window uintptr)
-	gtkWidgetSetSizeRequest func(widget uintptr, width, height int32)
-	gtkContainerAdd         func(container uintptr, widget uintptr)
-	gtkWidgetShowAll        func(widget uintptr)
-	gtkMain                 func()
-	gtkMainQuit             func()
+	gtkWindowNew                 func(windowType int32) uintptr
+	gtkWindowSetTitle            func(window uintptr, title string)
+	gtkWindowSetDefaultSize      func(window uintptr, width, height int32)
+	gtkWindowSetDefaultIconName  func(name string)
+	gtkWindowSetIconName         func(window uintptr, name string)
+	gtkWindowSetIconFromFile     func(window uintptr, filename string, err uintptr) int32
+	gtkWindowPresent             func(window uintptr)
+	gtkWidgetSetSizeRequest      func(widget uintptr, width, height int32)
+	gtkContainerAdd              func(container uintptr, widget uintptr)
+	gtkWidgetShowAll             func(widget uintptr)
+	gtkMain                      func()
+	gtkMainQuit                  func()
 
 	gSignalConnectData func(instance uintptr, detailedSignal string, cHandler uintptr, data uintptr, destroyData uintptr, connectFlags uint32) uint64
 	gIdleAdd           func(function uintptr, data uintptr) uint32
+	gSetPrgname        func(prgname string)
+
+	gdkSetProgramClass func(programClass string)
 
 	webkitWebViewNew                                 func() uintptr
 	webkitWebViewLoadURI                             func(webView uintptr, uri string)
@@ -121,6 +127,15 @@ func loadGTKWebKitLibs() (*gtkWebKitLibs, error) {
 		}
 	}
 
+	// Best-effort bindings for Wayland app_id, X11 WM_CLASS, and window icon.
+	_ = bindLibFunc(&libs.gSetPrgname, glibHandle, "g_set_prgname")
+	_ = bindLibFunc(&libs.gtkWindowSetDefaultIconName, gtkHandle, "gtk_window_set_default_icon_name")
+	_ = bindLibFunc(&libs.gtkWindowSetIconName, gtkHandle, "gtk_window_set_icon_name")
+	_ = bindLibFunc(&libs.gtkWindowSetIconFromFile, gtkHandle, "gtk_window_set_icon_from_file")
+	if gdkHandle, err := purego.Dlopen("libgdk-3.so.0", flags); err == nil {
+		_ = bindLibFunc(&libs.gdkSetProgramClass, gdkHandle, "gdk_set_program_class")
+	}
+
 	return libs, nil
 }
 
@@ -150,8 +165,22 @@ func openNative(ctx context.Context, targetURL string, opts Options) error {
 		return err
 	}
 
+	// Set GLib prgname / GDK program class before gtk_init_check so Wayland
+	// assigns xdg_toplevel app_id="driveway" instead of the generic fallback.
+	if libs.gSetPrgname != nil {
+		libs.gSetPrgname(appID)
+	}
+	if libs.gdkSetProgramClass != nil {
+		libs.gdkSetProgramClass(appID)
+	}
+	iconPath := ensureDesktopIcon("", resolveXDGDataDirs())
+
 	if libs.gtkInitCheck(nil, nil) == 0 {
 		return fmt.Errorf("%w: gtk_init_check returned 0", errNativeUnavailable)
+	}
+
+	if libs.gtkWindowSetDefaultIconName != nil {
+		libs.gtkWindowSetDefaultIconName(appID)
 	}
 
 	win := libs.gtkWindowNew(gtkWindowToplevel)
@@ -161,6 +190,12 @@ func openNative(ctx context.Context, targetURL string, opts Options) error {
 	libs.gtkWindowSetTitle(win, opts.Title)
 	libs.gtkWindowSetDefaultSize(win, int32(opts.Width), int32(opts.Height))
 	libs.gtkWidgetSetSizeRequest(win, minWidth, minHeight)
+	if libs.gtkWindowSetIconName != nil {
+		libs.gtkWindowSetIconName(win, appID)
+	}
+	if iconPath != "" && libs.gtkWindowSetIconFromFile != nil {
+		libs.gtkWindowSetIconFromFile(win, iconPath, 0)
+	}
 
 	wv := libs.webkitWebViewNew()
 	if wv == 0 {

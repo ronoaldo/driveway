@@ -548,6 +548,14 @@ function findUncheckedFolders() {
 
 async function commitFolderSelection(trashUnselected) {
   const el = getElements();
+  const prevApplyLabel = el.btnApply ? el.btnApply.textContent : "";
+  if (el.btnApply) {
+    el.btnApply.disabled = true;
+    el.btnApply.textContent = "Aplicando...";
+  }
+  if (el.btnReset) {
+    el.btnReset.disabled = true;
+  }
   try {
     const syncAll = isSyncAllEnabled(el);
     const syncRootFiles = Boolean(el.syncRootFilesToggle?.checked);
@@ -629,6 +637,14 @@ async function commitFolderSelection(trashUnselected) {
     showToast("Seleção de pastas aplicada com sucesso.", "success");
   } catch (err) {
     showToast(`Erro ao aplicar seleção: ${err.message}`, "error");
+  } finally {
+    if (el.btnApply) {
+      el.btnApply.disabled = false;
+      el.btnApply.textContent = prevApplyLabel || "Aplicar alterações";
+    }
+    if (el.btnReset) {
+      el.btnReset.disabled = false;
+    }
   }
 }
 

@@ -23,7 +23,7 @@ func TestEnsureFolderIcon(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read icon svg: %v", err)
 	}
-	if !strings.Contains(string(svgBytes), "<svg") || !strings.Contains(string(svgBytes), "drivewayEmblem") {
+	if !strings.Contains(string(svgBytes), "<svg") || !strings.Contains(string(svgBytes), "drivewayBg") || strings.Contains(string(svgBytes), "folderFront") {
 		t.Fatalf("unexpected icon svg content")
 	}
 

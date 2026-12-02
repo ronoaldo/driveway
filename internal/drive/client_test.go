@@ -758,3 +758,49 @@ func TestUpload_ResumableKnownAndUnknownSizeWith308AndRetry(t *testing.T) {
 	}
 	mu.Unlock()
 }
+
+func TestClient_ExportFileViaLinkAndSizeLimitError(t *testing.T) {
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/drive/v3/files/slide-1":
+			if r.URL.Query().Get("fields") != "exportLinks" {
+				t.Errorf("unexpected fields query: %q", r.URL.Query().Get("fields"))
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"exportLinks": map[string]string{
+					"application/vnd.oasis.opendocument.presentation": srvURL + "/direct-export/slide-1.odp",
+				},
+			})
+		case "/direct-export/slide-1.odp":
+			if got := r.Header.Get("Authorization"); got != "Bearer test-access-token" {
+				t.Errorf("missing Bearer auth header on exportLinks fetch: %q", got)
+			}
+			_, _ = w.Write([]byte("large-odp-payload"))
+		case "/drive/v3/files/slide-1/export":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"message":"This file is too large to be exported."}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	c := newTestClient(srv)
+	ctx := context.Background()
+
+	var expBuf bytes.Buffer
+	err := c.ExportFile(ctx, "slide-1", "application/vnd.oasis.opendocument.presentation", &expBuf)
+	if !IsExportSizeLimitError(err) {
+		t.Fatalf("expected IsExportSizeLimitError(err)==true, got %v", err)
+	}
+
+	var linkBuf bytes.Buffer
+	if err := c.ExportFileViaLink(ctx, "slide-1", "application/vnd.oasis.opendocument.presentation", &linkBuf); err != nil {
+		t.Fatalf("ExportFileViaLink failed: %v", err)
+	}
+	if linkBuf.String() != "large-odp-payload" {
+		t.Fatalf("unexpected ExportFileViaLink payload: %q", linkBuf.String())
+	}
+}
