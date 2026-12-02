@@ -94,7 +94,8 @@ func TestEngineAuthLifecycleAndPauseResume(t *testing.T) {
 	if err := eng.SyncOnce(ctx); err != nil {
 		t.Fatalf("SyncOnce while paused: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(localRoot, "boas_vindas.txt")); !os.IsNotExist(err) {
+	myDriveFile := filepath.Join(localRoot, "familia@example.com", "Drive", "boas_vindas.txt")
+	if _, err := os.Stat(myDriveFile); !os.IsNotExist(err) {
 		t.Fatalf("file should not download while paused")
 	}
 
@@ -107,9 +108,9 @@ func TestEngineAuthLifecycleAndPauseResume(t *testing.T) {
 		t.Fatalf("SyncOnce after resume: %v", err)
 	}
 
-	data, err := os.ReadFile(filepath.Join(localRoot, "boas_vindas.txt"))
+	data, err := os.ReadFile(myDriveFile)
 	if err != nil || string(data) != "ola mundo" {
-		t.Fatalf("expected boas_vindas.txt downloaded, err=%v data=%q", err, string(data))
+		t.Fatalf("expected boas_vindas.txt downloaded at %s, err=%v data=%q", myDriveFile, err, string(data))
 	}
 
 	snap := eng.Status()
@@ -182,18 +183,19 @@ func TestEngineStartLiveInotifyWatcher(t *testing.T) {
 		doneCh <- eng.Start(ctx)
 	}()
 
-	// Wait for initial sync to finish downloading inicial.txt.
+	// Wait for initial sync to finish downloading inicial.txt under default fake account email.
+	myDriveDir := filepath.Join(localRoot, "esposa@example.com", "Drive")
 	waitFor(t, 5*time.Second, "initial sync", func() bool {
 		snap := eng.Status()
 		if snap.LastSyncAt == nil {
 			return false
 		}
-		_, err := os.Stat(filepath.Join(localRoot, "inicial.txt"))
+		_, err := os.Stat(filepath.Join(myDriveDir, "inicial.txt"))
 		return err == nil
 	})
 
 	// Write a brand-new local file and verify inotify triggers automatic upload!
-	liveFile := filepath.Join(localRoot, "anotacao_ao_vivo.txt")
+	liveFile := filepath.Join(myDriveDir, "anotacao_ao_vivo.txt")
 	if err := os.WriteFile(liveFile, []byte("escrito ao vivo"), 0o644); err != nil {
 		t.Fatalf("write live file: %v", err)
 	}
@@ -289,7 +291,10 @@ func TestEngineConcurrentSyncOnceAndExportFormatSwitch(t *testing.T) {
 		}
 	}
 
-	if b, err := os.ReadFile(filepath.Join(localRoot, "Planilha.ods")); err != nil || string(b) != "ods-bytes" {
+	odsPath := filepath.Join(localRoot, "esposa@example.com", "Drive", "Planilha.ods")
+	xlsxPath := filepath.Join(localRoot, "esposa@example.com", "Drive", "Planilha.xlsx")
+
+	if b, err := os.ReadFile(odsPath); err != nil || string(b) != "ods-bytes" {
 		t.Fatalf("Planilha.ods = %q, err=%v", string(b), err)
 	}
 
@@ -300,14 +305,466 @@ func TestEngineConcurrentSyncOnceAndExportFormatSwitch(t *testing.T) {
 		t.Fatalf("SyncOnce after format switch: %v", err)
 	}
 
-	if b, err := os.ReadFile(filepath.Join(localRoot, "Planilha.xlsx")); err != nil || string(b) != "xlsx-bytes" {
+	if b, err := os.ReadFile(xlsxPath); err != nil || string(b) != "xlsx-bytes" {
 		t.Fatalf("Planilha.xlsx = %q, err=%v", string(b), err)
 	}
-	if _, err := os.Stat(filepath.Join(localRoot, "Planilha.ods")); !os.IsNotExist(err) {
+	if _, err := os.Stat(odsPath); !os.IsNotExist(err) {
 		t.Fatalf("expected old Planilha.ods removed after format switch, stat err=%v", err)
 	}
 	if pc := srv.PatchCount(sheet.ID); pc != 0 {
 		t.Fatalf("format switch must not patch Drive, got %d patches", pc)
+	}
+}
+
+func TestEngineSelectiveHierarchySwitchAndZeroDuplication(t *testing.T) {
+	srv := fakedrive.NewServer()
+	defer srv.Close()
+	srv.SetAccountEmail("conta@example.com")
+
+	pastaA := srv.AddFolder("pasta a", "root")
+	pastaB := srv.AddFolder("pasta b", pastaA.ID)
+	srv.AddFile("arquivo.txt", pastaB.ID, "text/plain", []byte("conteudo b"))
+	srv.AddFile("raiz_a.txt", pastaA.ID, "text/plain", []byte("conteudo a"))
+	srv.AddFile("fora.txt", "root", "text/plain", []byte("fora do escopo"))
+
+	client := drive.NewHTTPClient(nil,
+		drive.WithBaseURL(srv.URL()+"/drive/v3"),
+		drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+		drive.WithRetryBaseDelay(time.Millisecond),
+	)
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	localRoot := t.TempDir()
+	trashHome := t.TempDir()
+	cfg := model.Config{
+		LocalRoot:           localRoot,
+		PollIntervalSec:     30,
+		FullScanIntervalMin: 15,
+		WorkspaceMode:       model.WorkspaceDownloadOnly,
+		ExportFormat:        model.FormatODF,
+		SyncAllMyDrive:      false,
+	}
+
+	eng := syncer.NewEngine(syncer.Options{
+		Config:        cfg,
+		Drive:         client,
+		Store:         st,
+		TrashDataHome: trashHome,
+		Debounce:      50 * time.Millisecond,
+	})
+	eng.SetDriveClient(client, "conta@example.com")
+
+	ctx := context.Background()
+
+	// Select only "pasta b" with empty LocalSubdir -> SetSelectedFolders must resolve "pasta a/pasta b".
+	if err := eng.SetSelectedFolders(ctx, []model.SelectedFolder{
+		{DriveID: pastaB.ID, Name: "pasta b", ParentID: pastaA.ID},
+	}, false); err != nil {
+		t.Fatalf("SetSelectedFolders(pasta b): %v", err)
+	}
+
+	sel, err := eng.GetSelectedFolders(ctx)
+	if err != nil {
+		t.Fatalf("GetSelectedFolders: %v", err)
+	}
+	if len(sel) != 1 || sel[0].LocalSubdir != "pasta a/pasta b" {
+		t.Fatalf("expected LocalSubdir=pasta a/pasta b, got %+v", sel)
+	}
+
+	if err := eng.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce(pasta b): %v", err)
+	}
+
+	bFile := filepath.Join(localRoot, "conta@example.com", "Drive", "pasta a", "pasta b", "arquivo.txt")
+	aFile := filepath.Join(localRoot, "conta@example.com", "Drive", "pasta a", "raiz_a.txt")
+	rootFile := filepath.Join(localRoot, "conta@example.com", "Drive", "fora.txt")
+
+	if data, err := os.ReadFile(bFile); err != nil || string(data) != "conteudo b" {
+		t.Fatalf("expected %s with 'conteudo b', got err=%v data=%q", bFile, err, string(data))
+	}
+	if _, err := os.Stat(aFile); !os.IsNotExist(err) {
+		t.Fatalf("raiz_a.txt should not be synced yet")
+	}
+	if _, err := os.Stat(rootFile); !os.IsNotExist(err) {
+		t.Fatalf("fora.txt should not be synced yet")
+	}
+
+	// Switch to recursive parent "pasta a" even with trashUnselected=true:
+	// "pasta a/pasta b" is under "pasta a" so it must NOT be trashed or duplicated!
+	if err := eng.SetSelectedFolders(ctx, []model.SelectedFolder{
+		{DriveID: pastaA.ID, Name: "pasta a", ParentID: "root", Recursive: true},
+	}, true); err != nil {
+		t.Fatalf("SetSelectedFolders(pasta a): %v", err)
+	}
+	if err := eng.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce(pasta a): %v", err)
+	}
+
+	if data, err := os.ReadFile(bFile); err != nil || string(data) != "conteudo b" {
+		t.Fatalf("expected %s preserved at exact same path, err=%v data=%q", bFile, err, string(data))
+	}
+	if data, err := os.ReadFile(aFile); err != nil || string(data) != "conteudo a" {
+		t.Fatalf("expected %s downloaded, err=%v data=%q", aFile, err, string(data))
+	}
+	if matches, _ := filepath.Glob(filepath.Join(filepath.Dir(bFile), "arquivo (*).txt")); len(matches) != 0 {
+		t.Fatalf("expected zero conflict duplicates, got %v", matches)
+	}
+	// Verify no duplicate nested pasta a/pasta a exists
+	if _, err := os.Stat(filepath.Join(localRoot, "conta@example.com", "Drive", "pasta a", "pasta a")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected duplicated nested directory pasta a/pasta a")
+	}
+
+	// Switch to SyncAllMyDrive=true -> keeps exact same path for pasta a and pasta b, plus syncs fora.txt.
+	cfg.SyncAllMyDrive = true
+	eng.UpdateConfig(cfg)
+	if err := eng.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce(SyncAllMyDrive): %v", err)
+	}
+
+	if data, err := os.ReadFile(bFile); err != nil || string(data) != "conteudo b" {
+		t.Fatalf("expected %s unchanged after SyncAllMyDrive=true, err=%v data=%q", bFile, err, string(data))
+	}
+	if data, err := os.ReadFile(aFile); err != nil || string(data) != "conteudo a" {
+		t.Fatalf("expected %s unchanged after SyncAllMyDrive=true, err=%v data=%q", aFile, err, string(data))
+	}
+	if data, err := os.ReadFile(rootFile); err != nil || string(data) != "fora do escopo" {
+		t.Fatalf("expected %s synced under SyncAllMyDrive=true, err=%v data=%q", rootFile, err, string(data))
+	}
+	if matches, _ := filepath.Glob(filepath.Join(filepath.Dir(bFile), "arquivo (*).txt")); len(matches) != 0 {
+		t.Fatalf("expected zero conflict duplicates after SyncAllMyDrive=true, got %v", matches)
+	}
+}
+
+func TestEngineSyncAllMyDriveIncludesSharedAndDeselectActivity(t *testing.T) {
+	srv := fakedrive.NewServer()
+	defer srv.Close()
+	srv.SetAccountEmail("user@example.com")
+
+	srv.AddFile("meu.txt", "root", "text/plain", []byte("meu arquivo"))
+	sharedRoot := srv.AddSharedFolder("Compartilhada")
+	srv.AddFile("shared_root.txt", sharedRoot.ID, "text/plain", []byte("raiz compartilhada"))
+	sharedSub := srv.AddFolder("SubShared", sharedRoot.ID)
+	srv.AddFile("shared_sub.txt", sharedSub.ID, "text/plain", []byte("sub compartilhada"))
+
+	client := drive.NewHTTPClient(nil,
+		drive.WithBaseURL(srv.URL()+"/drive/v3"),
+		drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+		drive.WithRetryBaseDelay(time.Millisecond),
+	)
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	var actMu sync.Mutex
+	var recorded []model.ActivityEntry
+
+	localRoot := t.TempDir()
+	trashHome := t.TempDir()
+
+	eng := syncer.NewEngine(syncer.Options{
+		Config: model.Config{
+			LocalRoot:           localRoot,
+			PollIntervalSec:     30,
+			FullScanIntervalMin: 15,
+			WorkspaceMode:       model.WorkspaceDownloadOnly,
+			ExportFormat:        model.FormatODF,
+			SyncAllMyDrive:      true,
+		},
+		Drive:         client,
+		Store:         st,
+		TrashDataHome: trashHome,
+		Debounce:      50 * time.Millisecond,
+		OnActivity: func(a model.ActivityEntry) {
+			actMu.Lock()
+			recorded = append(recorded, a)
+			actMu.Unlock()
+		},
+	})
+	eng.SetDriveClient(client, "user@example.com")
+
+	ctx := context.Background()
+
+	// Verify ListRemoteFolders(shared=true, parentID=sharedRoot.ID) lists SubShared with IsShared=true.
+	subList, err := eng.ListRemoteFolders(ctx, sharedRoot.ID, true)
+	if err != nil {
+		t.Fatalf("ListRemoteFolders shared child: %v", err)
+	}
+	if len(subList) != 1 || subList[0].DriveID != sharedSub.ID || !subList[0].IsShared {
+		t.Fatalf("unexpected shared children: %+v", subList)
+	}
+
+	// Select shared subfolder while SyncAllMyDrive=true.
+	if err := eng.SetSelectedFolders(ctx, []model.SelectedFolder{
+		{DriveID: sharedSub.ID, Name: "SubShared", ParentID: sharedRoot.ID, IsShared: true},
+	}, false); err != nil {
+		t.Fatalf("SetSelectedFolders(sharedSub): %v", err)
+	}
+
+	if err := eng.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce: %v", err)
+	}
+
+	myFile := filepath.Join(localRoot, "user@example.com", "Drive", "meu.txt")
+	sharedSubFile := filepath.Join(localRoot, "user@example.com", "Shared", "Compartilhada", "SubShared", "shared_sub.txt")
+	sharedRootFile := filepath.Join(localRoot, "user@example.com", "Shared", "Compartilhada", "shared_root.txt")
+
+	if data, err := os.ReadFile(myFile); err != nil || string(data) != "meu arquivo" {
+		t.Fatalf("expected %s synced, err=%v data=%q", myFile, err, string(data))
+	}
+	if data, err := os.ReadFile(sharedSubFile); err != nil || string(data) != "sub compartilhada" {
+		t.Fatalf("expected %s synced even with SyncAllMyDrive=true, err=%v data=%q", sharedSubFile, err, string(data))
+	}
+	if _, err := os.Stat(sharedRootFile); !os.IsNotExist(err) {
+		t.Fatalf("shared_root.txt should not be synced when only SubShared is selected")
+	}
+
+	// Deselect with trashUnselected=false -> records "sync" activity and keeps local file.
+	actMu.Lock()
+	recorded = nil
+	actMu.Unlock()
+
+	if err := eng.SetSelectedFolders(ctx, nil, false); err != nil {
+		t.Fatalf("deselect keep local: %v", err)
+	}
+
+	actMu.Lock()
+	keepActs := append([]model.ActivityEntry(nil), recorded...)
+	recorded = nil
+	actMu.Unlock()
+
+	if len(keepActs) != 1 || keepActs[0].Action != "sync" || keepActs[0].Path != "user@example.com/Shared/Compartilhada/SubShared" || keepActs[0].AccountEmail != "user@example.com" {
+		t.Fatalf("expected 1 sync deselection activity with account_email, got %+v", keepActs)
+	}
+	if _, err := os.Stat(sharedSubFile); err != nil {
+		t.Fatalf("expected %s preserved on disk when trashUnselected=false, err=%v", sharedSubFile, err)
+	}
+
+	// Re-select sharedRoot, sync, then deselect with trashUnselected=true -> records "trash_local" and trashes folder.
+	if err := eng.SetSelectedFolders(ctx, []model.SelectedFolder{
+		{DriveID: sharedRoot.ID, Name: "Compartilhada", IsShared: true},
+	}, false); err != nil {
+		t.Fatalf("re-select sharedRoot: %v", err)
+	}
+	if err := eng.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce(sharedRoot): %v", err)
+	}
+	if _, err := os.Stat(sharedRootFile); err != nil {
+		t.Fatalf("expected %s downloaded, err=%v", sharedRootFile, err)
+	}
+
+	actMu.Lock()
+	recorded = nil
+	actMu.Unlock()
+
+	if err := eng.SetSelectedFolders(ctx, nil, true); err != nil {
+		t.Fatalf("deselect with trash: %v", err)
+	}
+
+	actMu.Lock()
+	trashActs := append([]model.ActivityEntry(nil), recorded...)
+	actMu.Unlock()
+
+	if len(trashActs) != 1 || trashActs[0].Action != "trash_local" || trashActs[0].Path != "user@example.com/Shared/Compartilhada" {
+		t.Fatalf("expected 1 trash_local deselection activity, got %+v", trashActs)
+	}
+	if _, err := os.Stat(filepath.Join(localRoot, "user@example.com", "Shared", "Compartilhada")); !os.IsNotExist(err) {
+		t.Fatalf("expected Compartilhada moved to trash")
+	}
+
+	// Verify activity was also persisted in store.
+	recent, err := st.ListRecentActivity(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListRecentActivity: %v", err)
+	}
+	var sawTrashLocal bool
+	for _, a := range recent {
+		if a.Action == "trash_local" && a.Path == "user@example.com/Shared/Compartilhada" {
+			sawTrashLocal = true
+			break
+		}
+	}
+	if !sawTrashLocal {
+		t.Fatalf("expected trash_local entry persisted in store, got %+v", recent)
+	}
+}
+
+func TestEngineSetSelectedFoldersCollisionDisambiguation(t *testing.T) {
+	srv := fakedrive.NewServer()
+	defer srv.Close()
+	srv.SetAccountEmail("user@example.com")
+
+	dup1 := srv.AddFolder("Projetos", "root")
+	dup2 := srv.AddFolder("Projetos", "root")
+	sharedDup := srv.AddSharedFolder("Projetos")
+
+	client := drive.NewHTTPClient(nil,
+		drive.WithBaseURL(srv.URL()+"/drive/v3"),
+		drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+		drive.WithRetryBaseDelay(time.Millisecond),
+	)
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	eng := syncer.NewEngine(syncer.Options{
+		Config: model.Config{
+			LocalRoot:           t.TempDir(),
+			PollIntervalSec:     30,
+			FullScanIntervalMin: 15,
+			WorkspaceMode:       model.WorkspaceDownloadOnly,
+			ExportFormat:        model.FormatODF,
+		},
+		Drive: client,
+		Store: st,
+	})
+	eng.SetDriveClient(client, "user@example.com")
+
+	ctx := context.Background()
+	if err := eng.SetSelectedFolders(ctx, []model.SelectedFolder{
+		{DriveID: dup1.ID, Name: "Projetos"},
+		{DriveID: dup2.ID, Name: "Projetos"},
+		{DriveID: sharedDup.ID, Name: "Projetos", IsShared: true},
+	}, false); err != nil {
+		t.Fatalf("SetSelectedFolders: %v", err)
+	}
+
+	got, err := eng.GetSelectedFolders(ctx)
+	if err != nil {
+		t.Fatalf("GetSelectedFolders: %v", err)
+	}
+	byID := make(map[string]model.SelectedFolder, len(got))
+	for _, sf := range got {
+		byID[sf.DriveID] = sf
+	}
+
+	shortDup2 := dup2.ID
+	if len(shortDup2) > 8 {
+		shortDup2 = shortDup2[:8]
+	}
+	wantDup2 := "Projetos (" + shortDup2 + ")"
+
+	if byID[dup1.ID].LocalSubdir != "Projetos" {
+		t.Fatalf("dup1 LocalSubdir = %q, want Projetos", byID[dup1.ID].LocalSubdir)
+	}
+	if byID[dup2.ID].LocalSubdir != wantDup2 {
+		t.Fatalf("dup2 LocalSubdir = %q, want %q", byID[dup2.ID].LocalSubdir, wantDup2)
+	}
+	// Shared folder has distinct origin so it must NOT be suffixed as a collision with My Drive!
+	if byID[sharedDup.ID].LocalSubdir != "Projetos" {
+		t.Fatalf("sharedDup LocalSubdir = %q, want Projetos", byID[sharedDup.ID].LocalSubdir)
+	}
+}
+
+func TestEngineAutomaticOriginMigrationAndSyncRootFilesUpdate(t *testing.T) {
+	srv := fakedrive.NewServer()
+	defer srv.Close()
+	srv.SetAccountEmail("legacy@example.com")
+
+	rootFile := srv.AddFile("root_doc.txt", "root", "text/plain", []byte("root v1"))
+	sub := srv.AddFolder("Sub", "root")
+	srv.AddFile("sub_doc.txt", sub.ID, "text/plain", []byte("sub v1"))
+
+	client := drive.NewHTTPClient(nil,
+		drive.WithBaseURL(srv.URL()+"/drive/v3"),
+		drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+		drive.WithRetryBaseDelay(time.Millisecond),
+	)
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	localRoot := t.TempDir()
+	email := "legacy@example.com"
+	legacyDir := filepath.Join(localRoot, email, "Meu Drive")
+	if err := os.MkdirAll(legacyDir, 0o755); err != nil {
+		t.Fatalf("mkdir legacy: %v", err)
+	}
+	legacyPath := filepath.Join(legacyDir, "root_doc.txt")
+	if err := os.WriteFile(legacyPath, []byte("root v1"), 0o644); err != nil {
+		t.Fatalf("write legacy file: %v", err)
+	}
+	stInfo, err := os.Stat(legacyPath)
+	if err != nil {
+		t.Fatalf("stat legacy file: %v", err)
+	}
+	if err := st.UpsertNode(context.Background(), model.SyncNode{
+		DriveID:        rootFile.ID,
+		ParentDriveID:  "root",
+		LocalRelPath:   email + "/Meu Drive/root_doc.txt",
+		Name:           "root_doc.txt",
+		RemoteMD5:      rootFile.MD5Checksum,
+		LocalMD5:       rootFile.MD5Checksum,
+		LocalSize:      stInfo.Size(),
+		LocalMtimeUnix: stInfo.ModTime().UnixNano(),
+		RemoteMtime:    rootFile.ModifiedTime,
+		RemoteVersion:  rootFile.Version,
+	}); err != nil {
+		t.Fatalf("upsert legacy node: %v", err)
+	}
+
+	cfg := model.Config{
+		LocalRoot:           localRoot,
+		PollIntervalSec:     30,
+		FullScanIntervalMin: 15,
+		WorkspaceMode:       model.WorkspaceDownloadOnly,
+		ExportFormat:        model.FormatODF,
+		SyncAllMyDrive:      false,
+		SyncRootFiles:       false,
+	}
+
+	eng := syncer.NewEngine(syncer.Options{
+		Config:        cfg,
+		Drive:         client,
+		Store:         st,
+		TrashDataHome: t.TempDir(),
+	})
+	eng.SetDriveClient(client, email)
+
+	ctx := context.Background()
+	if err := eng.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce initial: %v", err)
+	}
+
+	// Legacy directory and SQLite baseline path must be migrated to Drive automatically.
+	if _, err := os.Stat(legacyDir); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy Meu Drive migrated away")
+	}
+	migratedPath := filepath.Join(localRoot, email, "Drive", "root_doc.txt")
+	if data, err := os.ReadFile(migratedPath); err != nil || string(data) != "root v1" {
+		t.Fatalf("expected migrated file at %s, err=%v data=%q", migratedPath, err, string(data))
+	}
+	node, err := st.GetNodeByDriveID(ctx, rootFile.ID)
+	if err != nil || node == nil || node.LocalRelPath != email+"/Drive/root_doc.txt" {
+		t.Fatalf("expected migrated node path, got %+v, err=%v", node, err)
+	}
+
+	// Enable SyncRootFiles via UpdateConfig -> syncs root files without downloading Sub.
+	srv.AddFile("new_root.txt", "root", "text/plain", []byte("new root"))
+	cfg.SyncRootFiles = true
+	eng.UpdateConfig(cfg)
+	if err := eng.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce after SyncRootFiles=true: %v", err)
+	}
+
+	if data, err := os.ReadFile(filepath.Join(localRoot, email, "Drive", "new_root.txt")); err != nil || string(data) != "new root" {
+		t.Fatalf("expected new_root.txt downloaded after SyncRootFiles=true, err=%v data=%q", err, string(data))
+	}
+	if _, err := os.Stat(filepath.Join(localRoot, email, "Drive", "Sub")); !os.IsNotExist(err) {
+		t.Fatalf("expected Sub folder NOT downloaded under SyncRootFiles=true")
 	}
 }
 

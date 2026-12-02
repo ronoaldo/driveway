@@ -25,6 +25,7 @@ type fakeController struct {
 	mu               sync.Mutex
 	status           model.StatusSnapshot
 	cfg              model.Config
+	accounts         []model.AccountStatus
 	remoteFolders    []model.RemoteFolderInfo
 	selectedFolders  []model.SelectedFolder
 	syncNowCalls     int
@@ -37,23 +38,46 @@ type fakeController struct {
 	lastParentID     string
 	lastShared       bool
 	lastTrashUncheck bool
+	lastAccountID    string
+	removedAccountID string
+	syncedAccountID  string
+	pausedAccountID  string
+	resumedAccountID string
 	autostartEnabled bool
+	activityResp     ipc.ActivityListResponse
+	lastActAction    string
+	lastActQuery     string
+	lastActLimit     int
+	lastActOffset    int
 }
 
+var _ ipc.AccountController = (*fakeController)(nil)
+
 func newFakeController(localRoot string) *fakeController {
+	acct := model.AccountStatus{
+		ID:             "acc-1",
+		Email:          "usuario@example.com",
+		State:          model.StateIdle,
+		SyncAllMyDrive: true,
+		SyncRootFiles:  false,
+	}
 	return &fakeController{
+		accounts: []model.AccountStatus{acct},
 		status: model.StatusSnapshot{
-			State:        model.StateIdle,
-			AccountEmail: "usuario@example.com",
-			LocalRoot:    localRoot,
-			AutostartOn:  true,
+			State:          model.StateIdle,
+			AccountEmail:   "usuario@example.com",
+			LocalRoot:      localRoot,
+			HasCredentials: true,
+			AutostartOn:    true,
+			Accounts:       []model.AccountStatus{acct},
 			RecentActivity: []model.ActivityEntry{
 				{
-					ID:        1,
-					Timestamp: time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC),
-					Action:    "download",
-					Path:      "Documentos/relatorio.odt",
-					Detail:    "Baixado com sucesso",
+					ID:           1,
+					Timestamp:    time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC),
+					AccountEmail: "usuario@example.com",
+					Action:       "download",
+					Path:         "Documentos/relatorio.odt",
+					Detail:       "Baixado com sucesso",
 				},
 			},
 		},
@@ -76,6 +100,19 @@ func newFakeController(localRoot string) *fakeController {
 			{DriveID: "f-work", Name: "Trabalho", ParentID: "root", LocalSubdir: "Trabalho"},
 		},
 		authURL: "https://accounts.google.com/o/oauth2/v2/auth?state=test",
+		activityResp: ipc.ActivityListResponse{
+			Entries: []model.ActivityEntry{
+				{
+					ID:        1,
+					Timestamp: time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC),
+					Action:    "download",
+					Path:      "Documentos/relatorio.odt",
+					Detail:    "Baixado com sucesso",
+				},
+			},
+			Total:        1,
+			AuditLogPath: "/tmp/driveway/audit.log",
+		},
 	}
 }
 
@@ -172,6 +209,24 @@ func (f *fakeController) SetSelectedFolders(_ context.Context, folders []model.S
 	return nil
 }
 
+func (f *fakeController) ListActivity(_ context.Context, action, query string, limit, offset int) (ipc.ActivityListResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastActAction = action
+	f.lastActQuery = query
+	f.lastActLimit = limit
+	f.lastActOffset = offset
+	entries := append([]model.ActivityEntry(nil), f.activityResp.Entries...)
+	if entries == nil {
+		entries = []model.ActivityEntry{}
+	}
+	return ipc.ActivityListResponse{
+		Entries:      entries,
+		Total:        f.activityResp.Total,
+		AuditLogPath: f.activityResp.AuditLogPath,
+	}, nil
+}
+
 func (f *fakeController) SetAutostart(_ context.Context, enabled bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -185,6 +240,107 @@ func (f *fakeController) Shutdown(_ context.Context) error {
 	defer f.mu.Unlock()
 	f.shutdownCalls++
 	return nil
+}
+
+func (f *fakeController) ListAccounts(_ context.Context) []model.AccountStatus {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]model.AccountStatus(nil), f.accounts...)
+}
+
+func (f *fakeController) RemoveAccount(_ context.Context, accountID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.removedAccountID = accountID
+	out := make([]model.AccountStatus, 0, len(f.accounts))
+	for _, acc := range f.accounts {
+		if acc.ID != accountID {
+			out = append(out, acc)
+		}
+	}
+	f.accounts = out
+	f.status.Accounts = append([]model.AccountStatus(nil), out...)
+	return nil
+}
+
+func (f *fakeController) SyncAccount(_ context.Context, accountID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.syncedAccountID = accountID
+	return nil
+}
+
+func (f *fakeController) PauseAccount(_ context.Context, accountID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pausedAccountID = accountID
+	for i := range f.accounts {
+		if f.accounts[i].ID == accountID {
+			f.accounts[i].State = model.StatePaused
+		}
+	}
+	f.status.Accounts = append([]model.AccountStatus(nil), f.accounts...)
+	return nil
+}
+
+func (f *fakeController) ResumeAccount(_ context.Context, accountID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resumedAccountID = accountID
+	for i := range f.accounts {
+		if f.accounts[i].ID == accountID {
+			f.accounts[i].State = model.StateIdle
+		}
+	}
+	f.status.Accounts = append([]model.AccountStatus(nil), f.accounts...)
+	return nil
+}
+
+func (f *fakeController) ListAccountRemoteFolders(ctx context.Context, accountID, parentID string, shared bool) ([]model.RemoteFolderInfo, error) {
+	f.mu.Lock()
+	f.lastAccountID = accountID
+	f.mu.Unlock()
+	return f.ListRemoteFolders(ctx, parentID, shared)
+}
+
+func (f *fakeController) GetAccountSelectedFolders(ctx context.Context, accountID string) ([]model.SelectedFolder, error) {
+	f.mu.Lock()
+	f.lastAccountID = accountID
+	f.mu.Unlock()
+	return f.GetSelectedFolders(ctx)
+}
+
+func (f *fakeController) SetAccountSelectedFolders(ctx context.Context, accountID string, folders []model.SelectedFolder, trashUnselected bool) error {
+	f.mu.Lock()
+	f.lastAccountID = accountID
+	f.mu.Unlock()
+	return f.SetSelectedFolders(ctx, folders, trashUnselected)
+}
+
+func (f *fakeController) UpdateAccountSyncSettings(_ context.Context, accountID string, syncAllMyDrive, syncRootFiles bool) (model.AccountStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastAccountID = accountID
+	for i := range f.accounts {
+		if f.accounts[i].ID == accountID {
+			f.accounts[i].SyncAllMyDrive = syncAllMyDrive
+			f.accounts[i].SyncRootFiles = syncRootFiles
+			f.status.Accounts = append([]model.AccountStatus(nil), f.accounts...)
+			return f.accounts[i], nil
+		}
+	}
+	return model.AccountStatus{
+		ID:             accountID,
+		SyncAllMyDrive: syncAllMyDrive,
+		SyncRootFiles:  syncRootFiles,
+	}, nil
+}
+
+func (f *fakeController) ListAccountActivity(ctx context.Context, accountID, action, query string, limit, offset int) (ipc.ActivityListResponse, error) {
+	f.mu.Lock()
+	f.lastAccountID = accountID
+	f.mu.Unlock()
+	return f.ListActivity(ctx, action, query, limit, offset)
 }
 
 func startTestServer(t *testing.T, ctrl *fakeController, hub *ipc.Broadcaster) (*Server, string) {
@@ -535,6 +691,20 @@ func TestProxiedAPIRoutesAndSSE(t *testing.T) {
 		t.Fatalf("unexpected set selected folders result: status=%d trash=%v", resp.StatusCode, ctrl.lastTrashUncheck)
 	}
 
+	// GET /api/v1/activity proxy
+	resp = doJSON(http.MethodGet, "/api/v1/activity?action=download&q=relatorio&limit=25&offset=5", nil)
+	var actResp ipc.ActivityListResponse
+	if err := json.NewDecoder(resp.Body).Decode(&actResp); err != nil {
+		t.Fatalf("decode activity: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || actResp.Total != 1 || len(actResp.Entries) != 1 || actResp.AuditLogPath != "/tmp/driveway/audit.log" {
+		t.Fatalf("unexpected /api/v1/activity response: status=%d resp=%+v", resp.StatusCode, actResp)
+	}
+	if ctrl.lastActAction != "download" || ctrl.lastActQuery != "relatorio" || ctrl.lastActLimit != 25 || ctrl.lastActOffset != 5 {
+		t.Fatalf("unexpected ListActivity params: action=%q query=%q limit=%d offset=%d", ctrl.lastActAction, ctrl.lastActQuery, ctrl.lastActLimit, ctrl.lastActOffset)
+	}
+
 	// SSE /api/v1/events
 	sseCtx, sseCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer sseCancel()
@@ -724,15 +894,29 @@ func TestStaticAssetsPTBRAndZeroInlineStyles(t *testing.T) {
 
 	requiredPTBR := []string{
 		"Status e Atividade",
-		"Conta e Pasta Local",
+		"Atividade e Auditoria",
+		"Ver histórico completo →",
+		"Todas as ações",
+		"Pasta Enviada",
+		"Pasta Baixada",
+		"Movido/Renomeado",
+		"Sincronizado",
+		"Carregar mais",
+		"Atualizar",
+		"Arquivo de auditoria:",
+		"Contas e Pasta Local",
 		"Pastas (Sync Seletivo)",
 		"Preferências",
 		"Sincronizar Agora",
 		"Abrir Pasta Local",
-		"Entrar com Google",
-		"Sair da Conta",
+		"+ Conectar conta Google",
+		"Configuração do Client Driveway",
+		"Contas Google",
+		"Pasta Local de Sincronização",
 		"Iniciar automaticamente com o sistema",
-		"Sincronizar todo o Meu Drive",
+		"Sincronizar arquivos na raiz do Meu Drive (sem subpastas)",
+		"Sincronizar todo o Meu Drive (incluir todas as subpastas)",
+		"Meu Drive",
 		"Compartilhados comigo",
 		"Recarregar Lista",
 		"Aplicar Seleção",
@@ -753,6 +937,64 @@ func TestStaticAssetsPTBRAndZeroInlineStyles(t *testing.T) {
 		}
 	}
 
+	for _, idToken := range []string{
+		`id="account-selector"`,
+		`id="status-accounts-card"`,
+		`id="status-accounts-list"`,
+		`id="tab-activity"`,
+		`id="panel-activity"`,
+		`id="activity-filter-action"`,
+		`id="activity-filter-query"`,
+		`id="btn-refresh-activity"`,
+		`id="audit-log-path"`,
+		`id="audit-activity-body"`,
+		`id="btn-activity-more"`,
+		`id="btn-view-full-activity"`,
+		`id="credentials-status-badge"`,
+		`id="accounts-list"`,
+		`id="selection-summary"`,
+		`data-folder-tab="mydrive"`,
+		`data-folder-tab="shared"`,
+		`id="folder-panel-mydrive"`,
+		`id="folder-panel-shared"`,
+		`id="sync-root-files-toggle"`,
+		`id="sync-all-toggle"`,
+		`id="folders-account-subtitle"`,
+		`id="folders-account-required-note"`,
+	} {
+		if !strings.Contains(indexHTML, idToken) {
+			t.Errorf("index.html missing expected element %s", idToken)
+		}
+	}
+
+	// Verify header order: brand -> account-selector -> header-status.
+	brandIdx := strings.Index(indexHTML, `class="header-brand"`)
+	selectorIdx := strings.Index(indexHTML, `id="account-selector"`)
+	statusIdx := strings.Index(indexHTML, `class="header-status"`)
+	if !(brandIdx >= 0 && selectorIdx > brandIdx && statusIdx > selectorIdx) {
+		t.Errorf("header order invalid: brand=%d selector=%d status=%d", brandIdx, selectorIdx, statusIdx)
+	}
+
+	// Verify guided order in Contas e Pasta Local: 1-Client -> 2-Contas -> 3-Pasta Local.
+	clientIdx := strings.Index(indexHTML, `id="card-client-config"`)
+	accountsIdx := strings.Index(indexHTML, `id="card-google-accounts"`)
+	localRootIdx := strings.Index(indexHTML, `id="card-local-root"`)
+	if !(clientIdx >= 0 && accountsIdx > clientIdx && localRootIdx > accountsIdx) {
+		t.Errorf("panel-account card order invalid: client=%d accounts=%d localRoot=%d", clientIdx, accountsIdx, localRootIdx)
+	}
+
+	// Verify autostart card is inside #panel-prefs (after #panel-prefs start, not inside #panel-account).
+	prefsIdx := strings.Index(indexHTML, `id="panel-prefs"`)
+	autostartIdx := strings.Index(indexHTML, `id="autostart-toggle"`)
+	if !(prefsIdx >= 0 && autostartIdx > prefsIdx) {
+		t.Errorf("autostart-toggle must be located inside #panel-prefs: prefs=%d autostart=%d", prefsIdx, autostartIdx)
+	}
+
+	// Verify full-width sub-tabs replaced .folder-sections 2-col grid.
+	if strings.Contains(indexHTML, `folder-sections`) {
+		t.Errorf("index.html should replace .folder-sections 2-col grid with full-width sub-tabs")
+	}
+
 	// GET /styles.css
 	reqCSS := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/styles.css", nil)
 	recCSS := httptest.NewRecorder()
@@ -766,6 +1008,11 @@ func TestStaticAssetsPTBRAndZeroInlineStyles(t *testing.T) {
 		"--bg:", "--surface:", "--border:", "--text:", "--muted:",
 		"--accent:", "--success:", "--neutral:", "--warning:", "--danger:",
 		"#1D99F3", "#00ADD8", "#27AE60", "#7F8C8D", "#F39C12", "#E74C3C",
+		".header-account-select", ".account-summary-item", ".accounts-list",
+		".activity-filters", ".audit-path-hint", ".activity-account-badge",
+		".subtab-bar", ".subtab-btn", ".folder-root-controls",
+		".tree-inherited-badge", ".tree-recursive-btn", ".selection-summary",
+		".action-folder_upload", ".action-folder_download", ".action-move", ".action-sync",
 	} {
 		if !strings.Contains(css, token) {
 			t.Errorf("styles.css missing expected token %q", token)
@@ -780,10 +1027,188 @@ func TestStaticAssetsPTBRAndZeroInlineStyles(t *testing.T) {
 		t.Fatalf("GET /app.js status = %d, want 200", recJS.Code)
 	}
 	js := recJS.Body.String()
-	if !strings.Contains(js, `new EventSource("/api/v1/events")`) {
-		t.Errorf("app.js missing EventSource('/api/v1/events')")
+	for _, token := range []string{
+		`new EventSource("/api/v1/events")`,
+		`/api/v1/activity?`,
+		`/api/v1/accounts/`,
+		`sync-settings`,
+		`sync_root_files`,
+		`recursive`,
+		`+ Subpastas`,
+		`Com subpastas`,
+		`Incluída pela pasta pai`,
+		`Marcar esta pasta e incluir todas as subpastas`,
+		`Selecione uma conta…`,
+		`syncAccountSelectorForTab`,
+		`tree-children-wrap`,
+		`folder_upload`,
+		`folder_download`,
+	} {
+		if !strings.Contains(js, token) {
+			t.Errorf("app.js missing expected token %q", token)
+		}
 	}
 	if strings.Contains(js, ".style.") {
 		t.Errorf("app.js should use CSS classes rather than inline .style. assignments")
+	}
+	if strings.Contains(strings.ToLower(js), "style=") {
+		t.Errorf("app.js must not contain inline style= attributes")
+	}
+}
+
+func TestMultiAccountAPIRoutes(t *testing.T) {
+	ctrl := newFakeController(t.TempDir())
+	srv, _ := startTestServer(t, ctrl, nil)
+
+	doJSON := func(method, path string, body any) *http.Response {
+		t.Helper()
+		var reader io.Reader
+		if body != nil {
+			raw, err := json.Marshal(body)
+			if err != nil {
+				t.Fatalf("marshal body: %v", err)
+			}
+			reader = bytes.NewReader(raw)
+		}
+		req, err := http.NewRequest(method, srv.BaseURL()+path, reader)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set(sessionHeaderName, srv.Token())
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s failed: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// GET /api/v1/accounts
+	resp := doJSON(http.MethodGet, "/api/v1/accounts", nil)
+	var accounts []model.AccountStatus
+	if err := json.NewDecoder(resp.Body).Decode(&accounts); err != nil {
+		t.Fatalf("decode accounts: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(accounts) != 1 || accounts[0].ID != "acc-1" {
+		t.Fatalf("unexpected /api/v1/accounts response: code=%d accounts=%+v", resp.StatusCode, accounts)
+	}
+
+	// POST /api/v1/accounts/auth/start
+	resp = doJSON(http.MethodPost, "/api/v1/accounts/auth/start", nil)
+	var authResp ipc.AuthStartResponse
+	if err := json.NewDecoder(resp.Body).Decode(&authResp); err != nil {
+		t.Fatalf("decode auth start: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || authResp.AuthURL != ctrl.authURL {
+		t.Fatalf("unexpected /api/v1/accounts/auth/start response: code=%d body=%+v", resp.StatusCode, authResp)
+	}
+
+	// POST /api/v1/accounts/{id}/sync, /pause, /resume
+	for _, route := range []string{
+		"/api/v1/accounts/acc-1/sync",
+		"/api/v1/accounts/acc-1/pause",
+		"/api/v1/accounts/acc-1/resume",
+	} {
+		r := doJSON(http.MethodPost, route, nil)
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s returned %d", route, r.StatusCode)
+		}
+	}
+	if ctrl.syncedAccountID != "acc-1" || ctrl.pausedAccountID != "acc-1" || ctrl.resumedAccountID != "acc-1" {
+		t.Fatalf("unexpected account action IDs: sync=%q pause=%q resume=%q", ctrl.syncedAccountID, ctrl.pausedAccountID, ctrl.resumedAccountID)
+	}
+
+	// Account-scoped sync routes via ?account= query parameter
+	ctrl.syncedAccountID = ""
+	ctrl.pausedAccountID = ""
+	ctrl.resumedAccountID = ""
+	for _, route := range []string{
+		"/api/v1/sync/now?account=acc-1",
+		"/api/v1/sync/pause?account=acc-1",
+		"/api/v1/sync/resume?account=acc-1",
+	} {
+		r := doJSON(http.MethodPost, route, nil)
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s returned %d", route, r.StatusCode)
+		}
+	}
+	if ctrl.syncedAccountID != "acc-1" || ctrl.pausedAccountID != "acc-1" || ctrl.resumedAccountID != "acc-1" {
+		t.Fatalf("unexpected ?account= action IDs: sync=%q pause=%q resume=%q", ctrl.syncedAccountID, ctrl.pausedAccountID, ctrl.resumedAccountID)
+	}
+
+	// PUT /api/v1/accounts/{id}/sync-settings (invalid JSON returns 400 from real ipc.Server)
+	badReq, err := http.NewRequest(http.MethodPut, srv.BaseURL()+"/api/v1/accounts/acc-1/sync-settings", strings.NewReader("{bad"))
+	if err != nil {
+		t.Fatalf("NewRequest invalid sync-settings: %v", err)
+	}
+	badReq.Header.Set(sessionHeaderName, srv.Token())
+	badReq.Header.Set("Content-Type", "application/json")
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatalf("PUT invalid sync-settings failed: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malformed sync-settings JSON, got %d", badResp.StatusCode)
+	}
+
+	// PUT /api/v1/accounts/{id}/sync-settings
+	resp = doJSON(http.MethodPut, "/api/v1/accounts/acc-1/sync-settings", ipc.AccountSyncSettingsRequest{
+		SyncAllMyDrive: false,
+		SyncRootFiles:  true,
+	})
+	var updatedAcct model.AccountStatus
+	if err := json.NewDecoder(resp.Body).Decode(&updatedAcct); err != nil {
+		t.Fatalf("decode sync-settings: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || updatedAcct.SyncAllMyDrive || !updatedAcct.SyncRootFiles {
+		t.Fatalf("unexpected sync-settings response: code=%d acct=%+v", resp.StatusCode, updatedAcct)
+	}
+
+	// Account-scoped folder & activity routes
+	resp = doJSON(http.MethodGet, "/api/v1/folders/remote?account=acc-1&shared=false", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || ctrl.lastAccountID != "acc-1" {
+		t.Fatalf("GET /api/v1/folders/remote?account=acc-1 status=%d lastAccount=%q", resp.StatusCode, ctrl.lastAccountID)
+	}
+
+	resp = doJSON(http.MethodPut, "/api/v1/folders/selected?account=acc-1", ipc.SetSelectedFoldersRequest{
+		Folders: []model.SelectedFolder{
+			{DriveID: "f-work", Name: "Trabalho", Recursive: false},
+		},
+	})
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(ctrl.selectedFolders) != 1 || ctrl.selectedFolders[0].Recursive {
+		t.Fatalf("PUT /api/v1/folders/selected?account=acc-1 status=%d selected=%+v", resp.StatusCode, ctrl.selectedFolders)
+	}
+
+	resp = doJSON(http.MethodGet, "/api/v1/folders/selected?account=acc-1", nil)
+	var sel []model.SelectedFolder
+	if err := json.NewDecoder(resp.Body).Decode(&sel); err != nil {
+		t.Fatalf("decode selected folders: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(sel) != 1 || sel[0].DriveID != "f-work" {
+		t.Fatalf("GET /api/v1/folders/selected?account=acc-1 status=%d sel=%+v", resp.StatusCode, sel)
+	}
+
+	resp = doJSON(http.MethodGet, "/api/v1/activity?account=acc-1&limit=10", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || ctrl.lastAccountID != "acc-1" {
+		t.Fatalf("GET /api/v1/activity?account=acc-1 status=%d lastAccount=%q", resp.StatusCode, ctrl.lastAccountID)
+	}
+
+	// DELETE /api/v1/accounts/{id}
+	resp = doJSON(http.MethodDelete, "/api/v1/accounts/acc-1", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || ctrl.removedAccountID != "acc-1" {
+		t.Fatalf("DELETE /api/v1/accounts/acc-1 status=%d removed=%q", resp.StatusCode, ctrl.removedAccountID)
 	}
 }

@@ -18,12 +18,22 @@ import (
 var schemaSQL string
 
 const (
-	maxActivityEntries = 500
-	syncNodeColumns    = `drive_id, parent_drive_id, local_rel_path, name, mime_type,
+	maxActivityEntries        = 5000
+	defaultActivityQueryLimit = 100
+	maxActivityQueryLimit     = 500
+	syncNodeColumns           = `drive_id, parent_drive_id, local_rel_path, name, mime_type,
 		is_folder, is_workspace, exported_format, remote_md5, local_md5,
 		local_size, local_mtime_unix, remote_mtime, remote_version,
 		shortcut_target, last_synced_at`
 )
+
+// ActivityFilter specifies optional filtering and pagination parameters for QueryActivity.
+type ActivityFilter struct {
+	Action string
+	Query  string
+	Limit  int
+	Offset int
+}
 
 // Store manages persistent sync state in a local SQLite database.
 type Store struct {
@@ -84,7 +94,62 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("store: apply schema: %w", err)
 	}
 
+	if err := runMigrations(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
 	return &Store{db: db}, nil
+}
+
+func runMigrations(db *sql.DB) error {
+	if err := ensureColumn(db, "selected_folders", "recursive",
+		`ALTER TABLE selected_folders ADD COLUMN recursive INTEGER NOT NULL DEFAULT 0`,
+	); err != nil {
+		return err
+	}
+	if err := ensureColumn(db, "activity_log", "account_email",
+		`ALTER TABLE activity_log ADD COLUMN account_email TEXT NOT NULL DEFAULT ''`,
+	); err != nil {
+		return err
+	}
+	return nil
+}
+
+func ensureColumn(db *sql.DB, table, column, alterDDL string) error {
+	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return fmt.Errorf("store: inspect table %s: %w", table, err)
+	}
+	defer rows.Close()
+
+	var found bool
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return fmt.Errorf("store: scan table_info(%s): %w", table, err)
+		}
+		if name == column {
+			found = true
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("store: iterate table_info(%s): %w", table, err)
+	}
+	if !found {
+		if _, err := db.Exec(alterDDL); err != nil {
+			return fmt.Errorf("store: migrate %s.%s: %w", table, column, err)
+		}
+	}
+	return nil
 }
 
 // Close closes the underlying SQLite database connection.
@@ -133,7 +198,7 @@ func (s *Store) DeleteKV(ctx context.Context, key string) error {
 // ListSelectedFolders returns all configured remote folders for selective sync.
 func (s *Store) ListSelectedFolders(ctx context.Context) ([]model.SelectedFolder, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT drive_id, name, parent_id, is_shared, shortcut_id, local_subdir
+		`SELECT drive_id, name, parent_id, is_shared, shortcut_id, local_subdir, recursive
 		 FROM selected_folders
 		 ORDER BY local_subdir, name, drive_id`,
 	)
@@ -145,13 +210,15 @@ func (s *Store) ListSelectedFolders(ctx context.Context) ([]model.SelectedFolder
 	var folders []model.SelectedFolder
 	for rows.Next() {
 		var (
-			f        model.SelectedFolder
-			isShared int
+			f         model.SelectedFolder
+			isShared  int
+			recursive int
 		)
-		if err := rows.Scan(&f.DriveID, &f.Name, &f.ParentID, &isShared, &f.ShortcutID, &f.LocalSubdir); err != nil {
+		if err := rows.Scan(&f.DriveID, &f.Name, &f.ParentID, &isShared, &f.ShortcutID, &f.LocalSubdir, &recursive); err != nil {
 			return nil, fmt.Errorf("store: scan selected folder: %w", err)
 		}
 		f.IsShared = intToBool(isShared)
+		f.Recursive = intToBool(recursive)
 		folders = append(folders, f)
 	}
 	if err := rows.Err(); err != nil {
@@ -174,8 +241,8 @@ func (s *Store) ReplaceSelectedFolders(ctx context.Context, folders []model.Sele
 
 	if len(folders) > 0 {
 		stmt, err := tx.PrepareContext(ctx,
-			`INSERT INTO selected_folders (drive_id, name, parent_id, is_shared, shortcut_id, local_subdir)
-			 VALUES (?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO selected_folders (drive_id, name, parent_id, is_shared, shortcut_id, local_subdir, recursive)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		)
 		if err != nil {
 			return fmt.Errorf("store: prepare insert selected folder: %w", err)
@@ -184,7 +251,7 @@ func (s *Store) ReplaceSelectedFolders(ctx context.Context, folders []model.Sele
 
 		for _, f := range folders {
 			if _, err := stmt.ExecContext(ctx,
-				f.DriveID, f.Name, f.ParentID, boolToInt(f.IsShared), f.ShortcutID, f.LocalSubdir,
+				f.DriveID, f.Name, f.ParentID, boolToInt(f.IsShared), f.ShortcutID, f.LocalSubdir, boolToInt(f.Recursive),
 			); err != nil {
 				return fmt.Errorf("store: insert selected folder %q: %w", f.DriveID, err)
 			}
@@ -327,7 +394,50 @@ func (s *Store) DeleteNodesByPathPrefix(ctx context.Context, relPrefix string) e
 	return nil
 }
 
-// AddActivity records a new activity entry and prunes older rows beyond the latest 500 entries.
+// DeleteDirectFileNodes removes only non-folder direct children of parentDriveID.
+func (s *Store) DeleteDirectFileNodes(ctx context.Context, parentDriveID string) error {
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM sync_nodes WHERE is_folder = 0 AND parent_drive_id = ?`,
+		parentDriveID,
+	)
+	if err != nil {
+		return fmt.Errorf("store: delete direct file nodes for %q: %w", parentDriveID, err)
+	}
+	return nil
+}
+
+// MigrateNodePathPrefix atomically updates local_rel_path in sync_nodes from oldPrefix(/...)
+// to newPrefix(/...) within a transaction.
+func (s *Store) MigrateNodePathPrefix(ctx context.Context, oldPrefix, newPrefix string) error {
+	oldClean := strings.TrimSuffix(oldPrefix, "/")
+	newClean := strings.TrimSuffix(newPrefix, "/")
+	if oldClean == "" || newClean == "" || oldClean == newClean {
+		return nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin migrate node path prefix: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	likePattern := escapeLikePattern(oldClean) + "/%"
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE sync_nodes
+		 SET local_rel_path = ? || substr(local_rel_path, length(?) + 1)
+		 WHERE local_rel_path = ? OR local_rel_path LIKE ? ESCAPE '\'`,
+		newClean, oldClean, oldClean, likePattern,
+	); err != nil {
+		return fmt.Errorf("store: migrate node prefix %q -> %q: %w", oldPrefix, newPrefix, err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit migrate node path prefix: %w", err)
+	}
+	return nil
+}
+
+// AddActivity records a new activity entry and prunes older rows beyond maxActivityEntries.
 func (s *Store) AddActivity(ctx context.Context, entry model.ActivityEntry) (model.ActivityEntry, error) {
 	if entry.Timestamp.IsZero() {
 		entry.Timestamp = time.Now().UTC()
@@ -342,8 +452,8 @@ func (s *Store) AddActivity(ctx context.Context, entry model.ActivityEntry) (mod
 	defer func() { _ = tx.Rollback() }()
 
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO activity_log (timestamp, action, path, detail) VALUES (?, ?, ?, ?)`,
-		formatTime(entry.Timestamp), entry.Action, entry.Path, entry.Detail,
+		`INSERT INTO activity_log (timestamp, account_email, action, path, detail) VALUES (?, ?, ?, ?, ?)`,
+		formatTime(entry.Timestamp), entry.AccountEmail, entry.Action, entry.Path, entry.Detail,
 	)
 	if err != nil {
 		return model.ActivityEntry{}, fmt.Errorf("store: insert activity: %w", err)
@@ -357,10 +467,11 @@ func (s *Store) AddActivity(ctx context.Context, entry model.ActivityEntry) (mod
 
 	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM activity_log
-		 WHERE id NOT IN (
-			SELECT id FROM activity_log ORDER BY id DESC LIMIT ?
+		 WHERE id < COALESCE(
+			(SELECT id FROM activity_log ORDER BY id DESC LIMIT 1 OFFSET ?),
+			0
 		 )`,
-		maxActivityEntries,
+		maxActivityEntries-1,
 	); err != nil {
 		return model.ActivityEntry{}, fmt.Errorf("store: prune activity log: %w", err)
 	}
@@ -372,14 +483,14 @@ func (s *Store) AddActivity(ctx context.Context, entry model.ActivityEntry) (mod
 }
 
 // ListRecentActivity returns up to limit activity entries ordered newest first.
-// If limit <= 0, up to 500 recent entries are returned.
+// If limit <= 0, up to maxActivityEntries recent entries are returned.
 func (s *Store) ListRecentActivity(ctx context.Context, limit int) ([]model.ActivityEntry, error) {
 	if limit <= 0 {
 		limit = maxActivityEntries
 	}
 
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, timestamp, action, path, detail
+		`SELECT id, timestamp, account_email, action, path, detail
 		 FROM activity_log
 		 ORDER BY id DESC
 		 LIMIT ?`,
@@ -390,13 +501,78 @@ func (s *Store) ListRecentActivity(ctx context.Context, limit int) ([]model.Acti
 	}
 	defer rows.Close()
 
-	var entries []model.ActivityEntry
+	return scanActivityEntries(rows)
+}
+
+// QueryActivity returns matching activity entries ordered newest first along with
+// the total number of matching rows across all pages.
+func (s *Store) QueryActivity(ctx context.Context, filter ActivityFilter) ([]model.ActivityEntry, int, error) {
+	var (
+		whereClauses []string
+		args         []any
+	)
+	if filter.Action != "" {
+		whereClauses = append(whereClauses, "action = ?")
+		args = append(args, filter.Action)
+	}
+	if filter.Query != "" {
+		pattern := "%" + escapeLikePattern(strings.ToLower(filter.Query)) + "%"
+		whereClauses = append(whereClauses, `(LOWER(path) LIKE ? ESCAPE '\' OR LOWER(detail) LIKE ? ESCAPE '\')`)
+		args = append(args, pattern, pattern)
+	}
+
+	whereSQL := ""
+	if len(whereClauses) > 0 {
+		whereSQL = " WHERE " + strings.Join(whereClauses, " AND ")
+	}
+
+	var total int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM activity_log`+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("store: count activity: %w", err)
+	}
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = defaultActivityQueryLimit
+	} else if limit > maxActivityQueryLimit {
+		limit = maxActivityQueryLimit
+	}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	queryArgs := make([]any, 0, len(args)+2)
+	queryArgs = append(queryArgs, args...)
+	queryArgs = append(queryArgs, limit, offset)
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, timestamp, account_email, action, path, detail
+		 FROM activity_log`+whereSQL+`
+		 ORDER BY id DESC
+		 LIMIT ? OFFSET ?`,
+		queryArgs...,
+	)
+	if err != nil {
+		return nil, 0, fmt.Errorf("store: query activity: %w", err)
+	}
+	defer rows.Close()
+
+	entries, err := scanActivityEntries(rows)
+	if err != nil {
+		return nil, 0, err
+	}
+	return entries, total, nil
+}
+
+func scanActivityEntries(rows *sql.Rows) ([]model.ActivityEntry, error) {
+	entries := make([]model.ActivityEntry, 0)
 	for rows.Next() {
 		var (
 			e     model.ActivityEntry
 			tsStr string
 		)
-		if err := rows.Scan(&e.ID, &tsStr, &e.Action, &e.Path, &e.Detail); err != nil {
+		if err := rows.Scan(&e.ID, &tsStr, &e.AccountEmail, &e.Action, &e.Path, &e.Detail); err != nil {
 			return nil, fmt.Errorf("store: scan activity entry: %w", err)
 		}
 		ts, err := parseTime(tsStr)

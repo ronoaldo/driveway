@@ -9,7 +9,8 @@ CREATE TABLE IF NOT EXISTS selected_folders (
     parent_id    TEXT NOT NULL DEFAULT '',
     is_shared    INTEGER NOT NULL DEFAULT 0,
     shortcut_id  TEXT NOT NULL DEFAULT '',
-    local_subdir TEXT NOT NULL DEFAULT ''
+    local_subdir TEXT NOT NULL DEFAULT '',
+    recursive    INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS sync_nodes (
@@ -35,11 +36,12 @@ CREATE INDEX IF NOT EXISTS idx_sync_nodes_parent_drive_id ON sync_nodes (parent_
 CREATE INDEX IF NOT EXISTS idx_sync_nodes_local_rel_path ON sync_nodes (local_rel_path);
 
 CREATE TABLE IF NOT EXISTS activity_log (
-    id        INTEGER PRIMARY KEY AUTOINCREMENT,
-    timestamp TEXT NOT NULL,
-    action    TEXT NOT NULL,
-    path      TEXT NOT NULL DEFAULT '',
-    detail    TEXT NOT NULL DEFAULT ''
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp     TEXT NOT NULL,
+    account_email TEXT NOT NULL DEFAULT '',
+    action        TEXT NOT NULL,
+    path          TEXT NOT NULL DEFAULT '',
+    detail        TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_activity_log_id_desc ON activity_log (id DESC);

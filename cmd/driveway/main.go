@@ -348,7 +348,20 @@ func (a *cliApp) cmdStatus(ctx context.Context, globalSocket string, args []stri
 	}
 
 	fmt.Fprintf(a.stdout, "Estado:            %s\n", formatSyncStatePTBR(snap.State))
-	if snap.AccountEmail != "" {
+	if len(snap.Accounts) > 0 {
+		fmt.Fprintf(a.stdout, "Contas Google (%d):\n", len(snap.Accounts))
+		for _, acct := range snap.Accounts {
+			email := acct.Email
+			if email == "" {
+				email = acct.ID
+			}
+			stateText := formatSyncStatePTBR(acct.State)
+			if acct.LastError != "" {
+				stateText += " — " + acct.LastError
+			}
+			fmt.Fprintf(a.stdout, "  - %s [%s] (%s)\n", email, acct.ID, stateText)
+		}
+	} else if snap.AccountEmail != "" {
 		fmt.Fprintf(a.stdout, "Conta Google:      %s\n", snap.AccountEmail)
 	} else {
 		fmt.Fprintf(a.stdout, "Conta Google:      (não conectada)\n")
@@ -394,59 +407,42 @@ func (a *cliApp) cmdStatus(ctx context.Context, globalSocket string, args []stri
 }
 
 func (a *cliApp) cmdSync(ctx context.Context, globalSocket string, args []string) error {
-	fs := a.newFlagSet("sync", func(w io.Writer) {
-		fmt.Fprintf(w, "Uso: driveway sync [--socket <caminho>]\n\nDispara imediatamente uma sincronização.\n")
-	})
-	socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-
-	client, err := dialClient(*socketPath)
-	if err != nil {
-		return err
-	}
-	defer client.Close()
-
-	reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
-	defer cancel()
-
-	if err := client.SyncNow(reqCtx); err != nil {
-		return formatIPCError(err)
-	}
-	fmt.Fprintf(a.stdout, "Sincronização solicitada com sucesso.\n")
-	return nil
+	return a.runAccountAction(ctx, globalSocket, args, "sync",
+		"Uso: driveway sync [--account <id>] [--socket <caminho>]\n\nDispara imediatamente uma sincronização.\n",
+		"Sincronização solicitada com sucesso.\n",
+		(*ipc.Client).SyncAccount,
+	)
 }
 
 func (a *cliApp) cmdPause(ctx context.Context, globalSocket string, args []string) error {
-	fs := a.newFlagSet("pause", func(w io.Writer) {
-		fmt.Fprintf(w, "Uso: driveway pause [--socket <caminho>]\n\nPausa a sincronização automática.\n")
-	})
-	socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-
-	client, err := dialClient(*socketPath)
-	if err != nil {
-		return err
-	}
-	defer client.Close()
-
-	reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
-	defer cancel()
-
-	if err := client.Pause(reqCtx); err != nil {
-		return formatIPCError(err)
-	}
-	fmt.Fprintf(a.stdout, "Sincronização pausada.\n")
-	return nil
+	return a.runAccountAction(ctx, globalSocket, args, "pause",
+		"Uso: driveway pause [--account <id>] [--socket <caminho>]\n\nPausa a sincronização automática.\n",
+		"Sincronização pausada.\n",
+		(*ipc.Client).PauseAccount,
+	)
 }
 
 func (a *cliApp) cmdResume(ctx context.Context, globalSocket string, args []string) error {
-	fs := a.newFlagSet("resume", func(w io.Writer) {
-		fmt.Fprintf(w, "Uso: driveway resume [--socket <caminho>]\n\nRetoma a sincronização automática.\n")
+	return a.runAccountAction(ctx, globalSocket, args, "resume",
+		"Uso: driveway resume [--account <id>] [--socket <caminho>]\n\nRetoma a sincronização automática.\n",
+		"Sincronização retomada.\n",
+		(*ipc.Client).ResumeAccount,
+	)
+}
+
+func (a *cliApp) runAccountAction(
+	ctx context.Context,
+	globalSocket string,
+	args []string,
+	name string,
+	usageText string,
+	successMsg string,
+	fn func(*ipc.Client, context.Context, string) error,
+) error {
+	fs := a.newFlagSet(name, func(w io.Writer) {
+		fmt.Fprint(w, usageText)
 	})
+	accountID := fs.String("account", "", "ID da conta Google (opcional)")
 	socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -461,10 +457,10 @@ func (a *cliApp) cmdResume(ctx context.Context, globalSocket string, args []stri
 	reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
 	defer cancel()
 
-	if err := client.Resume(reqCtx); err != nil {
+	if err := fn(client, reqCtx, *accountID); err != nil {
 		return formatIPCError(err)
 	}
-	fmt.Fprintf(a.stdout, "Sincronização retomada.\n")
+	fmt.Fprint(a.stdout, successMsg)
 	return nil
 }
 
@@ -473,7 +469,7 @@ func (a *cliApp) cmdAuth(ctx context.Context, globalSocket string, args []string
 		fmt.Fprintf(w, `Uso:
   driveway auth credentials <caminho> [--socket <caminho>]
   driveway auth login [--socket <caminho>]
-  driveway auth logout [--socket <caminho>]
+  driveway auth logout [--account <id>] [--socket <caminho>]
   driveway auth status [--socket <caminho>]
 `)
 	}
@@ -547,6 +543,7 @@ func (a *cliApp) cmdAuth(ctx context.Context, globalSocket string, args []string
 
 	case "logout":
 		fs := a.newFlagSet("auth logout", usage)
+		accountID := fs.String("account", "", "ID da conta Google a remover (opcional)")
 		socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
 		if err := fs.Parse(rest); err != nil {
 			return err
@@ -561,8 +558,14 @@ func (a *cliApp) cmdAuth(ctx context.Context, globalSocket string, args []string
 		reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
 		defer cancel()
 
-		if err := client.Logout(reqCtx); err != nil {
-			return formatIPCError(err)
+		if *accountID != "" {
+			if err := client.RemoveAccount(reqCtx, *accountID); err != nil {
+				return formatIPCError(err)
+			}
+		} else {
+			if err := client.Logout(reqCtx); err != nil {
+				return formatIPCError(err)
+			}
 		}
 		fmt.Fprintf(a.stdout, "Sessão encerrada com sucesso.\n")
 		return nil
@@ -587,8 +590,13 @@ func (a *cliApp) cmdAuth(ctx context.Context, globalSocket string, args []string
 		if err != nil {
 			return formatIPCError(err)
 		}
-		if snap.State == model.StateUnauth {
+		if snap.State == model.StateUnauth && len(snap.Accounts) == 0 {
 			fmt.Fprintf(a.stdout, "Não autenticado.\n")
+		} else if len(snap.Accounts) > 1 {
+			fmt.Fprintf(a.stdout, "Contas conectadas (%d):\n", len(snap.Accounts))
+			for _, acct := range snap.Accounts {
+				fmt.Fprintf(a.stdout, "  - %s [%s] (%s)\n", acct.Email, acct.ID, formatSyncStatePTBR(acct.State))
+			}
 		} else {
 			fmt.Fprintf(a.stdout, "Autenticado como: %s\n", snap.AccountEmail)
 		}
@@ -603,8 +611,8 @@ func (a *cliApp) cmdAuth(ctx context.Context, globalSocket string, args []string
 func (a *cliApp) cmdFolders(ctx context.Context, globalSocket string, args []string) error {
 	usage := func(w io.Writer) {
 		fmt.Fprintf(w, `Uso:
-  driveway folders list [--parent <id>] [--shared] [--json] [--socket <caminho>]
-  driveway folders selected [--json] [--socket <caminho>]
+  driveway folders list [--account <id>] [--parent <id>] [--shared] [--json] [--socket <caminho>]
+  driveway folders selected [--account <id>] [--json] [--socket <caminho>]
 `)
 	}
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
@@ -618,6 +626,7 @@ func (a *cliApp) cmdFolders(ctx context.Context, globalSocket string, args []str
 	switch sub {
 	case "list":
 		fs := a.newFlagSet("folders list", usage)
+		accountID := fs.String("account", "", "ID da conta Google (opcional)")
 		parentID := fs.String("parent", "", "ID da pasta pai no Google Drive")
 		shared := fs.Bool("shared", false, "Listar pastas compartilhadas comigo")
 		asJSON := fs.Bool("json", false, "Exibir saída em formato JSON")
@@ -635,7 +644,7 @@ func (a *cliApp) cmdFolders(ctx context.Context, globalSocket string, args []str
 		reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
 		defer cancel()
 
-		folders, err := client.ListRemoteFolders(reqCtx, *parentID, *shared)
+		folders, err := client.ListAccountRemoteFolders(reqCtx, *accountID, *parentID, *shared)
 		if err != nil {
 			return formatIPCError(err)
 		}
@@ -656,6 +665,7 @@ func (a *cliApp) cmdFolders(ctx context.Context, globalSocket string, args []str
 
 	case "selected":
 		fs := a.newFlagSet("folders selected", usage)
+		accountID := fs.String("account", "", "ID da conta Google (opcional)")
 		asJSON := fs.Bool("json", false, "Exibir saída em formato JSON")
 		socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
 		if err := fs.Parse(rest); err != nil {
@@ -671,7 +681,7 @@ func (a *cliApp) cmdFolders(ctx context.Context, globalSocket string, args []str
 		reqCtx, cancel := context.WithTimeout(ctx, ipcRequestTimeout)
 		defer cancel()
 
-		folders, err := client.GetSelectedFolders(reqCtx)
+		folders, err := client.GetAccountSelectedFolders(reqCtx, *accountID)
 		if err != nil {
 			return formatIPCError(err)
 		}

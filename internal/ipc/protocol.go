@@ -43,8 +43,36 @@ type Controller interface {
 	ListRemoteFolders(ctx context.Context, parentID string, shared bool) ([]model.RemoteFolderInfo, error)
 	GetSelectedFolders(ctx context.Context) ([]model.SelectedFolder, error)
 	SetSelectedFolders(ctx context.Context, folders []model.SelectedFolder, trashUnselected bool) error
+	ListActivity(ctx context.Context, action, query string, limit, offset int) (ActivityListResponse, error)
 	SetAutostart(ctx context.Context, enabled bool) error
 	Shutdown(ctx context.Context) error
+}
+
+// AccountController optionally extends Controller with per-account operations for multi-account support.
+type AccountController interface {
+	ListAccounts(ctx context.Context) []model.AccountStatus
+	RemoveAccount(ctx context.Context, accountID string) error
+	SyncAccount(ctx context.Context, accountID string) error
+	PauseAccount(ctx context.Context, accountID string) error
+	ResumeAccount(ctx context.Context, accountID string) error
+	ListAccountRemoteFolders(ctx context.Context, accountID, parentID string, shared bool) ([]model.RemoteFolderInfo, error)
+	GetAccountSelectedFolders(ctx context.Context, accountID string) ([]model.SelectedFolder, error)
+	SetAccountSelectedFolders(ctx context.Context, accountID string, folders []model.SelectedFolder, trashUnselected bool) error
+	UpdateAccountSyncSettings(ctx context.Context, accountID string, syncAllMyDrive, syncRootFiles bool) (model.AccountStatus, error)
+	ListAccountActivity(ctx context.Context, accountID, action, query string, limit, offset int) (ActivityListResponse, error)
+}
+
+// AccountSyncSettingsRequest is the JSON request body for PUT /v1/accounts/{id}/sync-settings.
+type AccountSyncSettingsRequest struct {
+	SyncAllMyDrive bool `json:"sync_all_my_drive"`
+	SyncRootFiles  bool `json:"sync_root_files"`
+}
+
+// ActivityListResponse is the JSON response for GET /v1/activity.
+type ActivityListResponse struct {
+	Entries      []model.ActivityEntry `json:"entries"`
+	Total        int                   `json:"total"`
+	AuditLogPath string                `json:"audit_log_path"`
 }
 
 // AuthStartResponse is the JSON response for POST /v1/auth/start.

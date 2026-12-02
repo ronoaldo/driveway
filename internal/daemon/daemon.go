@@ -4,17 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
+	"github.com/ronoaldo/driveway/internal/audit"
 	"github.com/ronoaldo/driveway/internal/auth"
 	"github.com/ronoaldo/driveway/internal/autostart"
 	"github.com/ronoaldo/driveway/internal/config"
 	"github.com/ronoaldo/driveway/internal/drive"
+	"github.com/ronoaldo/driveway/internal/fsutil"
 	"github.com/ronoaldo/driveway/internal/ipc"
 	"github.com/ronoaldo/driveway/internal/model"
 	"github.com/ronoaldo/driveway/internal/store"
@@ -44,37 +48,52 @@ type Options struct {
 	DisableAutostartSystemctl bool
 }
 
+type accountRuntime struct {
+	id      string
+	email   string
+	authMgr *auth.Manager
+	store   *store.Store
+	engine  *syncer.Engine
+	cancel  context.CancelFunc
+	done    chan struct{}
+}
+
 // Daemon coordinates configuration, persistence, OAuth authentication, Drive
 // synchronization, local IPC, local Web UI, and desktop autostart integration.
 type Daemon struct {
-	opts         Options
-	paths        config.Paths
-	store        *store.Store
-	authMgr      *auth.Manager
-	autostartMgr *autostart.Manager
-	hub          *ipc.Broadcaster
-	engine       *syncer.Engine
-	ipcSrv       *ipc.Server
-	webSrv       *webui.Server
+	opts           Options
+	paths          config.Paths
+	fallbackStore  *store.Store
+	fallbackEngine *syncer.Engine
+	auditLog       *audit.Logger
+	autostartMgr   *autostart.Manager
+	hub            *ipc.Broadcaster
+	ipcSrv         *ipc.Server
+	webSrv         *webui.Server
 
 	readyCh   chan struct{}
 	readyOnce sync.Once
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 
-	mu            sync.RWMutex
-	cfg           model.Config
-	hasCreds      bool
-	authenticated bool
-	webUIURL      string
-	webUIToken    string
-	started       bool
-	runCtx        context.Context
-	runCancel     context.CancelFunc
-	authCancel    context.CancelFunc
+	mu           sync.RWMutex
+	cfg          model.Config
+	creds        *auth.Credentials
+	hasCreds     bool
+	accounts     map[string]*accountRuntime
+	accountOrder []string
+	webUIURL     string
+	webUIToken   string
+	started      bool
+	runCtx       context.Context
+	runCancel    context.CancelFunc
+	authCancel   context.CancelFunc
 }
 
-var _ ipc.Controller = (*Daemon)(nil)
+var (
+	_ ipc.Controller        = (*Daemon)(nil)
+	_ ipc.AccountController = (*Daemon)(nil)
+)
 
 // New constructs and wires a new Daemon without starting its background loops.
 func New(opts Options) (*Daemon, error) {
@@ -97,17 +116,26 @@ func New(opts Options) (*Daemon, error) {
 		return nil, fmt.Errorf("daemon: carregar configuração: %w", err)
 	}
 
-	st, err := store.Open(paths.DBFile)
+	fallbackStore, err := store.Open(paths.DBFile)
 	if err != nil {
 		return nil, fmt.Errorf("daemon: abrir banco de dados: %w", err)
 	}
 
-	creds := loadInitialCredentials(cfg, paths)
-	authMgr := auth.NewManager(creds, paths.TokenFile, opts.HTTPClient)
+	auditLog, err := audit.NewLogger(paths.AuditLogFile)
+	if err != nil {
+		_ = fallbackStore.Close()
+		return nil, fmt.Errorf("daemon: abrir log de auditoria: %w", err)
+	}
+
+	creds, resolvedCredsPath := loadInitialCredentials(cfg, paths)
+	if creds != nil && cfg.CredentialsPath == "" {
+		cfg.CredentialsPath = resolvedCredsPath
+	}
 
 	autostartMgr, err := newAutostartManager(opts, paths)
 	if err != nil {
-		_ = st.Close()
+		_ = auditLog.Close()
+		_ = fallbackStore.Close()
 		return nil, fmt.Errorf("daemon: configurar autostart: %w", err)
 	}
 
@@ -117,34 +145,40 @@ func New(opts Options) (*Daemon, error) {
 	if debounce <= 0 {
 		debounce = defaultDebounce
 	}
+	opts.Debounce = debounce
 
 	d := &Daemon{
-		opts:         opts,
-		paths:        paths,
-		store:        st,
-		authMgr:      authMgr,
-		autostartMgr: autostartMgr,
-		hub:          hub,
-		readyCh:      make(chan struct{}),
-		cfg:          cloneConfig(cfg),
-		hasCreds:     creds != nil,
+		opts:          opts,
+		paths:         paths,
+		fallbackStore: fallbackStore,
+		auditLog:      auditLog,
+		autostartMgr:  autostartMgr,
+		hub:           hub,
+		readyCh:       make(chan struct{}),
+		cfg:           cloneConfig(cfg),
+		creds:         creds,
+		hasCreds:      creds != nil,
+		accounts:      make(map[string]*accountRuntime),
 	}
 
-	d.engine = syncer.NewEngine(syncer.Options{
-		Config:        cloneConfig(cfg),
-		Store:         st,
-		TrashDataHome: opts.TrashDataHome,
-		Debounce:      debounce,
-		Now:           opts.Now,
-		OnStatus:      d.broadcastStatus,
-		OnActivity:    d.broadcastActivity,
-	})
+	d.fallbackEngine = d.newAccountEngine("", "", cloneConfig(cfg), fallbackStore)
+
+	// Initialize any pre-configured accounts from config.json.
+	for _, acctCfg := range cfg.Accounts {
+		rt, initErr := d.initAccountRuntime(acctCfg, creds)
+		if initErr != nil {
+			_ = d.closeStore()
+			return nil, fmt.Errorf("daemon: inicializar conta %s: %w", acctCfg.ID, initErr)
+		}
+		d.accounts[rt.id] = rt
+		d.accountOrder = append(d.accountOrder, rt.id)
+	}
 
 	d.ipcSrv = ipc.NewServer(paths.SocketFile, d, hub)
 
 	webSrv, err := webui.NewServer(d, hub)
 	if err != nil {
-		_ = st.Close()
+		_ = d.closeStore()
 		return nil, fmt.Errorf("daemon: criar servidor web ui: %w", err)
 	}
 	d.webSrv = webSrv
@@ -153,7 +187,7 @@ func New(opts Options) (*Daemon, error) {
 	return d, nil
 }
 
-// Start runs the Web UI server, IPC Unix socket server, and sync engine until
+// Start runs the Web UI server, IPC Unix socket server, and sync engines until
 // ctx is canceled or Shutdown is invoked.
 func (d *Daemon) Start(ctx context.Context) error {
 	if ctx == nil {
@@ -173,7 +207,15 @@ func (d *Daemon) Start(ctx context.Context) error {
 
 	defer runCancel()
 
-	// Automatically attach Drive client if credentials/token are already present.
+	// Ensure local sync root has the driveway folder icon (.directory) on desktop file managers.
+	d.mu.RLock()
+	initLocalRoot := d.cfg.LocalRoot
+	d.mu.RUnlock()
+	if err := fsutil.EnsureFolderIcon(initLocalRoot, d.paths.DataDir); err != nil {
+		log.Printf("daemon: aviso ao configurar ícone da pasta local: %v", err)
+	}
+
+	// Automatically migrate legacy single-account state if needed and attach Drive clients.
 	d.attachExistingAuth(runCtx)
 
 	// 1. Start local authenticated Web UI on 127.0.0.1:0.
@@ -208,17 +250,16 @@ func (d *Daemon) Start(ctx context.Context) error {
 		return nil
 	}
 
-	// 3. Start synchronization engine in the background.
-	engineErrCh := make(chan error, 1)
-	go func() {
-		engineErrCh <- d.engine.Start(runCtx)
-	}()
+	// 3. Start synchronization engines for all configured accounts.
+	for _, rt := range d.accountsSnapshot() {
+		d.startAccountEngine(rt)
+	}
 
 	// Signal readiness once both Web UI and IPC are accepting connections.
 	d.readyOnce.Do(func() {
 		close(d.readyCh)
 	})
-	d.broadcastStatus(d.engine.Status())
+	d.broadcastStatusSnapshot()
 
 	// 4. Wait until shutdown/cancellation or fatal component failure.
 	var runErr error
@@ -230,15 +271,9 @@ func (d *Daemon) Start(ctx context.Context) error {
 		}
 		runCancel()
 		ipcErrCh = nil
-	case err := <-engineErrCh:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			runErr = err
-		}
-		runCancel()
-		engineErrCh = nil
 	}
 
-	// 5. Graceful shutdown: cancel any background auth flow, stop servers and engine, then close SQLite.
+	// 5. Graceful shutdown: cancel any background auth flow, stop servers and engines, then close SQLite.
 	runCancel()
 	d.cancelPendingAuth()
 
@@ -247,11 +282,6 @@ func (d *Daemon) Start(ctx context.Context) error {
 
 	if ipcErrCh != nil {
 		if err := <-ipcErrCh; err != nil && !errors.Is(err, context.Canceled) && runErr == nil {
-			runErr = err
-		}
-	}
-	if engineErrCh != nil {
-		if err := <-engineErrCh; err != nil && !errors.Is(err, context.Canceled) && runErr == nil {
 			runErr = err
 		}
 	}
@@ -290,24 +320,60 @@ func (d *Daemon) SocketPath() string {
 	return d.paths.SocketFile
 }
 
-// Engine returns the underlying synchronization engine.
+// Engine returns the primary account's synchronization engine, or the fallback engine
+// if no accounts are configured yet.
 func (d *Daemon) Engine() *syncer.Engine {
-	return d.engine
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if len(d.accountOrder) > 0 {
+		if rt, ok := d.accounts[d.accountOrder[0]]; ok && rt.engine != nil {
+			return rt.engine
+		}
+	}
+	return d.fallbackEngine
 }
 
-// Store returns the underlying SQLite state store.
+// Store returns the primary account's SQLite state store, or the fallback store
+// if no accounts are configured yet.
 func (d *Daemon) Store() *store.Store {
-	return d.store
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if len(d.accountOrder) > 0 {
+		if rt, ok := d.accounts[d.accountOrder[0]]; ok && rt.store != nil {
+			return rt.store
+		}
+	}
+	return d.fallbackStore
 }
 
-// Close closes the underlying SQLite store (safe to call multiple times).
+// Close closes all SQLite stores and the audit logger (safe to call multiple times).
 func (d *Daemon) Close() error {
 	return d.closeStore()
 }
 
-// Status returns the current enriched daemon status snapshot.
+// Status returns the current enriched multi-account daemon status snapshot.
 func (d *Daemon) Status(ctx context.Context) model.StatusSnapshot {
-	return d.enrichStatus(ctx, d.engine.Status())
+	return d.buildStatusSnapshot(ctx, "", nil)
+}
+
+// ListAccounts returns the status of all configured accounts in stable order.
+func (d *Daemon) ListAccounts(_ context.Context) []model.AccountStatus {
+	d.mu.RLock()
+	order := append([]string(nil), d.accountOrder...)
+	rts := make([]*accountRuntime, 0, len(order))
+	for _, id := range order {
+		if rt, ok := d.accounts[id]; ok {
+			rts = append(rts, rt)
+		}
+	}
+	acctCfgs := accountConfigMap(d.cfg.Accounts)
+	d.mu.RUnlock()
+
+	out := make([]model.AccountStatus, 0, len(rts))
+	for _, rt := range rts {
+		out = append(out, buildAccountStatus(rt, acctCfgs[rt.id], nil))
+	}
+	return out
 }
 
 // GetConfig returns a copy of the active daemon configuration.
@@ -319,6 +385,21 @@ func (d *Daemon) GetConfig(_ context.Context) model.Config {
 
 // UpdateConfig validates, persists, and applies an updated configuration.
 func (d *Daemon) UpdateConfig(_ context.Context, cfg model.Config) (model.Config, error) {
+	d.mu.RLock()
+	prevCredsPath := d.cfg.CredentialsPath
+	prevLocalRoot := d.cfg.LocalRoot
+	existingAccounts := append([]model.AccountConfig(nil), d.cfg.Accounts...)
+	hasCreds := d.hasCreds
+	d.mu.RUnlock()
+
+	// Preserve existing accounts when callers omit Accounts while saving global preferences.
+	if len(cfg.Accounts) == 0 && len(existingAccounts) > 0 {
+		cfg.Accounts = existingAccounts
+	}
+	if cfg.CredentialsPath == "" && hasCreds && prevCredsPath != "" {
+		cfg.CredentialsPath = prevCredsPath
+	}
+
 	if err := config.Validate(cfg); err != nil {
 		return model.Config{}, err
 	}
@@ -326,84 +407,205 @@ func (d *Daemon) UpdateConfig(_ context.Context, cfg model.Config) (model.Config
 		return model.Config{}, err
 	}
 
-	d.mu.Lock()
-	prevCredsPath := d.cfg.CredentialsPath
-	d.cfg = cloneConfig(cfg)
-	d.mu.Unlock()
-
+	var newCreds *auth.Credentials
 	if cfg.CredentialsPath != "" && cfg.CredentialsPath != prevCredsPath {
-		if creds, err := auth.LoadCredentials(cfg.CredentialsPath); err == nil {
-			d.authMgr.SetCredentials(creds)
-			d.mu.Lock()
-			d.hasCreds = true
-			d.mu.Unlock()
+		if loaded, err := auth.LoadCredentials(cfg.CredentialsPath); err == nil {
+			newCreds = loaded
 		}
 	}
 
-	d.engine.UpdateConfig(cloneConfig(cfg))
-	d.broadcastStatus(d.engine.Status())
+	d.mu.Lock()
+	d.cfg = cloneConfig(cfg)
+	if newCreds != nil {
+		d.creds = newCreds
+		d.hasCreds = true
+	}
+	rts := make([]*accountRuntime, 0, len(d.accountOrder))
+	for _, id := range d.accountOrder {
+		if rt, ok := d.accounts[id]; ok {
+			rts = append(rts, rt)
+		}
+	}
+	acctCfgs := accountConfigMap(d.cfg.Accounts)
+	d.mu.Unlock()
+
+	if cfg.LocalRoot != "" && cfg.LocalRoot != prevLocalRoot {
+		if err := fsutil.EnsureFolderIcon(cfg.LocalRoot, d.paths.DataDir); err != nil {
+			log.Printf("daemon: aviso ao configurar ícone da pasta local: %v", err)
+		}
+	}
+
+	if newCreds != nil {
+		for _, rt := range rts {
+			rt.authMgr.SetCredentials(newCreds)
+		}
+	}
+
+	d.fallbackEngine.UpdateConfig(cloneConfig(cfg))
+	for _, rt := range rts {
+		acctCfg, ok := acctCfgs[rt.id]
+		if !ok {
+			acctCfg = model.AccountConfig{ID: rt.id, Email: rt.email}
+		}
+		rt.engine.UpdateConfig(accountEngineConfig(cfg, acctCfg))
+	}
+
+	d.broadcastStatusSnapshot()
 	return cloneConfig(cfg), nil
 }
 
-// SyncNow triggers an immediate synchronization cycle or returns
-// syncer.ErrUnauthenticated if the user is not authenticated.
-func (d *Daemon) SyncNow(_ context.Context) error {
-	if !d.isAuthenticated() {
+// SyncNow triggers an immediate synchronization cycle for all authenticated accounts
+// or returns syncer.ErrUnauthenticated if none are authenticated.
+func (d *Daemon) SyncNow(ctx context.Context) error {
+	return d.SyncAccount(ctx, "")
+}
+
+// SyncAccount triggers an immediate synchronization cycle for accountID (or all accounts when empty).
+func (d *Daemon) SyncAccount(_ context.Context, accountID string) error {
+	if accountID == "" {
+		rts := d.accountsSnapshot()
+		triggered := 0
+		for _, rt := range rts {
+			if rt.engine.Status().State != model.StateUnauth {
+				rt.engine.TriggerSync()
+				triggered++
+			}
+		}
+		if triggered == 0 {
+			return syncer.ErrUnauthenticated
+		}
+		return nil
+	}
+
+	rt, ok := d.lookupAccount(accountID)
+	if !ok {
+		return &ipc.APIError{StatusCode: http.StatusNotFound, Message: fmt.Sprintf("conta não encontrada: %s", accountID)}
+	}
+	if rt.engine.Status().State == model.StateUnauth {
 		return syncer.ErrUnauthenticated
 	}
-	d.engine.TriggerSync()
+	rt.engine.TriggerSync()
 	return nil
 }
 
-// Pause pauses automatic synchronization.
-func (d *Daemon) Pause(_ context.Context) error {
-	d.engine.Pause()
-	d.broadcastStatus(d.engine.Status())
+// Pause pauses automatic synchronization for all accounts.
+func (d *Daemon) Pause(ctx context.Context) error {
+	return d.PauseAccount(ctx, "")
+}
+
+// PauseAccount pauses automatic synchronization for accountID (or all accounts when empty).
+func (d *Daemon) PauseAccount(_ context.Context, accountID string) error {
+	if accountID == "" {
+		rts := d.accountsSnapshot()
+		if len(rts) == 0 {
+			d.fallbackEngine.Pause()
+			d.broadcastStatusSnapshot()
+			return nil
+		}
+		for _, rt := range rts {
+			rt.engine.Pause()
+		}
+		d.setAccountsPaused("", true)
+		d.broadcastStatusSnapshot()
+		return nil
+	}
+
+	rt, ok := d.lookupAccount(accountID)
+	if !ok {
+		return &ipc.APIError{StatusCode: http.StatusNotFound, Message: fmt.Sprintf("conta não encontrada: %s", accountID)}
+	}
+	rt.engine.Pause()
+	d.setAccountsPaused(accountID, true)
+	d.broadcastStatusSnapshot()
 	return nil
 }
 
-// Resume resumes automatic synchronization and triggers a sync cycle.
-func (d *Daemon) Resume(_ context.Context) error {
-	d.engine.Resume()
-	d.broadcastStatus(d.engine.Status())
+// Resume resumes automatic synchronization and triggers a sync cycle for all accounts.
+func (d *Daemon) Resume(ctx context.Context) error {
+	return d.ResumeAccount(ctx, "")
+}
+
+// ResumeAccount resumes automatic synchronization for accountID (or all accounts when empty).
+func (d *Daemon) ResumeAccount(_ context.Context, accountID string) error {
+	if accountID == "" {
+		rts := d.accountsSnapshot()
+		if len(rts) == 0 {
+			d.fallbackEngine.Resume()
+			d.broadcastStatusSnapshot()
+			return nil
+		}
+		for _, rt := range rts {
+			rt.engine.Resume()
+		}
+		d.setAccountsPaused("", false)
+		d.broadcastStatusSnapshot()
+		return nil
+	}
+
+	rt, ok := d.lookupAccount(accountID)
+	if !ok {
+		return &ipc.APIError{StatusCode: http.StatusNotFound, Message: fmt.Sprintf("conta não encontrada: %s", accountID)}
+	}
+	rt.engine.Resume()
+	d.setAccountsPaused(accountID, false)
+	d.broadcastStatusSnapshot()
 	return nil
 }
 
 // SaveCredentials validates and saves OAuth client credentials JSON and updates
-// the active configuration and auth manager.
+// the active configuration and all account auth managers.
 func (d *Daemon) SaveCredentials(_ context.Context, raw []byte) error {
 	creds, err := auth.SaveCredentials(d.paths.CredentialsFile, raw)
 	if err != nil {
 		return err
 	}
 
-	d.mu.RLock()
+	d.mu.Lock()
 	cfg := cloneConfig(d.cfg)
-	d.mu.RUnlock()
-
 	cfg.CredentialsPath = d.paths.CredentialsFile
 	if err := config.Save(d.paths.ConfigFile, cfg); err != nil {
+		d.mu.Unlock()
 		return err
 	}
-
-	d.mu.Lock()
 	d.cfg = cloneConfig(cfg)
+	d.creds = creds
 	d.hasCreds = true
+	rts := make([]*accountRuntime, 0, len(d.accountOrder))
+	for _, id := range d.accountOrder {
+		if rt, ok := d.accounts[id]; ok {
+			rts = append(rts, rt)
+		}
+	}
+	acctCfgs := accountConfigMap(d.cfg.Accounts)
 	d.mu.Unlock()
 
-	d.authMgr.SetCredentials(creds)
-	d.engine.UpdateConfig(cloneConfig(cfg))
-	d.broadcastStatus(d.engine.Status())
+	d.fallbackEngine.UpdateConfig(cloneConfig(cfg))
+	for _, rt := range rts {
+		rt.authMgr.SetCredentials(creds)
+		acctCfg, ok := acctCfgs[rt.id]
+		if !ok {
+			acctCfg = model.AccountConfig{ID: rt.id, Email: rt.email}
+		}
+		rt.engine.UpdateConfig(accountEngineConfig(cfg, acctCfg))
+	}
+
+	d.broadcastStatusSnapshot()
 	return nil
 }
 
-// StartAuth starts a loopback OAuth 2.0 PKCE flow, returning the authorization
-// URL immediately while completing token exchange in the background.
+// StartAuth starts a loopback OAuth 2.0 PKCE flow using a temporary auth.Manager
+// so existing accounts are untouched, returning the authorization URL immediately
+// while completing token exchange and account registration in the background.
 func (d *Daemon) StartAuth(_ context.Context) (string, error) {
 	baseCtx := d.baseContext()
 	authCtx, authCancel := context.WithTimeout(baseCtx, authFlowTimeout)
 
-	authURL, waitFn, err := d.authMgr.StartAuthFlow(authCtx)
+	d.mu.RLock()
+	creds := d.creds
+	d.mu.RUnlock()
+
+	tempAuthMgr := auth.NewManager(creds, "", d.opts.HTTPClient)
+	authURL, waitFn, err := tempAuthMgr.StartAuthFlow(authCtx)
 	if err != nil {
 		authCancel()
 		return "", err
@@ -431,60 +633,464 @@ func (d *Daemon) StartAuth(_ context.Context) (string, error) {
 			return
 		}
 
-		d.attachDriveClient(authCtx, postAuthAboutTimeout)
-		d.engine.TriggerSync()
-		d.broadcastStatus(d.engine.Status())
+		if err := d.completeAuthFlow(authCtx, tempAuthMgr, tok); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("daemon: erro ao registrar conta autenticada: %v", err)
+		}
 	}()
 
 	return authURL, nil
 }
 
-// Logout signs out of Google Drive, clears stored tokens, detaches the Drive
-// client from the sync engine, and removes the cached account email.
-func (d *Daemon) Logout(ctx context.Context) error {
-	d.cancelPendingAuth()
+func (d *Daemon) completeAuthFlow(ctx context.Context, tempAuthMgr *auth.Manager, tok *auth.Token) error {
+	tempClient := d.newDriveClient(tempAuthMgr)
+	aboutCtx, cancel := context.WithTimeout(ctx, postAuthAboutTimeout)
+	email, aboutErr := tempClient.AboutEmail(aboutCtx)
+	cancel()
 
-	d.mu.Lock()
-	d.authenticated = false
-	d.mu.Unlock()
-
-	d.engine.SetDriveClient(nil, "")
-
-	if err := d.authMgr.Logout(); err != nil {
-		return err
+	accountID := config.AccountIDForEmail(email)
+	if aboutErr != nil || accountID == "" {
+		accountID = fmt.Sprintf("account-%d", time.Now().UnixNano())
 	}
 
+	tokenPath := d.paths.AccountTokenFile(accountID)
+	if err := auth.SaveToken(tokenPath, tok); err != nil {
+		return fmt.Errorf("salvar token da conta %s: %w", accountID, err)
+	}
+
+	d.mu.Lock()
+	creds := d.creds
+	cfg := cloneConfig(d.cfg)
+	existingRT, exists := d.accounts[accountID]
+	d.mu.Unlock()
+
+	newAuthMgr := auth.NewManager(creds, tokenPath, d.opts.HTTPClient)
+	driveClient := d.newDriveClient(newAuthMgr)
+
+	if exists {
+		d.mu.Lock()
+		existingRT.authMgr = newAuthMgr
+		if email != "" {
+			existingRT.email = email
+		}
+		acctEmail := existingRT.email
+		for i := range d.cfg.Accounts {
+			if d.cfg.Accounts[i].ID == accountID && email != "" {
+				d.cfg.Accounts[i].Email = email
+			}
+		}
+		updatedCfg := cloneConfig(d.cfg)
+		d.mu.Unlock()
+
+		if acctEmail != "" {
+			if kvErr := existingRT.store.SetKV(ctx, kvAccountEmail, acctEmail); kvErr != nil {
+				log.Printf("daemon: erro ao atualizar account_email em cache: %v", kvErr)
+			}
+		}
+		if err := config.Save(d.paths.ConfigFile, updatedCfg); err != nil {
+			log.Printf("daemon: erro ao salvar configuração após reconexão: %v", err)
+		}
+		existingRT.engine.SetDriveClient(driveClient, acctEmail)
+		existingRT.engine.TriggerSync()
+		d.broadcastStatusSnapshot()
+		return nil
+	}
+
+	syncAll := false
+	syncRoot := false
+	if len(cfg.Accounts) == 0 {
+		syncAll = cfg.SyncAllMyDrive
+		syncRoot = cfg.SyncRootFiles
+	}
+	acctCfg := model.AccountConfig{
+		ID:             accountID,
+		Email:          email,
+		SyncAllMyDrive: syncAll,
+		SyncRootFiles:  syncRoot,
+	}
+
+	rt, err := d.initAccountRuntime(acctCfg, creds)
+	if err != nil {
+		return err
+	}
+	rt.authMgr = newAuthMgr
+	if email != "" {
+		if kvErr := rt.store.SetKV(ctx, kvAccountEmail, email); kvErr != nil {
+			log.Printf("daemon: erro ao salvar account_email em cache: %v", kvErr)
+		}
+	}
+	rt.engine.SetDriveClient(driveClient, email)
+
+	d.mu.Lock()
+	// Re-check in case of concurrent auth completion for the same accountID.
+	if dup, dupExists := d.accounts[accountID]; dupExists {
+		d.mu.Unlock()
+		_ = rt.store.Close()
+		dup.authMgr = newAuthMgr
+		if email != "" {
+			dup.email = email
+		}
+		dup.engine.SetDriveClient(driveClient, dup.email)
+		dup.engine.TriggerSync()
+		d.broadcastStatusSnapshot()
+		return nil
+	}
+	d.accounts[accountID] = rt
+	d.accountOrder = append(d.accountOrder, accountID)
+	d.cfg.Accounts = append(d.cfg.Accounts, acctCfg)
+	updatedCfg := cloneConfig(d.cfg)
+	started := d.started
+	d.mu.Unlock()
+
+	if err := config.Save(d.paths.ConfigFile, updatedCfg); err != nil {
+		log.Printf("daemon: erro ao salvar configuração após adicionar conta: %v", err)
+	}
+
+	if started {
+		d.startAccountEngine(rt)
+	}
+	rt.engine.TriggerSync()
+	d.broadcastStatusSnapshot()
+	return nil
+}
+
+// RemoveAccount stops the account's sync engine, closes its store, deletes its
+// OAuth token, and removes it from config.json without deleting local user files.
+func (d *Daemon) RemoveAccount(ctx context.Context, accountID string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := d.store.DeleteKV(ctx, kvAccountEmail); err != nil {
-		log.Printf("daemon: erro ao remover account_email do store: %v", err)
+
+	d.mu.Lock()
+	rt, ok := d.accounts[accountID]
+	if !ok {
+		d.mu.Unlock()
+		return &ipc.APIError{StatusCode: http.StatusNotFound, Message: fmt.Sprintf("conta não encontrada: %s", accountID)}
 	}
 
-	d.broadcastStatus(d.engine.Status())
-	return nil
+	delete(d.accounts, accountID)
+	nextOrder := make([]string, 0, len(d.accountOrder))
+	for _, id := range d.accountOrder {
+		if id != accountID {
+			nextOrder = append(nextOrder, id)
+		}
+	}
+	d.accountOrder = nextOrder
+
+	nextAccounts := make([]model.AccountConfig, 0, len(d.cfg.Accounts))
+	for _, a := range d.cfg.Accounts {
+		if a.ID != accountID {
+			nextAccounts = append(nextAccounts, a)
+		}
+	}
+	d.cfg.Accounts = nextAccounts
+	cfgCopy := cloneConfig(d.cfg)
+
+	cancel := rt.cancel
+	done := rt.done
+	rt.cancel = nil
+	d.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+
+	rt.engine.SetDriveClient(nil, "")
+
+	var errs []error
+	if rt.authMgr != nil {
+		if err := rt.authMgr.Logout(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := auth.DeleteToken(d.paths.AccountTokenFile(accountID)); err != nil {
+		errs = append(errs, err)
+	}
+	if rt.store != nil {
+		if err := rt.store.DeleteKV(ctx, kvAccountEmail); err != nil {
+			log.Printf("daemon: erro ao remover account_email do store %s: %v", accountID, err)
+		}
+		if err := rt.store.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := config.Save(d.paths.ConfigFile, cfgCopy); err != nil {
+		errs = append(errs, err)
+	}
+
+	d.broadcastStatusSnapshot()
+	return errors.Join(errs...)
 }
 
-// ListRemoteFolders lists remote Google Drive folders for selective sync.
+// Logout disconnects the primary account (if any) and clears any legacy token.json
+// and fallback cached email for backward compatibility.
+func (d *Daemon) Logout(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.cancelPendingAuth()
+
+	var errs []error
+	if err := auth.DeleteToken(d.paths.TokenFile); err != nil {
+		errs = append(errs, err)
+	}
+	if d.fallbackStore != nil {
+		if err := d.fallbackStore.DeleteKV(ctx, kvAccountEmail); err != nil {
+			log.Printf("daemon: erro ao remover account_email do fallback store: %v", err)
+		}
+	}
+	d.fallbackEngine.SetDriveClient(nil, "")
+
+	d.mu.RLock()
+	var primaryID string
+	if len(d.accountOrder) > 0 {
+		primaryID = d.accountOrder[0]
+	}
+	d.mu.RUnlock()
+
+	if primaryID != "" {
+		if err := d.RemoveAccount(ctx, primaryID); err != nil {
+			errs = append(errs, err)
+		}
+		return errors.Join(errs...)
+	}
+
+	d.broadcastStatusSnapshot()
+	return errors.Join(errs...)
+}
+
+// ListRemoteFolders lists remote Google Drive folders for the primary account.
 func (d *Daemon) ListRemoteFolders(ctx context.Context, parentID string, shared bool) ([]model.RemoteFolderInfo, error) {
-	return d.engine.ListRemoteFolders(ctx, parentID, shared)
+	return d.ListAccountRemoteFolders(ctx, "", parentID, shared)
 }
 
-// GetSelectedFolders returns the currently configured selective-sync folders.
+// ListAccountRemoteFolders lists remote Google Drive folders for accountID (or primary when empty).
+func (d *Daemon) ListAccountRemoteFolders(ctx context.Context, accountID, parentID string, shared bool) ([]model.RemoteFolderInfo, error) {
+	eng, err := d.resolveAccountEngine(accountID)
+	if err != nil {
+		return nil, err
+	}
+	return eng.ListRemoteFolders(ctx, parentID, shared)
+}
+
+// GetSelectedFolders returns the currently configured selective-sync folders for the primary account.
 func (d *Daemon) GetSelectedFolders(ctx context.Context) ([]model.SelectedFolder, error) {
-	return d.engine.GetSelectedFolders(ctx)
+	return d.GetAccountSelectedFolders(ctx, "")
 }
 
-// SetSelectedFolders updates selective-sync folders and triggers a sync pass.
+// GetAccountSelectedFolders returns the selective-sync folders for accountID (or primary when empty).
+func (d *Daemon) GetAccountSelectedFolders(ctx context.Context, accountID string) ([]model.SelectedFolder, error) {
+	eng, err := d.resolveAccountEngine(accountID)
+	if err != nil {
+		return nil, err
+	}
+	return eng.GetSelectedFolders(ctx)
+}
+
+// SetSelectedFolders updates selective-sync folders for the primary account and triggers a sync pass.
 func (d *Daemon) SetSelectedFolders(ctx context.Context, folders []model.SelectedFolder, trashUnselected bool) error {
-	if err := d.engine.SetSelectedFolders(ctx, folders, trashUnselected); err != nil {
+	return d.SetAccountSelectedFolders(ctx, "", folders, trashUnselected)
+}
+
+// SetAccountSelectedFolders updates selective-sync folders for accountID (or primary when empty).
+func (d *Daemon) SetAccountSelectedFolders(ctx context.Context, accountID string, folders []model.SelectedFolder, trashUnselected bool) error {
+	eng, err := d.resolveAccountEngine(accountID)
+	if err != nil {
 		return err
 	}
-	if d.isAuthenticated() {
-		d.engine.TriggerSync()
+	if err := eng.SetSelectedFolders(ctx, folders, trashUnselected); err != nil {
+		return err
 	}
-	d.broadcastStatus(d.engine.Status())
+	if eng.Status().State != model.StateUnauth {
+		eng.TriggerSync()
+	}
+	d.broadcastStatusSnapshot()
 	return nil
+}
+
+// UpdateAccountSyncSettings updates per-account root sync settings, saves config.json,
+// applies them to the account's engine, and triggers a sync if authenticated.
+func (d *Daemon) UpdateAccountSyncSettings(_ context.Context, accountID string, syncAllMyDrive, syncRootFiles bool) (model.AccountStatus, error) {
+	d.mu.Lock()
+	rt, ok := d.accounts[accountID]
+	if !ok {
+		d.mu.Unlock()
+		return model.AccountStatus{}, &ipc.APIError{StatusCode: http.StatusNotFound, Message: fmt.Sprintf("conta não encontrada: %s", accountID)}
+	}
+
+	var updatedAcct model.AccountConfig
+	foundInCfg := false
+	for i := range d.cfg.Accounts {
+		if d.cfg.Accounts[i].ID == accountID {
+			d.cfg.Accounts[i].SyncAllMyDrive = syncAllMyDrive
+			d.cfg.Accounts[i].SyncRootFiles = syncRootFiles
+			updatedAcct = d.cfg.Accounts[i]
+			foundInCfg = true
+			break
+		}
+	}
+	if !foundInCfg {
+		updatedAcct = model.AccountConfig{
+			ID:             accountID,
+			Email:          rt.email,
+			SyncAllMyDrive: syncAllMyDrive,
+			SyncRootFiles:  syncRootFiles,
+		}
+		d.cfg.Accounts = append(d.cfg.Accounts, updatedAcct)
+	}
+	if len(d.cfg.Accounts) == 1 {
+		d.cfg.SyncAllMyDrive = syncAllMyDrive
+		d.cfg.SyncRootFiles = syncRootFiles
+	}
+	cfgCopy := cloneConfig(d.cfg)
+	engCfg := accountEngineConfig(d.cfg, updatedAcct)
+	d.mu.Unlock()
+
+	if err := config.Save(d.paths.ConfigFile, cfgCopy); err != nil {
+		return model.AccountStatus{}, err
+	}
+
+	rt.engine.UpdateConfig(engCfg)
+	if rt.engine.Status().State != model.StateUnauth {
+		rt.engine.TriggerSync()
+	}
+
+	status := buildAccountStatus(rt, updatedAcct, nil)
+	d.broadcastStatusSnapshot()
+	return status, nil
+}
+
+// ListActivity queries stored activity history across all accounts with optional filtering and pagination.
+func (d *Daemon) ListActivity(ctx context.Context, action, query string, limit, offset int) (ipc.ActivityListResponse, error) {
+	return d.ListAccountActivity(ctx, "", action, query, limit, offset)
+}
+
+// ListAccountActivity queries stored activity history for accountID (or merged across all accounts when empty).
+func (d *Daemon) ListAccountActivity(ctx context.Context, accountID, action, query string, limit, offset int) (ipc.ActivityListResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	if accountID != "" {
+		rt, ok := d.lookupAccount(accountID)
+		if !ok {
+			return ipc.ActivityListResponse{}, &ipc.APIError{StatusCode: http.StatusNotFound, Message: fmt.Sprintf("conta não encontrada: %s", accountID)}
+		}
+		entries, total, err := rt.store.QueryActivity(ctx, store.ActivityFilter{
+			Action: action,
+			Query:  query,
+			Limit:  limit,
+			Offset: offset,
+		})
+		if err != nil {
+			return ipc.ActivityListResponse{}, err
+		}
+		fillActivityAccountEmail(entries, rt.email)
+		if entries == nil {
+			entries = []model.ActivityEntry{}
+		}
+		return ipc.ActivityListResponse{
+			Entries:      entries,
+			Total:        total,
+			AuditLogPath: d.paths.AuditLogFile,
+		}, nil
+	}
+
+	rts := d.accountsSnapshot()
+	if len(rts) == 0 {
+		entries, total, err := d.fallbackStore.QueryActivity(ctx, store.ActivityFilter{
+			Action: action,
+			Query:  query,
+			Limit:  limit,
+			Offset: offset,
+		})
+		if err != nil {
+			return ipc.ActivityListResponse{}, err
+		}
+		if entries == nil {
+			entries = []model.ActivityEntry{}
+		}
+		return ipc.ActivityListResponse{
+			Entries:      entries,
+			Total:        total,
+			AuditLogPath: d.paths.AuditLogFile,
+		}, nil
+	}
+
+	if len(rts) == 1 {
+		entries, total, err := rts[0].store.QueryActivity(ctx, store.ActivityFilter{
+			Action: action,
+			Query:  query,
+			Limit:  limit,
+			Offset: offset,
+		})
+		if err != nil {
+			return ipc.ActivityListResponse{}, err
+		}
+		fillActivityAccountEmail(entries, rts[0].email)
+		if entries == nil {
+			entries = []model.ActivityEntry{}
+		}
+		return ipc.ActivityListResponse{
+			Entries:      entries,
+			Total:        total,
+			AuditLogPath: d.paths.AuditLogFile,
+		}, nil
+	}
+
+	effectiveLimit := limit
+	if effectiveLimit <= 0 {
+		effectiveLimit = recentActivityLimit
+	}
+	effectiveOffset := offset
+	if effectiveOffset < 0 {
+		effectiveOffset = 0
+	}
+	fetchLimit := effectiveOffset + effectiveLimit
+	if fetchLimit < 200 {
+		fetchLimit = 200
+	}
+
+	var merged []model.ActivityEntry
+	totalSum := 0
+	for _, rt := range rts {
+		entries, total, err := rt.store.QueryActivity(ctx, store.ActivityFilter{
+			Action: action,
+			Query:  query,
+			Limit:  fetchLimit,
+			Offset: 0,
+		})
+		if err != nil {
+			return ipc.ActivityListResponse{}, err
+		}
+		fillActivityAccountEmail(entries, rt.email)
+		totalSum += total
+		merged = append(merged, entries...)
+	}
+
+	sortActivityNewestFirst(merged)
+
+	var paged []model.ActivityEntry
+	if effectiveOffset < len(merged) {
+		end := effectiveOffset + effectiveLimit
+		if end > len(merged) {
+			end = len(merged)
+		}
+		paged = merged[effectiveOffset:end]
+	}
+	if paged == nil {
+		paged = []model.ActivityEntry{}
+	}
+	return ipc.ActivityListResponse{
+		Entries:      paged,
+		Total:        totalSum,
+		AuditLogPath: d.paths.AuditLogFile,
+	}, nil
 }
 
 // SetAutostart enables or disables systemd/FreeDesktop autostart integration.
@@ -498,7 +1104,7 @@ func (d *Daemon) SetAutostart(_ context.Context, enabled bool) error {
 	if err != nil {
 		return err
 	}
-	d.broadcastStatus(d.engine.Status())
+	d.broadcastStatusSnapshot()
 	return nil
 }
 
@@ -518,33 +1124,246 @@ func (d *Daemon) Shutdown(_ context.Context) error {
 	return nil
 }
 
-func (d *Daemon) attachExistingAuth(ctx context.Context) {
-	if !d.authMgr.HasToken() {
-		return
+func (d *Daemon) initAccountRuntime(acctCfg model.AccountConfig, creds *auth.Credentials) (*accountRuntime, error) {
+	id := acctCfg.ID
+	if id == "" {
+		id = config.AccountIDForEmail(acctCfg.Email)
+	}
+	if id == "" {
+		id = "default"
 	}
 
+	dbPath := d.paths.AccountDBFile(id)
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		return nil, fmt.Errorf("criar diretório de banco da conta %s: %w", id, err)
+	}
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("abrir banco da conta %s: %w", id, err)
+	}
+
+	tokenPath := d.paths.AccountTokenFile(id)
+	if err := os.MkdirAll(filepath.Dir(tokenPath), 0o700); err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("criar diretório de token da conta %s: %w", id, err)
+	}
+	authMgr := auth.NewManager(creds, tokenPath, d.opts.HTTPClient)
+
 	d.mu.RLock()
-	hasCreds := d.hasCreds
+	baseCfg := cloneConfig(d.cfg)
 	d.mu.RUnlock()
 
+	eng := d.newAccountEngine(id, acctCfg.Email, accountEngineConfig(baseCfg, acctCfg), st)
+	if acctCfg.Paused {
+		eng.Pause()
+	}
+
+	return &accountRuntime{
+		id:      id,
+		email:   acctCfg.Email,
+		authMgr: authMgr,
+		store:   st,
+		engine:  eng,
+	}, nil
+}
+
+func (d *Daemon) newAccountEngine(accountID, email string, cfg model.Config, st *store.Store) *syncer.Engine {
+	return syncer.NewEngine(syncer.Options{
+		Config:        cfg,
+		Store:         st,
+		TrashDataHome: d.opts.TrashDataHome,
+		Debounce:      d.opts.Debounce,
+		Now:           d.opts.Now,
+		OnStatus: func(snap model.StatusSnapshot) {
+			if accountID == "" {
+				d.broadcastStatusSnapshot()
+				return
+			}
+			d.broadcastStatusFor(accountID, &snap)
+		},
+		OnActivity: func(act model.ActivityEntry) {
+			if act.AccountEmail == "" && email != "" {
+				act.AccountEmail = email
+			}
+			d.broadcastActivity(act)
+		},
+	})
+}
+
+func (d *Daemon) startAccountEngine(rt *accountRuntime) {
+	d.mu.Lock()
+	if !d.started || d.runCtx == nil || rt.cancel != nil {
+		d.mu.Unlock()
+		return
+	}
+	acctCtx, acctCancel := context.WithCancel(d.runCtx)
+	done := make(chan struct{})
+	rt.cancel = acctCancel
+	rt.done = done
+	d.mu.Unlock()
+
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		defer close(done)
+		if err := rt.engine.Start(acctCtx); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("daemon: engine da conta %s encerrou com erro: %v", rt.id, err)
+		}
+	}()
+}
+
+func (d *Daemon) attachExistingAuth(ctx context.Context) {
+	d.mu.RLock()
+	hasCreds := d.hasCreds
+	creds := d.creds
+	numAccounts := len(d.accountOrder)
+	d.mu.RUnlock()
+
+	// Transparent migration from single-account legacy paths (token.json + state.db).
+	if numAccounts == 0 {
+		d.migrateLegacyAccount(ctx, creds, hasCreds)
+	}
+
+	for _, rt := range d.accountsSnapshot() {
+		d.attachAccountRuntimeAuth(ctx, rt, hasCreds)
+	}
+}
+
+func (d *Daemon) migrateLegacyAccount(ctx context.Context, creds *auth.Credentials, hasCreds bool) {
+	legacyAuthMgr := auth.NewManager(creds, d.paths.TokenFile, d.opts.HTTPClient)
+	if !legacyAuthMgr.HasToken() {
+		return
+	}
 	if !hasCreds {
-		// Allow pre-seeded unexpired access tokens (e.g., in tests) without credentials.json.
 		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_, err := d.authMgr.AccessToken(probeCtx)
+		_, err := legacyAuthMgr.AccessToken(probeCtx)
 		cancel()
 		if err != nil {
 			return
 		}
 	}
 
-	// If a cached email already exists, attach immediately without blocking startup
-	// (important for fast offline boot) and refresh the email in the background.
-	if cached, ok, err := d.store.GetKV(ctx, kvAccountEmail); err == nil && ok && cached != "" {
-		client := d.newDriveClient()
+	var email string
+	if cached, ok, err := d.fallbackStore.GetKV(ctx, kvAccountEmail); err == nil && ok && cached != "" {
+		email = cached
+	} else {
+		tempClient := d.newDriveClient(legacyAuthMgr)
+		aboutCtx, cancel := context.WithTimeout(ctx, startupAboutTimeout)
+		aboutEmail, err := tempClient.AboutEmail(aboutCtx)
+		cancel()
+		if err == nil && aboutEmail != "" {
+			email = aboutEmail
+		}
+	}
+
+	accountID := config.AccountIDForEmail(email)
+	if accountID == "" {
+		accountID = "default"
+	}
+
+	// Copy legacy token.json to per-account token path if not already migrated.
+	acctTokenPath := d.paths.AccountTokenFile(accountID)
+	if tok, err := auth.LoadToken(d.paths.TokenFile); err == nil && tok != nil {
+		if _, statErr := os.Stat(acctTokenPath); errors.Is(statErr, os.ErrNotExist) {
+			if saveErr := auth.SaveToken(acctTokenPath, tok); saveErr != nil {
+				log.Printf("daemon: erro ao migrar token legado para %s: %v", acctTokenPath, saveErr)
+			}
+		}
+	}
+
+	// Copy legacy state.db to per-account DB path if not already migrated,
+	// preserving baseline sync_nodes, selected_folders, and cached account_email.
+	acctDBPath := d.paths.AccountDBFile(accountID)
+	if _, statErr := os.Stat(acctDBPath); errors.Is(statErr, os.ErrNotExist) {
+		if copyErr := d.copyFallbackDBTo(acctDBPath); copyErr != nil {
+			log.Printf("daemon: aviso ao migrar banco legado para %s: %v", acctDBPath, copyErr)
+		}
+	}
+
+	d.mu.RLock()
+	cfg := cloneConfig(d.cfg)
+	d.mu.RUnlock()
+
+	acctCfg := model.AccountConfig{
+		ID:             accountID,
+		Email:          email,
+		SyncAllMyDrive: cfg.SyncAllMyDrive,
+		SyncRootFiles:  cfg.SyncRootFiles,
+	}
+
+	rt, err := d.initAccountRuntime(acctCfg, creds)
+	if err != nil {
+		log.Printf("daemon: erro ao inicializar conta migrada %s: %v", accountID, err)
+		return
+	}
+	if email != "" {
+		_ = rt.store.SetKV(ctx, kvAccountEmail, email)
+	}
+
+	d.mu.Lock()
+	d.accounts[accountID] = rt
+	d.accountOrder = append(d.accountOrder, accountID)
+	d.cfg.Accounts = append(d.cfg.Accounts, acctCfg)
+	cfgCopy := cloneConfig(d.cfg)
+	d.mu.Unlock()
+
+	if err := config.Save(d.paths.ConfigFile, cfgCopy); err != nil {
+		log.Printf("daemon: erro ao salvar config após migração de conta: %v", err)
+	}
+}
+
+func (d *Daemon) copyFallbackDBTo(destPath string) error {
+	if _, err := os.Stat(d.paths.DBFile); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
+		return err
+	}
+	if d.fallbackStore != nil {
+		_ = d.fallbackStore.Close()
+	}
+	err := copyFileAtomic(d.paths.DBFile, destPath)
+	reopened, reopenErr := store.Open(d.paths.DBFile)
+	if reopenErr == nil {
+		d.fallbackStore = reopened
+		// Rebuild fallbackEngine so it holds the reopened fallbackStore if ever accessed.
+		d.mu.RLock()
+		cfgCopy := cloneConfig(d.cfg)
+		d.mu.RUnlock()
+		d.fallbackEngine = d.newAccountEngine("", "", cfgCopy, reopened)
+	}
+	return errors.Join(err, reopenErr)
+}
+
+func (d *Daemon) attachAccountRuntimeAuth(ctx context.Context, rt *accountRuntime, hasCreds bool) {
+	if !rt.authMgr.HasToken() {
+		return
+	}
+
+	if !hasCreds {
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, err := rt.authMgr.AccessToken(probeCtx)
+		cancel()
+		if err != nil {
+			return
+		}
+	}
+
+	client := d.newDriveClient(rt.authMgr)
+
+	cached := rt.email
+	if cached == "" {
+		if kvEmail, ok, err := rt.store.GetKV(ctx, kvAccountEmail); err == nil && ok && kvEmail != "" {
+			cached = kvEmail
+		}
+	}
+
+	if cached != "" {
 		d.mu.Lock()
-		d.authenticated = true
+		rt.email = cached
 		d.mu.Unlock()
-		d.engine.SetDriveClient(client, cached)
+		_ = rt.store.SetKV(ctx, kvAccountEmail, cached)
+		rt.engine.SetDriveClient(client, cached)
 
 		d.wg.Add(1)
 		go func() {
@@ -552,43 +1371,48 @@ func (d *Daemon) attachExistingAuth(ctx context.Context) {
 			aboutCtx, cancel := context.WithTimeout(ctx, startupAboutTimeout)
 			email, err := client.AboutEmail(aboutCtx)
 			cancel()
-			if err == nil && email != "" && email != cached && d.isAuthenticated() {
-				_ = d.store.SetKV(ctx, kvAccountEmail, email)
-				d.engine.SetDriveClient(client, email)
-				d.broadcastStatus(d.engine.Status())
+			if err == nil && email != "" && email != cached && rt.authMgr.HasToken() {
+				_ = rt.store.SetKV(ctx, kvAccountEmail, email)
+				d.mu.Lock()
+				rt.email = email
+				for i := range d.cfg.Accounts {
+					if d.cfg.Accounts[i].ID == rt.id {
+						d.cfg.Accounts[i].Email = email
+					}
+				}
+				cfgCopy := cloneConfig(d.cfg)
+				d.mu.Unlock()
+				_ = config.Save(d.paths.ConfigFile, cfgCopy)
+				rt.engine.SetDriveClient(client, email)
+				d.broadcastStatusSnapshot()
 			}
 		}()
 		return
 	}
 
-	d.attachDriveClient(ctx, startupAboutTimeout)
-}
-
-func (d *Daemon) attachDriveClient(ctx context.Context, aboutTimeout time.Duration) {
-	client := d.newDriveClient()
-
-	aboutCtx, cancel := context.WithTimeout(ctx, aboutTimeout)
+	aboutCtx, cancel := context.WithTimeout(ctx, startupAboutTimeout)
 	email, err := client.AboutEmail(aboutCtx)
 	cancel()
 
 	if err == nil && email != "" {
-		if kvErr := d.store.SetKV(ctx, kvAccountEmail, email); kvErr != nil {
+		if kvErr := rt.store.SetKV(ctx, kvAccountEmail, email); kvErr != nil {
 			log.Printf("daemon: erro ao salvar account_email em cache: %v", kvErr)
 		}
-	} else {
-		if cached, ok, kvErr := d.store.GetKV(ctx, kvAccountEmail); kvErr == nil && ok {
-			email = cached
+		d.mu.Lock()
+		rt.email = email
+		for i := range d.cfg.Accounts {
+			if d.cfg.Accounts[i].ID == rt.id {
+				d.cfg.Accounts[i].Email = email
+			}
 		}
+		cfgCopy := cloneConfig(d.cfg)
+		d.mu.Unlock()
+		_ = config.Save(d.paths.ConfigFile, cfgCopy)
 	}
-
-	d.mu.Lock()
-	d.authenticated = true
-	d.mu.Unlock()
-
-	d.engine.SetDriveClient(client, email)
+	rt.engine.SetDriveClient(client, email)
 }
 
-func (d *Daemon) newDriveClient() *drive.HTTPClient {
+func (d *Daemon) newDriveClient(tp drive.TokenProvider) *drive.HTTPClient {
 	var opts []drive.Option
 	if d.opts.DriveBaseURL != "" {
 		opts = append(opts, drive.WithBaseURL(d.opts.DriveBaseURL))
@@ -599,10 +1423,10 @@ func (d *Daemon) newDriveClient() *drive.HTTPClient {
 	if d.opts.HTTPClient != nil {
 		opts = append(opts, drive.WithHTTPClient(d.opts.HTTPClient))
 	}
-	return drive.NewHTTPClient(d.authMgr, opts...)
+	return drive.NewHTTPClient(tp, opts...)
 }
 
-func (d *Daemon) enrichStatus(ctx context.Context, snap model.StatusSnapshot) model.StatusSnapshot {
+func (d *Daemon) buildStatusSnapshot(ctx context.Context, overrideID string, overrideSnap *model.StatusSnapshot) model.StatusSnapshot {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -610,32 +1434,107 @@ func (d *Daemon) enrichStatus(ctx context.Context, snap model.StatusSnapshot) mo
 	d.mu.RLock()
 	webURL := d.webUIURL
 	localRoot := d.cfg.LocalRoot
-	authenticated := d.authenticated
+	hasCreds := d.hasCreds
+	order := append([]string(nil), d.accountOrder...)
+	rts := make([]*accountRuntime, 0, len(order))
+	for _, id := range order {
+		if rt, ok := d.accounts[id]; ok {
+			rts = append(rts, rt)
+		}
+	}
+	acctCfgs := accountConfigMap(d.cfg.Accounts)
 	d.mu.RUnlock()
 
-	if !authenticated {
-		snap.State = model.StateUnauth
-		snap.AccountEmail = ""
-		snap.LastError = ""
-	}
-	snap.WebUIURL = webURL
-	snap.AutostartOn = d.autostartMgr.IsEnabled()
-	if snap.LocalRoot == "" {
-		snap.LocalRoot = localRoot
+	snap := model.StatusSnapshot{
+		State:          model.StateUnauth,
+		LocalRoot:      localRoot,
+		WebUIURL:       webURL,
+		HasCredentials: hasCreds,
+		AutostartOn:    d.autostartMgr.IsEnabled(),
+		Accounts:       make([]model.AccountStatus, 0, len(rts)),
+		RecentActivity: []model.ActivityEntry{},
 	}
 
-	if acts, err := d.store.ListRecentActivity(ctx, recentActivityLimit); err == nil {
-		snap.RecentActivity = acts
+	if len(rts) == 0 {
+		if acts, err := d.fallbackStore.ListRecentActivity(ctx, recentActivityLimit); err == nil && acts != nil {
+			snap.RecentActivity = acts
+		}
+		return snap
 	}
-	if snap.RecentActivity == nil {
-		snap.RecentActivity = []model.ActivityEntry{}
+
+	bestRank := 0
+	var latestSync *time.Time
+	var authEmails []string
+	var recentAll []model.ActivityEntry
+
+	for _, rt := range rts {
+		var engSnapPtr *model.StatusSnapshot
+		if overrideID == rt.id && overrideSnap != nil {
+			engSnapPtr = overrideSnap
+		}
+		acctStatus := buildAccountStatus(rt, acctCfgs[rt.id], engSnapPtr)
+		snap.Accounts = append(snap.Accounts, acctStatus)
+
+		rank := statePriorityRank(acctStatus.State)
+		if rank > bestRank {
+			bestRank = rank
+			snap.State = acctStatus.State
+		}
+
+		if acctStatus.State != model.StateUnauth && acctStatus.Email != "" {
+			authEmails = append(authEmails, acctStatus.Email)
+		}
+		if snap.CurrentFile == "" && acctStatus.CurrentFile != "" {
+			snap.CurrentFile = acctStatus.CurrentFile
+		}
+		if snap.LastError == "" && acctStatus.LastError != "" {
+			snap.LastError = acctStatus.LastError
+		}
+		snap.ProgressDone += acctStatus.ProgressDone
+		snap.ProgressTotal += acctStatus.ProgressTotal
+		snap.PendingCount += acctStatus.PendingCount
+
+		if acctStatus.LastSyncAt != nil {
+			if latestSync == nil || acctStatus.LastSyncAt.After(*latestSync) {
+				t := *acctStatus.LastSyncAt
+				latestSync = &t
+			}
+		}
+
+		if acts, err := rt.store.ListRecentActivity(ctx, recentActivityLimit); err == nil && len(acts) > 0 {
+			fillActivityAccountEmail(acts, acctStatus.Email)
+			recentAll = append(recentAll, acts...)
+		}
+	}
+
+	snap.LastSyncAt = latestSync
+
+	if snap.State == model.StateUnauth {
+		snap.AccountEmail = ""
+		snap.LastError = ""
+	} else if len(authEmails) == 1 {
+		snap.AccountEmail = authEmails[0]
+	} else if len(authEmails) > 1 {
+		snap.AccountEmail = fmt.Sprintf("%s (+%d)", authEmails[0], len(authEmails)-1)
+	}
+
+	if len(recentAll) > 0 {
+		sortActivityNewestFirst(recentAll)
+		if len(recentAll) > recentActivityLimit {
+			recentAll = recentAll[:recentActivityLimit]
+		}
+		snap.RecentActivity = recentAll
 	}
 
 	return snap
 }
 
-func (d *Daemon) broadcastStatus(snap model.StatusSnapshot) {
-	enriched := d.enrichStatus(context.Background(), snap)
+func (d *Daemon) broadcastStatusSnapshot() {
+	d.broadcastStatusFor("", nil)
+}
+
+func (d *Daemon) broadcastStatusFor(overrideID string, overrideSnap *model.StatusSnapshot) {
+	enriched := d.buildStatusSnapshot(context.Background(), overrideID, overrideSnap)
 	d.hub.Publish(ipc.Event{
 		Type:   ipc.EventTypeStatus,
 		Status: &enriched,
@@ -643,6 +1542,11 @@ func (d *Daemon) broadcastStatus(snap model.StatusSnapshot) {
 }
 
 func (d *Daemon) broadcastActivity(act model.ActivityEntry) {
+	if d.auditLog != nil {
+		if err := d.auditLog.Log(act); err != nil {
+			log.Printf("daemon: erro ao gravar log de auditoria: %v", err)
+		}
+	}
 	entry := act
 	d.hub.Publish(ipc.Event{
 		Type:     ipc.EventTypeActivity,
@@ -650,10 +1554,62 @@ func (d *Daemon) broadcastActivity(act model.ActivityEntry) {
 	})
 }
 
-func (d *Daemon) isAuthenticated() bool {
+func (d *Daemon) lookupAccount(accountID string) (*accountRuntime, bool) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	return d.authenticated
+	rt, ok := d.accounts[accountID]
+	return rt, ok
+}
+
+func (d *Daemon) accountsSnapshot() []*accountRuntime {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	out := make([]*accountRuntime, 0, len(d.accountOrder))
+	for _, id := range d.accountOrder {
+		if rt, ok := d.accounts[id]; ok {
+			out = append(out, rt)
+		}
+	}
+	return out
+}
+
+func (d *Daemon) resolveAccountEngine(accountID string) (*syncer.Engine, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if accountID != "" {
+		rt, ok := d.accounts[accountID]
+		if !ok {
+			return nil, &ipc.APIError{StatusCode: http.StatusNotFound, Message: fmt.Sprintf("conta não encontrada: %s", accountID)}
+		}
+		return rt.engine, nil
+	}
+	if len(d.accountOrder) > 0 {
+		if rt, ok := d.accounts[d.accountOrder[0]]; ok && rt.engine != nil {
+			return rt.engine, nil
+		}
+	}
+	return d.fallbackEngine, nil
+}
+
+func (d *Daemon) setAccountsPaused(accountID string, paused bool) {
+	d.mu.Lock()
+	changed := false
+	for i := range d.cfg.Accounts {
+		if accountID == "" || d.cfg.Accounts[i].ID == accountID {
+			if d.cfg.Accounts[i].Paused != paused {
+				d.cfg.Accounts[i].Paused = paused
+				changed = true
+			}
+		}
+	}
+	cfgCopy := cloneConfig(d.cfg)
+	d.mu.Unlock()
+
+	if changed {
+		if err := config.Save(d.paths.ConfigFile, cfgCopy); err != nil {
+			log.Printf("daemon: erro ao salvar estado de pausa: %v", err)
+		}
+	}
 }
 
 func (d *Daemon) baseContext() context.Context {
@@ -678,9 +1634,31 @@ func (d *Daemon) cancelPendingAuth() {
 func (d *Daemon) closeStore() error {
 	var err error
 	d.closeOnce.Do(func() {
-		if d.store != nil {
-			err = d.store.Close()
+		var errs []error
+		if d.auditLog != nil {
+			if e := d.auditLog.Close(); e != nil {
+				errs = append(errs, e)
+			}
 		}
+		d.mu.RLock()
+		rts := make([]*accountRuntime, 0, len(d.accounts))
+		for _, rt := range d.accounts {
+			rts = append(rts, rt)
+		}
+		d.mu.RUnlock()
+		for _, rt := range rts {
+			if rt.store != nil {
+				if e := rt.store.Close(); e != nil {
+					errs = append(errs, e)
+				}
+			}
+		}
+		if d.fallbackStore != nil {
+			if e := d.fallbackStore.Close(); e != nil {
+				errs = append(errs, e)
+			}
+		}
+		err = errors.Join(errs...)
 	})
 	return err
 }
@@ -715,12 +1693,17 @@ func resolvePaths(p config.Paths) (config.Paths, error) {
 	if out.DataDir == "" {
 		if out.DBFile != "" {
 			out.DataDir = filepath.Dir(out.DBFile)
+		} else if out.AuditLogFile != "" {
+			out.DataDir = filepath.Dir(out.AuditLogFile)
 		} else {
 			out.DataDir = defaults.DataDir
 		}
 	}
 	if out.DBFile == "" {
 		out.DBFile = filepath.Join(out.DataDir, "state.db")
+	}
+	if out.AuditLogFile == "" {
+		out.AuditLogFile = filepath.Join(out.DataDir, "audit.log")
 	}
 
 	if out.RuntimeDir == "" {
@@ -737,7 +1720,7 @@ func resolvePaths(p config.Paths) (config.Paths, error) {
 	return out, nil
 }
 
-func loadInitialCredentials(cfg model.Config, paths config.Paths) *auth.Credentials {
+func loadInitialCredentials(cfg model.Config, paths config.Paths) (*auth.Credentials, string) {
 	candidates := []string{}
 	if cfg.CredentialsPath != "" {
 		candidates = append(candidates, cfg.CredentialsPath)
@@ -748,13 +1731,13 @@ func loadInitialCredentials(cfg model.Config, paths config.Paths) *auth.Credenti
 	for _, p := range candidates {
 		creds, err := auth.LoadCredentials(p)
 		if err == nil {
-			return creds
+			return creds, p
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			log.Printf("daemon: ignorando credenciais inválidas em %s: %v", p, err)
 		}
 	}
-	return nil
+	return nil, ""
 }
 
 func newAutostartManager(opts Options, paths config.Paths) (*autostart.Manager, error) {
@@ -787,5 +1770,138 @@ func cloneConfig(cfg model.Config) model.Config {
 	if cfg.IgnorePatterns != nil {
 		out.IgnorePatterns = append([]string(nil), cfg.IgnorePatterns...)
 	}
+	if cfg.Accounts != nil {
+		out.Accounts = append([]model.AccountConfig(nil), cfg.Accounts...)
+	}
 	return out
+}
+
+func accountEngineConfig(globalCfg model.Config, acctCfg model.AccountConfig) model.Config {
+	cfg := cloneConfig(globalCfg)
+	cfg.SyncAllMyDrive = acctCfg.SyncAllMyDrive
+	cfg.SyncRootFiles = acctCfg.SyncRootFiles
+	return cfg
+}
+
+func accountConfigMap(accounts []model.AccountConfig) map[string]model.AccountConfig {
+	m := make(map[string]model.AccountConfig, len(accounts))
+	for _, a := range accounts {
+		m[a.ID] = a
+	}
+	return m
+}
+
+func buildAccountStatus(rt *accountRuntime, acctCfg model.AccountConfig, engSnapOverride *model.StatusSnapshot) model.AccountStatus {
+	var engSnap model.StatusSnapshot
+	if engSnapOverride != nil {
+		engSnap = *engSnapOverride
+	} else {
+		engSnap = rt.engine.Status()
+	}
+
+	email := engSnap.AccountEmail
+	if email == "" {
+		email = rt.email
+	}
+	if email == "" {
+		email = acctCfg.Email
+	}
+
+	state := engSnap.State
+	if state == "" {
+		state = model.StateUnauth
+	}
+
+	return model.AccountStatus{
+		ID:             rt.id,
+		Email:          email,
+		State:          state,
+		CurrentFile:    engSnap.CurrentFile,
+		ProgressDone:   engSnap.ProgressDone,
+		ProgressTotal:  engSnap.ProgressTotal,
+		PendingCount:   engSnap.PendingCount,
+		LastSyncAt:     engSnap.LastSyncAt,
+		LastError:      engSnap.LastError,
+		SyncAllMyDrive: acctCfg.SyncAllMyDrive,
+		SyncRootFiles:  acctCfg.SyncRootFiles,
+	}
+}
+
+func statePriorityRank(state model.SyncState) int {
+	switch state {
+	case model.StateError:
+		return 5
+	case model.StateSyncing:
+		return 4
+	case model.StatePaused:
+		return 3
+	case model.StateIdle:
+		return 2
+	case model.StateUnauth:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func fillActivityAccountEmail(entries []model.ActivityEntry, email string) {
+	if email == "" {
+		return
+	}
+	for i := range entries {
+		if entries[i].AccountEmail == "" {
+			entries[i].AccountEmail = email
+		}
+	}
+}
+
+func sortActivityNewestFirst(entries []model.ActivityEntry) {
+	sort.SliceStable(entries, func(i, j int) bool {
+		if !entries[i].Timestamp.Equal(entries[j].Timestamp) {
+			return entries[i].Timestamp.After(entries[j].Timestamp)
+		}
+		return entries[i].ID > entries[j].ID
+	})
+}
+
+func copyFileAtomic(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	dir := filepath.Dir(dst)
+	tmp, err := os.CreateTemp(dir, ".db-copy-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

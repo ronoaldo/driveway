@@ -25,6 +25,7 @@ type mockController struct {
 	cfg             model.Config
 	remoteFolders   []model.RemoteFolderInfo
 	selectedFolders []model.SelectedFolder
+	activityResp    ActivityListResponse
 	authURL         string
 
 	lastCreds           []byte
@@ -32,6 +33,10 @@ type mockController struct {
 	lastRemoteShared    bool
 	lastSelectedFolders []model.SelectedFolder
 	lastTrashUnselected bool
+	lastActivityAction  string
+	lastActivityQuery   string
+	lastActivityLimit   int
+	lastActivityOffset  int
 	lastAutostart       bool
 
 	syncNowCalls  int
@@ -50,6 +55,7 @@ type mockController struct {
 	listRemoteErr      error
 	getSelectedErr     error
 	setSelectedErr     error
+	listActivityErr    error
 	setAutostartErr    error
 	shutdownErr        error
 }
@@ -155,6 +161,19 @@ func (m *mockController) SetSelectedFolders(_ context.Context, folders []model.S
 	return nil
 }
 
+func (m *mockController) ListActivity(_ context.Context, action, query string, limit, offset int) (ActivityListResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastActivityAction = action
+	m.lastActivityQuery = query
+	m.lastActivityLimit = limit
+	m.lastActivityOffset = offset
+	if m.listActivityErr != nil {
+		return ActivityListResponse{}, m.listActivityErr
+	}
+	return m.activityResp, nil
+}
+
 func (m *mockController) SetAutostart(_ context.Context, enabled bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -233,6 +252,13 @@ func TestRoundTripAllEndpoints(t *testing.T) {
 		},
 		selectedFolders: []model.SelectedFolder{
 			{DriveID: "f1", Name: "Projects", ParentID: "root", LocalSubdir: "Projects"},
+		},
+		activityResp: ActivityListResponse{
+			Entries: []model.ActivityEntry{
+				{ID: 10, Timestamp: now, Action: "upload", Path: "docs/report.odt", Detail: "enviado"},
+			},
+			Total:        42,
+			AuditLogPath: "/home/user/.local/share/driveway/audit.log",
 		},
 	}
 
@@ -378,6 +404,18 @@ func TestRoundTripAllEndpoints(t *testing.T) {
 		t.Errorf("SetSelectedFolders captured (%+v, %v)", ctrl.lastSelectedFolders, ctrl.lastTrashUnselected)
 	}
 
+	// ListActivity
+	gotActivity, err := client.ListActivity(ctx, "upload", "report", 25, 50)
+	if err != nil {
+		t.Fatalf("ListActivity failed: %v", err)
+	}
+	if !reflect.DeepEqual(gotActivity, ctrl.activityResp) {
+		t.Errorf("ListActivity mismatch:\ngot:  %+v\nwant: %+v", gotActivity, ctrl.activityResp)
+	}
+	if ctrl.lastActivityAction != "upload" || ctrl.lastActivityQuery != "report" || ctrl.lastActivityLimit != 25 || ctrl.lastActivityOffset != 50 {
+		t.Errorf("ListActivity params = (%q, %q, %d, %d)", ctrl.lastActivityAction, ctrl.lastActivityQuery, ctrl.lastActivityLimit, ctrl.lastActivityOffset)
+	}
+
 	// SetAutostart
 	if err := client.SetAutostart(ctx, true); err != nil {
 		t.Fatalf("SetAutostart(true) failed: %v", err)
@@ -430,6 +468,7 @@ func TestErrorPropagation(t *testing.T) {
 		listRemoteErr:      errors.New("drive api unavailable"),
 		getSelectedErr:     errors.New("db read error"),
 		setSelectedErr:     errors.New("db write error"),
+		listActivityErr:    errors.New("activity query failed"),
 		setAutostartErr:    errors.New("desktop file permission denied"),
 		shutdownErr:        errors.New("shutdown blocked"),
 	}
@@ -481,6 +520,8 @@ func TestErrorPropagation(t *testing.T) {
 	assertAPIError(t, "GetSelectedFolders", err, http.StatusInternalServerError, "db read error")
 
 	assertAPIError(t, "SetSelectedFolders", client.SetSelectedFolders(ctx, nil, false), http.StatusInternalServerError, "db write error")
+	_, err = client.ListActivity(ctx, "", "", 0, 0)
+	assertAPIError(t, "ListActivity", err, http.StatusInternalServerError, "activity query failed")
 	assertAPIError(t, "SetAutostart", client.SetAutostart(ctx, true), http.StatusInternalServerError, "desktop file permission denied")
 	assertAPIError(t, "Shutdown", client.Shutdown(ctx), http.StatusInternalServerError, "shutdown blocked")
 }
@@ -512,6 +553,18 @@ func TestHandlerBadRequestsAndNilSlices(t *testing.T) {
 		t.Errorf("bad json status = %d, want 400", resp.StatusCode)
 	}
 
+	// Invalid limit and offset query parameters
+	for _, path := range []string{"/v1/activity?limit=abc", "/v1/activity?offset=xyz"} {
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s status = %d, want 400", path, resp.StatusCode)
+		}
+	}
+
 	// Nil slices serialize as [] rather than null
 	for _, path := range []string{"/v1/folders/remote", "/v1/folders/selected"} {
 		rec := httptest.NewRecorder()
@@ -523,6 +576,16 @@ func TestHandlerBadRequestsAndNilSlices(t *testing.T) {
 		if body := strings.TrimSpace(rec.Body.String()); body != "[]" {
 			t.Errorf("GET %s body = %q, want \"[]\"", path, body)
 		}
+	}
+
+	rec := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/v1/activity", nil)
+	srv.Handler().ServeHTTP(rec, r)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/activity status = %d, want 200", rec.Code)
+	}
+	if body := strings.TrimSpace(rec.Body.String()); !strings.Contains(body, `"entries":[]`) {
+		t.Errorf("GET /v1/activity body = %q, want non-null empty entries []", body)
 	}
 }
 
@@ -785,4 +848,243 @@ func TestBroadcasterSlowConsumerAndConcurrency(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+type mockAccountController struct {
+	mockController
+
+	accounts            []model.AccountStatus
+	removedAccountID    string
+	syncedAccountID     string
+	pausedAccountID     string
+	resumedAccountID    string
+	lastSyncSettingsID  string
+	lastSyncAll         bool
+	lastSyncRoot        bool
+	lastAcctFolderID    string
+	lastAcctActivityID  string
+}
+
+func (m *mockAccountController) ListAccounts(context.Context) []model.AccountStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]model.AccountStatus(nil), m.accounts...)
+}
+
+func (m *mockAccountController) RemoveAccount(_ context.Context, accountID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.removedAccountID = accountID
+	return nil
+}
+
+func (m *mockAccountController) SyncAccount(_ context.Context, accountID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.syncedAccountID = accountID
+	return nil
+}
+
+func (m *mockAccountController) PauseAccount(_ context.Context, accountID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pausedAccountID = accountID
+	return nil
+}
+
+func (m *mockAccountController) ResumeAccount(_ context.Context, accountID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.resumedAccountID = accountID
+	return nil
+}
+
+func (m *mockAccountController) ListAccountRemoteFolders(_ context.Context, accountID, parentID string, shared bool) ([]model.RemoteFolderInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastAcctFolderID = accountID
+	m.lastRemoteParentID = parentID
+	m.lastRemoteShared = shared
+	return m.remoteFolders, nil
+}
+
+func (m *mockAccountController) GetAccountSelectedFolders(_ context.Context, accountID string) ([]model.SelectedFolder, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastAcctFolderID = accountID
+	return m.selectedFolders, nil
+}
+
+func (m *mockAccountController) SetAccountSelectedFolders(_ context.Context, accountID string, folders []model.SelectedFolder, trashUnselected bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastAcctFolderID = accountID
+	m.lastSelectedFolders = append([]model.SelectedFolder(nil), folders...)
+	m.lastTrashUnselected = trashUnselected
+	return nil
+}
+
+func (m *mockAccountController) UpdateAccountSyncSettings(_ context.Context, accountID string, syncAllMyDrive, syncRootFiles bool) (model.AccountStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastSyncSettingsID = accountID
+	m.lastSyncAll = syncAllMyDrive
+	m.lastSyncRoot = syncRootFiles
+	return model.AccountStatus{
+		ID:             accountID,
+		Email:          "acct@example.com",
+		State:          model.StateIdle,
+		SyncAllMyDrive: syncAllMyDrive,
+		SyncRootFiles:  syncRootFiles,
+	}, nil
+}
+
+func (m *mockAccountController) ListAccountActivity(_ context.Context, accountID, action, query string, limit, offset int) (ActivityListResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastAcctActivityID = accountID
+	m.lastActivityAction = action
+	m.lastActivityQuery = query
+	m.lastActivityLimit = limit
+	m.lastActivityOffset = offset
+	return m.activityResp, nil
+}
+
+func TestMultiAccountEndpointsAndFallback(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "multi.sock")
+	ctrl := &mockAccountController{
+		mockController: mockController{
+			authURL: "https://accounts.google.com/o/oauth2/auth?state=multi",
+			remoteFolders: []model.RemoteFolderInfo{
+				{DriveID: "f1", Name: "Work", ParentID: "root"},
+			},
+			selectedFolders: []model.SelectedFolder{
+				{DriveID: "f1", Name: "Work", LocalSubdir: "Work", Recursive: true},
+			},
+			activityResp: ActivityListResponse{
+				Entries: []model.ActivityEntry{{ID: 1, AccountEmail: "a@example.com", Action: "download", Path: "a.txt"}},
+				Total:   1,
+			},
+		},
+		accounts: []model.AccountStatus{
+			{ID: "a-example-com", Email: "a@example.com", State: model.StateIdle, SyncRootFiles: true},
+			{ID: "b-example-com", Email: "b@example.com", State: model.StatePaused},
+		},
+	}
+
+	_, cancel, errCh := startTestServer(t, sockPath, ctrl, NewBroadcaster())
+	defer func() {
+		cancel()
+		<-errCh
+	}()
+
+	client := NewClient(sockPath)
+	defer client.Close()
+	ctx := context.Background()
+
+	// GET /v1/accounts
+	accts, err := client.ListAccounts(ctx)
+	if err != nil {
+		t.Fatalf("ListAccounts failed: %v", err)
+	}
+	if len(accts) != 2 || accts[0].ID != "a-example-com" || accts[1].State != model.StatePaused {
+		t.Fatalf("unexpected accounts: %+v", accts)
+	}
+
+	// POST /v1/accounts/auth/start
+	resp, err := client.httpClient.Post(ipcBaseURL+"/v1/accounts/auth/start", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /v1/accounts/auth/start failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/accounts/auth/start status = %d, want 200", resp.StatusCode)
+	}
+
+	// POST /v1/accounts/{id}/sync, pause, resume
+	if err := client.SyncAccount(ctx, "a-example-com"); err != nil {
+		t.Fatalf("SyncAccount failed: %v", err)
+	}
+	if ctrl.syncedAccountID != "a-example-com" {
+		t.Errorf("syncedAccountID = %q, want a-example-com", ctrl.syncedAccountID)
+	}
+	if err := client.PauseAccount(ctx, "b-example-com"); err != nil {
+		t.Fatalf("PauseAccount failed: %v", err)
+	}
+	if ctrl.pausedAccountID != "b-example-com" {
+		t.Errorf("pausedAccountID = %q, want b-example-com", ctrl.pausedAccountID)
+	}
+	if err := client.ResumeAccount(ctx, "b-example-com"); err != nil {
+		t.Fatalf("ResumeAccount failed: %v", err)
+	}
+	if ctrl.resumedAccountID != "b-example-com" {
+		t.Errorf("resumedAccountID = %q, want b-example-com", ctrl.resumedAccountID)
+	}
+
+	// Query param ?account= on /v1/sync/*
+	if err := client.doJSON(ctx, http.MethodPost, "/v1/sync/now?account=a-example-com", nil, nil); err != nil {
+		t.Fatalf("POST /v1/sync/now?account=... failed: %v", err)
+	}
+	if err := client.doJSON(ctx, http.MethodPost, "/v1/sync/pause?account=a-example-com", nil, nil); err != nil {
+		t.Fatalf("POST /v1/sync/pause?account=... failed: %v", err)
+	}
+	if err := client.doJSON(ctx, http.MethodPost, "/v1/sync/resume?account=a-example-com", nil, nil); err != nil {
+		t.Fatalf("POST /v1/sync/resume?account=... failed: %v", err)
+	}
+
+	// PUT /v1/accounts/{id}/sync-settings
+	updatedAcct, err := client.UpdateAccountSyncSettings(ctx, "a-example-com", false, true)
+	if err != nil {
+		t.Fatalf("UpdateAccountSyncSettings failed: %v", err)
+	}
+	if ctrl.lastSyncSettingsID != "a-example-com" || ctrl.lastSyncAll || !ctrl.lastSyncRoot || !updatedAcct.SyncRootFiles {
+		t.Errorf("unexpected sync settings update: %+v", updatedAcct)
+	}
+
+	// ?account= on folders & activity
+	if _, err := client.ListAccountRemoteFolders(ctx, "a-example-com", "root", false); err != nil {
+		t.Fatalf("ListAccountRemoteFolders failed: %v", err)
+	}
+	if ctrl.lastAcctFolderID != "a-example-com" {
+		t.Errorf("lastAcctFolderID = %q, want a-example-com", ctrl.lastAcctFolderID)
+	}
+	if _, err := client.GetAccountSelectedFolders(ctx, "b-example-com"); err != nil {
+		t.Fatalf("GetAccountSelectedFolders failed: %v", err)
+	}
+	if ctrl.lastAcctFolderID != "b-example-com" {
+		t.Errorf("lastAcctFolderID = %q, want b-example-com", ctrl.lastAcctFolderID)
+	}
+	if err := client.SetAccountSelectedFolders(ctx, "a-example-com", ctrl.selectedFolders, true); err != nil {
+		t.Fatalf("SetAccountSelectedFolders failed: %v", err)
+	}
+	if ctrl.lastAcctFolderID != "a-example-com" || !ctrl.lastTrashUnselected {
+		t.Errorf("SetAccountSelectedFolders mismatch")
+	}
+	if _, err := client.ListAccountActivity(ctx, "a-example-com", "download", "a", 5, 0); err != nil {
+		t.Fatalf("ListAccountActivity failed: %v", err)
+	}
+	if ctrl.lastAcctActivityID != "a-example-com" {
+		t.Errorf("lastAcctActivityID = %q, want a-example-com", ctrl.lastAcctActivityID)
+	}
+
+	// DELETE /v1/accounts/{id}
+	if err := client.RemoveAccount(ctx, "b-example-com"); err != nil {
+		t.Fatalf("RemoveAccount failed: %v", err)
+	}
+	if ctrl.removedAccountID != "b-example-com" {
+		t.Errorf("removedAccountID = %q, want b-example-com", ctrl.removedAccountID)
+	}
+
+	// Verify non-AccountController fallback returns 501 for account-specific calls.
+	legacySrv := NewServer("", &mockController{}, NewBroadcaster())
+	ts := httptest.NewServer(legacySrv.Handler())
+	defer ts.Close()
+	r, err := http.Get(ts.URL + "/v1/folders/selected?account=foo")
+	if err != nil {
+		t.Fatalf("GET legacy fallback: %v", err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusNotImplemented {
+		t.Errorf("legacy ?account= status = %d, want 501", r.StatusCode)
+	}
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/ronoaldo/driveway/internal/auth"
 	"github.com/ronoaldo/driveway/internal/config"
 	"github.com/ronoaldo/driveway/internal/daemon"
+	"github.com/ronoaldo/driveway/internal/ipc"
 	"github.com/ronoaldo/driveway/internal/model"
 	"github.com/ronoaldo/driveway/internal/testutil/fakedrive"
 )
@@ -316,5 +317,131 @@ func TestCLIUISpawnsDaemonWhenOffline(t *testing.T) {
 	}
 	if !strings.HasPrefix(openedURL, "http://127.0.0.1:") {
 		t.Fatalf("expected openedURL to be local http URL, got %q", openedURL)
+	}
+}
+
+type fakeCLIMultiController struct {
+	status           model.StatusSnapshot
+	lastSyncAccount  string
+	lastPauseAccount string
+	lastResAccount   string
+	lastRemovedAcct  string
+	lastFolderAcct   string
+}
+
+func (f *fakeCLIMultiController) Status(context.Context) model.StatusSnapshot { return f.status }
+func (f *fakeCLIMultiController) GetConfig(context.Context) model.Config      { return model.Config{} }
+func (f *fakeCLIMultiController) UpdateConfig(_ context.Context, c model.Config) (model.Config, error) {
+	return c, nil
+}
+func (f *fakeCLIMultiController) SyncNow(context.Context) error                    { return nil }
+func (f *fakeCLIMultiController) Pause(context.Context) error                      { return nil }
+func (f *fakeCLIMultiController) Resume(context.Context) error                     { return nil }
+func (f *fakeCLIMultiController) SaveCredentials(context.Context, []byte) error    { return nil }
+func (f *fakeCLIMultiController) StartAuth(context.Context) (string, error)        { return "", nil }
+func (f *fakeCLIMultiController) Logout(context.Context) error                     { return nil }
+func (f *fakeCLIMultiController) ListRemoteFolders(context.Context, string, bool) ([]model.RemoteFolderInfo, error) {
+	return nil, nil
+}
+func (f *fakeCLIMultiController) GetSelectedFolders(context.Context) ([]model.SelectedFolder, error) {
+	return nil, nil
+}
+func (f *fakeCLIMultiController) SetSelectedFolders(context.Context, []model.SelectedFolder, bool) error {
+	return nil
+}
+func (f *fakeCLIMultiController) ListActivity(context.Context, string, string, int, int) (ipc.ActivityListResponse, error) {
+	return ipc.ActivityListResponse{}, nil
+}
+func (f *fakeCLIMultiController) SetAutostart(context.Context, bool) error { return nil }
+func (f *fakeCLIMultiController) Shutdown(context.Context) error           { return nil }
+func (f *fakeCLIMultiController) ListAccounts(context.Context) []model.AccountStatus {
+	return f.status.Accounts
+}
+func (f *fakeCLIMultiController) RemoveAccount(_ context.Context, id string) error {
+	f.lastRemovedAcct = id
+	return nil
+}
+func (f *fakeCLIMultiController) SyncAccount(_ context.Context, id string) error {
+	f.lastSyncAccount = id
+	return nil
+}
+func (f *fakeCLIMultiController) PauseAccount(_ context.Context, id string) error {
+	f.lastPauseAccount = id
+	return nil
+}
+func (f *fakeCLIMultiController) ResumeAccount(_ context.Context, id string) error {
+	f.lastResAccount = id
+	return nil
+}
+func (f *fakeCLIMultiController) ListAccountRemoteFolders(_ context.Context, id, _ string, _ bool) ([]model.RemoteFolderInfo, error) {
+	f.lastFolderAcct = id
+	return []model.RemoteFolderInfo{{DriveID: "d1", Name: "Pasta-" + id}}, nil
+}
+func (f *fakeCLIMultiController) GetAccountSelectedFolders(_ context.Context, id string) ([]model.SelectedFolder, error) {
+	f.lastFolderAcct = id
+	return []model.SelectedFolder{{DriveID: "d1", Name: "Pasta-" + id, LocalSubdir: "Pasta-" + id}}, nil
+}
+func (f *fakeCLIMultiController) SetAccountSelectedFolders(context.Context, string, []model.SelectedFolder, bool) error {
+	return nil
+}
+func (f *fakeCLIMultiController) UpdateAccountSyncSettings(_ context.Context, id string, syncAll, syncRoot bool) (model.AccountStatus, error) {
+	return model.AccountStatus{ID: id, SyncAllMyDrive: syncAll, SyncRootFiles: syncRoot}, nil
+}
+func (f *fakeCLIMultiController) ListAccountActivity(context.Context, string, string, string, int, int) (ipc.ActivityListResponse, error) {
+	return ipc.ActivityListResponse{}, nil
+}
+
+func TestCLIMultiAccountFlagsAndStatus(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "multi.sock")
+	ctrl := &fakeCLIMultiController{
+		status: model.StatusSnapshot{
+			State:        model.StateIdle,
+			AccountEmail: "alice@example.com (+1)",
+			LocalRoot:    "/home/user/Driveway",
+			Accounts: []model.AccountStatus{
+				{ID: "alice-example-com", Email: "alice@example.com", State: model.StateIdle},
+				{ID: "bob-example-com", Email: "bob@example.com", State: model.StatePaused},
+			},
+		},
+	}
+
+	srv := ipc.NewServer(sock, ctrl, ipc.NewBroadcaster())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Start(ctx) }()
+	select {
+	case <-srv.Ready():
+	case err := <-errCh:
+		t.Fatalf("ipc server start failed: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for ipc server")
+	}
+
+	app := &cliApp{}
+
+	code, out, errOut := runCLI(app, "status", "--socket", sock)
+	if code != 0 || !strings.Contains(out, "alice@example.com") || !strings.Contains(out, "bob@example.com") || !strings.Contains(out, "Contas Google (2):") {
+		t.Fatalf("multi status failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	for _, tc := range []struct {
+		args []string
+	}{
+		{[]string{"sync", "--account", "bob-example-com", "--socket", sock}},
+		{[]string{"pause", "--account", "bob-example-com", "--socket", sock}},
+		{[]string{"resume", "--account", "bob-example-com", "--socket", sock}},
+		{[]string{"folders", "list", "--account", "alice-example-com", "--socket", sock}},
+		{[]string{"folders", "selected", "--account", "bob-example-com", "--socket", sock}},
+		{[]string{"auth", "logout", "--account", "bob-example-com", "--socket", sock}},
+	} {
+		code, _, errOut := runCLI(app, tc.args...)
+		if code != 0 {
+			t.Fatalf("command %v failed: code=%d err=%q", tc.args, code, errOut)
+		}
+	}
+
+	if ctrl.lastSyncAccount != "bob-example-com" || ctrl.lastPauseAccount != "bob-example-com" || ctrl.lastResAccount != "bob-example-com" || ctrl.lastRemovedAcct != "bob-example-com" || ctrl.lastFolderAcct != "bob-example-com" {
+		t.Fatalf("unexpected controller account captures: %+v", ctrl)
 	}
 }

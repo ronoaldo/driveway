@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -313,8 +314,8 @@ func TestDaemonStartupWithExistingTokenSyncAndLogout(t *testing.T) {
 		t.Fatalf("SyncNow failed: %v", err)
 	}
 
-	// Wait for local file to appear from sync.
-	targetFile := filepath.Join(localRoot, "Projetos", "notas.txt")
+	// Wait for local file to appear from sync under account-scoped Drive directory.
+	targetFile := filepath.Join(localRoot, "usuario@exemplo.com", "Drive", "Projetos", "notas.txt")
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if data, err := os.ReadFile(targetFile); err == nil && string(data) == "olá mundo" {
@@ -355,6 +356,111 @@ func TestDaemonStartupWithExistingTokenSyncAndLogout(t *testing.T) {
 	}
 	if _, ok, err := d.Store().GetKV(ctx, "account_email"); err != nil || ok {
 		t.Fatalf("expected account_email deleted from store, got ok=%v err=%v", ok, err)
+	}
+}
+
+func TestDaemonAuditLogAndListActivityIPC(t *testing.T) {
+	paths := tempPaths(t)
+	// Leave paths.AuditLogFile empty to verify resolvePaths defaults it under DataDir.
+	localRoot := filepath.Join(t.TempDir(), "Drive")
+	cfg := config.DefaultConfig()
+	cfg.LocalRoot = localRoot
+	cfg.SyncAllMyDrive = true
+	cfg.PollIntervalSec = 60
+	if err := config.Save(paths.ConfigFile, cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	fake := fakedrive.NewServer()
+	defer fake.Close()
+	fake.SetAccountEmail("audit@exemplo.com")
+	fake.SetRequiredBearer("audit-access-token")
+	fake.AddFile("relatorio.txt", "root", "text/plain", []byte("dados de auditoria"))
+
+	rawCreds := []byte(`{"installed":{"client_id":"cid","client_secret":"csec","auth_uri":"http://127.0.0.1/auth","token_uri":"http://127.0.0.1/token"}}`)
+	if _, err := auth.SaveCredentials(paths.CredentialsFile, rawCreds); err != nil {
+		t.Fatalf("save creds: %v", err)
+	}
+	if err := auth.SaveToken(paths.TokenFile, &auth.Token{
+		AccessToken:  "audit-access-token",
+		RefreshToken: "audit-refresh-token",
+		TokenType:    "Bearer",
+		Expiry:       time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("save token: %v", err)
+	}
+
+	d, cancel, errCh := startTestDaemon(t, daemon.Options{
+		Paths:                     paths,
+		DriveBaseURL:              fake.URL() + "/drive/v3",
+		DriveUploadURL:            fake.URL() + "/upload/drive/v3",
+		TrashDataHome:             filepath.Join(t.TempDir(), "trash"),
+		Debounce:                  50 * time.Millisecond,
+		DisableAutostartSystemctl: true,
+	})
+	defer func() {
+		cancel()
+		waitDaemonStop(t, errCh)
+	}()
+
+	client := ipc.NewClient(d.SocketPath())
+	defer client.Close()
+
+	ctx, ctxCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer ctxCancel()
+
+	if err := client.SyncNow(ctx); err != nil {
+		t.Fatalf("SyncNow failed: %v", err)
+	}
+
+	wantAuditPath := filepath.Join(paths.DataDir, "audit.log")
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(wantAuditPath)
+		if err == nil && strings.Contains(string(raw), "relatorio.txt") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	info, err := os.Stat(wantAuditPath)
+	if err != nil {
+		t.Fatalf("stat audit.log: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("audit.log perm = %#o, want 0600", perm)
+	}
+
+	auditBytes, err := os.ReadFile(wantAuditPath)
+	if err != nil {
+		t.Fatalf("read audit.log: %v", err)
+	}
+	if !strings.Contains(string(auditBytes), "\tdownload\t") || !strings.Contains(string(auditBytes), "relatorio.txt") {
+		t.Fatalf("expected download entry for relatorio.txt in audit.log, got:\n%s", string(auditBytes))
+	}
+
+	// Verify filtered ListActivity over IPC returns entries and audit_log_path.
+	actResp, err := client.ListActivity(ctx, "download", "relatorio", 10, 0)
+	if err != nil {
+		t.Fatalf("ListActivity failed: %v", err)
+	}
+	if actResp.AuditLogPath != wantAuditPath {
+		t.Errorf("AuditLogPath = %q, want %q", actResp.AuditLogPath, wantAuditPath)
+	}
+	if actResp.Total < 1 || len(actResp.Entries) < 1 {
+		t.Fatalf("expected at least 1 matching activity entry, got total=%d len=%d", actResp.Total, len(actResp.Entries))
+	}
+	if actResp.Entries[0].Action != "download" || !strings.Contains(actResp.Entries[0].Path, "relatorio.txt") {
+		t.Errorf("unexpected first activity entry: %+v", actResp.Entries[0])
+	}
+
+	// Non-matching filter returns empty non-nil slice and total=0.
+	emptyResp, err := client.ListActivity(ctx, "error", "inexistente", 10, 0)
+	if err != nil {
+		t.Fatalf("ListActivity empty failed: %v", err)
+	}
+	if emptyResp.Total != 0 || len(emptyResp.Entries) != 0 {
+		t.Errorf("expected empty response, got %+v", emptyResp)
 	}
 }
 
@@ -506,4 +612,300 @@ func TestDaemonSaveCredentialsAndOAuthFlow(t *testing.T) {
 	}
 	snap, _ := client.Status(ctx)
 	t.Fatalf("OAuth flow did not attach authenticated client in time; last status: %+v", snap)
+}
+
+func TestDaemonAutoDetectsCredentialsWithoutConfigField(t *testing.T) {
+	paths := tempPaths(t)
+	cfg := config.DefaultConfig()
+	cfg.LocalRoot = filepath.Join(t.TempDir(), "Drive")
+	cfg.CredentialsPath = "" // explicitly empty in config.json
+	if err := config.Save(paths.ConfigFile, cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	rawCreds := []byte(`{"installed":{"client_id":"cid","client_secret":"csec","auth_uri":"http://127.0.0.1/auth","token_uri":"http://127.0.0.1/token"}}`)
+	if _, err := auth.SaveCredentials(paths.CredentialsFile, rawCreds); err != nil {
+		t.Fatalf("save creds: %v", err)
+	}
+
+	d, cancel, errCh := startTestDaemon(t, daemon.Options{
+		Paths:                     paths,
+		Debounce:                  50 * time.Millisecond,
+		DisableAutostartSystemctl: true,
+	})
+	defer func() {
+		cancel()
+		waitDaemonStop(t, errCh)
+	}()
+
+	client := ipc.NewClient(d.SocketPath())
+	defer client.Close()
+	ctx := context.Background()
+
+	gotCfg, err := client.GetConfig(ctx)
+	if err != nil {
+		t.Fatalf("GetConfig failed: %v", err)
+	}
+	if gotCfg.CredentialsPath != paths.CredentialsFile {
+		t.Fatalf("GetConfig.CredentialsPath = %q, want %q", gotCfg.CredentialsPath, paths.CredentialsFile)
+	}
+
+	snap, err := client.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if !snap.HasCredentials {
+		t.Fatalf("Status.HasCredentials = false, want true")
+	}
+}
+
+func TestDaemonMultiAccountWorkflow(t *testing.T) {
+	paths := tempPaths(t)
+	localRoot := filepath.Join(t.TempDir(), "Drive")
+	cfg := config.DefaultConfig()
+	cfg.LocalRoot = localRoot
+	cfg.PollIntervalSec = 60
+	if err := config.Save(paths.ConfigFile, cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	fakeAlice := fakedrive.NewServer()
+	defer fakeAlice.Close()
+	fakeAlice.SetAccountEmail("alice@exemplo.com")
+	fakeAlice.SetRequiredBearer("token-code-alice")
+	folder := fakeAlice.AddFolder("Docs", "root")
+	fakeAlice.AddFile("a.txt", folder.ID, "text/plain", []byte("conteudo-a"))
+
+	fakeBob := fakedrive.NewServer()
+	defer fakeBob.Close()
+	fakeBob.SetAccountEmail("bob@exemplo.com")
+	fakeBob.SetRequiredBearer("token-code-bob")
+	bobFolder := fakeBob.AddFolder("Pessoal", "root")
+	fakeBob.AddFile("b.txt", bobFolder.ID, "text/plain", []byte("conteudo-b"))
+
+	aliceURL, _ := url.Parse(fakeAlice.URL())
+	bobURL, _ := url.Parse(fakeBob.URL())
+	aliceProxy := httputil.NewSingleHostReverseProxy(aliceURL)
+	bobProxy := httputil.NewSingleHostReverseProxy(bobURL)
+
+	driveRouter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Authorization"), "token-code-bob") {
+			bobProxy.ServeHTTP(w, r)
+			return
+		}
+		aliceProxy.ServeHTTP(w, r)
+	}))
+	defer driveRouter.Close()
+
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			_ = r.ParseForm()
+			code := r.FormValue("code")
+			tok := "token-" + code
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  tok,
+				"refresh_token": "refresh-" + code,
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer oauthSrv.Close()
+
+	d, cancel, errCh := startTestDaemon(t, daemon.Options{
+		Paths:                     paths,
+		DriveBaseURL:              driveRouter.URL + "/drive/v3",
+		DriveUploadURL:            driveRouter.URL + "/upload/drive/v3",
+		TrashDataHome:             filepath.Join(t.TempDir(), "trash"),
+		Debounce:                  50 * time.Millisecond,
+		DisableAutostartSystemctl: true,
+	})
+	defer func() {
+		cancel()
+		waitDaemonStop(t, errCh)
+	}()
+
+	client := ipc.NewClient(d.SocketPath())
+	defer client.Close()
+	ctx, ctxCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer ctxCancel()
+
+	rawCreds := []byte(`{"installed":{"client_id":"cid","client_secret":"csec","auth_uri":"` + oauthSrv.URL + `/auth","token_uri":"` + oauthSrv.URL + `/token"}}`)
+	if err := client.SaveCredentials(ctx, rawCreds); err != nil {
+		t.Fatalf("SaveCredentials failed: %v", err)
+	}
+
+	completeOAuth := func(email, code string) {
+		t.Helper()
+		authURL, err := client.StartAuth(ctx)
+		if err != nil {
+			t.Fatalf("StartAuth(%s) failed: %v", email, err)
+		}
+		parsed, err := url.Parse(authURL)
+		if err != nil {
+			t.Fatalf("parse authURL: %v", err)
+		}
+		cbURL := parsed.Query().Get("redirect_uri") + "?code=" + url.QueryEscape(code) + "&state=" + url.QueryEscape(parsed.Query().Get("state"))
+		cbResp, err := http.Get(cbURL)
+		if err != nil {
+			t.Fatalf("OAuth callback(%s) failed: %v", email, err)
+		}
+		cbResp.Body.Close()
+	}
+
+	// Connect first account.
+	completeOAuth("alice@exemplo.com", "code-alice")
+	aliceID := config.AccountIDForEmail("alice@exemplo.com")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		accts, err := client.ListAccounts(ctx)
+		if err == nil && len(accts) == 1 && accts[0].Email == "alice@exemplo.com" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	// Connect second account without overwriting first account.
+	completeOAuth("bob@exemplo.com", "code-bob")
+	bobID := config.AccountIDForEmail("bob@exemplo.com")
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		accts, err := client.ListAccounts(ctx)
+		if err == nil && len(accts) == 2 && accts[1].Email == "bob@exemplo.com" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	accts, err := client.ListAccounts(ctx)
+	if err != nil || len(accts) != 2 {
+		t.Fatalf("expected 2 accounts, got %+v (err=%v)", accts, err)
+	}
+	if accts[0].ID != aliceID || accts[1].ID != bobID {
+		t.Fatalf("unexpected account order: %+v", accts)
+	}
+
+	// Verify per-account token files exist.
+	for _, id := range []string{aliceID, bobID} {
+		if _, err := os.Stat(paths.AccountTokenFile(id)); err != nil {
+			t.Fatalf("expected token file for %s: %v", id, err)
+		}
+	}
+
+	// Update sync settings on alice only.
+	updatedAlice, err := client.UpdateAccountSyncSettings(ctx, aliceID, false, true)
+	if err != nil {
+		t.Fatalf("UpdateAccountSyncSettings failed: %v", err)
+	}
+	if updatedAlice.SyncAllMyDrive || !updatedAlice.SyncRootFiles {
+		t.Fatalf("unexpected updatedAlice: %+v", updatedAlice)
+	}
+
+	// UpdateConfig with nil Accounts preserves both accounts.
+	cfgUpdate := cfg
+	cfgUpdate.Accounts = nil
+	cfgUpdate.PollIntervalSec = 90
+	savedCfg, err := client.UpdateConfig(ctx, cfgUpdate)
+	if err != nil {
+		t.Fatalf("UpdateConfig failed: %v", err)
+	}
+	if len(savedCfg.Accounts) != 2 {
+		t.Fatalf("UpdateConfig dropped accounts: %+v", savedCfg.Accounts)
+	}
+
+	// Wait for any triggered sync passes (from UpdateAccountSyncSettings / UpdateConfig)
+	// to settle back to idle before testing PauseAccount(bob) aggregation.
+	settled := false
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		accts, err := client.ListAccounts(ctx)
+		if err == nil && len(accts) == 2 && accts[0].State == model.StateIdle && accts[1].State == model.StateIdle {
+			settled = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !settled {
+		accts, _ := client.ListAccounts(ctx)
+		t.Fatalf("accounts did not settle to idle after UpdateConfig: %+v", accts)
+	}
+
+	// Pause bob only -> bob paused, alice not paused, aggregated status is paused.
+	if err := client.PauseAccount(ctx, bobID); err != nil {
+		t.Fatalf("PauseAccount(bob) failed: %v", err)
+	}
+	snap, err := client.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if snap.State != model.StatePaused || len(snap.Accounts) != 2 {
+		t.Fatalf("expected aggregated StatePaused with 2 accounts, got state=%q accounts=%+v", snap.State, snap.Accounts)
+	}
+	if snap.Accounts[0].State == model.StatePaused || snap.Accounts[1].State != model.StatePaused {
+		t.Fatalf("expected only bob paused, got %+v", snap.Accounts)
+	}
+
+	if err := client.ResumeAccount(ctx, bobID); err != nil {
+		t.Fatalf("ResumeAccount(bob) failed: %v", err)
+	}
+
+	// Per-account selective folders & sync on alice.
+	if err := client.SetAccountSelectedFolders(ctx, aliceID, []model.SelectedFolder{{
+		DriveID:     folder.ID,
+		Name:        folder.Name,
+		ParentID:    "root",
+		LocalSubdir: folder.Name,
+		Recursive:   true,
+	}}, false); err != nil {
+		t.Fatalf("SetAccountSelectedFolders failed: %v", err)
+	}
+	if err := client.SyncAccount(ctx, aliceID); err != nil {
+		t.Fatalf("SyncAccount(alice) failed: %v", err)
+	}
+	aliceFile := filepath.Join(localRoot, "alice@exemplo.com", "Drive", "Docs", "a.txt")
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(aliceFile); err == nil && string(data) == "conteudo-a" {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if data, err := os.ReadFile(aliceFile); err != nil || string(data) != "conteudo-a" {
+		t.Fatalf("expected alice synced file at %s, got data=%q err=%v", aliceFile, string(data), err)
+	}
+
+	// Activity query per account and merged.
+	aliceAct, err := client.ListAccountActivity(ctx, aliceID, "", "", 10, 0)
+	if err != nil || aliceAct.Total == 0 {
+		t.Fatalf("expected alice activity entries, got %+v err=%v", aliceAct, err)
+	}
+	allAct, err := client.ListAccountActivity(ctx, "", "", "", 10, 0)
+	if err != nil || allAct.Total < aliceAct.Total {
+		t.Fatalf("expected merged activity >= alice, got %+v err=%v", allAct, err)
+	}
+
+	// Nonexistent account returns 404 APIError.
+	if err := client.SyncAccount(ctx, "nao-existe"); err == nil {
+		t.Fatalf("expected 404 error for nonexistent account")
+	}
+
+	// Remove bob: token removed, alice remains, local files untouched.
+	if err := client.RemoveAccount(ctx, bobID); err != nil {
+		t.Fatalf("RemoveAccount(bob) failed: %v", err)
+	}
+	if _, err := os.Stat(paths.AccountTokenFile(bobID)); !os.IsNotExist(err) {
+		t.Fatalf("expected bob token deleted, stat err=%v", err)
+	}
+	accts, err = client.ListAccounts(ctx)
+	if err != nil || len(accts) != 1 || accts[0].ID != aliceID {
+		t.Fatalf("expected only alice remaining, got %+v (err=%v)", accts, err)
+	}
+	if _, err := os.Stat(aliceFile); err != nil {
+		t.Fatalf("expected alice local file preserved: %v", err)
+	}
 }

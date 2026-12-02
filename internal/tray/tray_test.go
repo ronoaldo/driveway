@@ -307,6 +307,17 @@ func TestFormatToolTipAllStates(t *testing.T) {
 			wantDesc: "Sincronizado (ana@example.com)",
 		},
 		{
+			name: "idle with multiple accounts",
+			snap: model.StatusSnapshot{
+				State: model.StateIdle,
+				Accounts: []model.AccountStatus{
+					{ID: "ana-example-com", Email: "ana@example.com", State: model.StateIdle},
+					{ID: "bob-example-com", Email: "bob@example.com", State: model.StateIdle},
+				},
+			},
+			wantDesc: "Sincronizado (2 contas)",
+		},
+		{
 			name: "syncing file and progress",
 			snap: model.StatusSnapshot{
 				State:         model.StateSyncing,

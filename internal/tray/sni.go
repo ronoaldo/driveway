@@ -256,6 +256,14 @@ func FormatToolTip(snap model.StatusSnapshot) ToolTip {
 func FormatStatusSubtitle(snap model.StatusSnapshot) string {
 	switch snap.State {
 	case model.StateIdle:
+		if len(snap.Accounts) > 1 {
+			return fmt.Sprintf("Sincronizado (%d contas)", len(snap.Accounts))
+		}
+		if len(snap.Accounts) == 1 {
+			if email := strings.TrimSpace(snap.Accounts[0].Email); email != "" {
+				return fmt.Sprintf("Sincronizado (%s)", email)
+			}
+		}
 		if email := strings.TrimSpace(snap.AccountEmail); email != "" {
 			return fmt.Sprintf("Sincronizado (%s)", email)
 		}

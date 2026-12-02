@@ -39,17 +39,28 @@ const (
 	StateUnauth  SyncState = "unauthenticated"
 )
 
+// AccountConfig stores per-account persistent configuration for multi-account synchronization.
+type AccountConfig struct {
+	ID             string `json:"id"`
+	Email          string `json:"email"`
+	SyncAllMyDrive bool   `json:"sync_all_my_drive"`
+	SyncRootFiles  bool   `json:"sync_root_files"`
+	Paused         bool   `json:"paused,omitempty"`
+}
+
 // Config stores user-configurable settings for driveway.
 type Config struct {
-	LocalRoot           string        `json:"local_root"`
-	CredentialsPath     string        `json:"credentials_path"`
-	PollIntervalSec     int           `json:"poll_interval_sec"`
-	FullScanIntervalMin int           `json:"full_scan_interval_min"`
-	WorkspaceMode       WorkspaceMode `json:"workspace_mode"`
-	ExportFormat        ExportFormat  `json:"export_format"`
-	SyncAllMyDrive      bool          `json:"sync_all_my_drive"`
-	IgnorePatterns      []string      `json:"ignore_patterns"`
-	DesktopNotify       bool          `json:"desktop_notify"`
+	LocalRoot           string          `json:"local_root"`
+	CredentialsPath     string          `json:"credentials_path"`
+	PollIntervalSec     int             `json:"poll_interval_sec"`
+	FullScanIntervalMin int             `json:"full_scan_interval_min"`
+	WorkspaceMode       WorkspaceMode   `json:"workspace_mode"`
+	ExportFormat        ExportFormat    `json:"export_format"`
+	SyncAllMyDrive      bool            `json:"sync_all_my_drive"`
+	SyncRootFiles       bool            `json:"sync_root_files"`
+	IgnorePatterns      []string        `json:"ignore_patterns"`
+	DesktopNotify       bool            `json:"desktop_notify"`
+	Accounts            []AccountConfig `json:"accounts,omitempty"`
 }
 
 // SelectedFolder represents a remote Drive folder selected for synchronization.
@@ -60,6 +71,7 @@ type SelectedFolder struct {
 	IsShared    bool   `json:"is_shared"`
 	ShortcutID  string `json:"shortcut_id"`
 	LocalSubdir string `json:"local_subdir"`
+	Recursive   bool   `json:"recursive"`
 }
 
 // SyncNode represents the baseline state of a synchronized file or folder.
@@ -84,11 +96,12 @@ type SyncNode struct {
 
 // ActivityEntry represents a single sync action recorded for user visibility.
 type ActivityEntry struct {
-	ID        int64     `json:"id"`
-	Timestamp time.Time `json:"timestamp"`
-	Action    string    `json:"action"` // upload, download, export, trash_local, trash_remote, conflict, warning, error
-	Path      string    `json:"path"`
-	Detail    string    `json:"detail"`
+	ID           int64     `json:"id"`
+	Timestamp    time.Time `json:"timestamp"`
+	AccountEmail string    `json:"account_email,omitempty"`
+	Action       string    `json:"action"` // upload, download, export, trash_local, trash_remote, conflict, warning, error
+	Path         string    `json:"path"`
+	Detail       string    `json:"detail"`
 }
 
 // RemoteFolderInfo describes a remote Drive folder returned for selective sync browsing.
@@ -101,12 +114,28 @@ type RemoteFolderInfo struct {
 	HasKids    bool   `json:"has_kids"`
 }
 
+// AccountStatus reports the point-in-time status of a single connected Google account.
+type AccountStatus struct {
+	ID             string     `json:"id"`
+	Email          string     `json:"email"`
+	State          SyncState  `json:"state"`
+	CurrentFile    string     `json:"current_file,omitempty"`
+	ProgressDone   int        `json:"progress_done"`
+	ProgressTotal  int        `json:"progress_total"`
+	PendingCount   int        `json:"pending_count"`
+	LastSyncAt     *time.Time `json:"last_sync_at,omitempty"`
+	LastError      string     `json:"last_error,omitempty"`
+	SyncAllMyDrive bool       `json:"sync_all_my_drive"`
+	SyncRootFiles  bool       `json:"sync_root_files"`
+}
+
 // StatusSnapshot is the point-in-time daemon status broadcast to CLI, Tray, and Web UI.
 type StatusSnapshot struct {
 	State          SyncState       `json:"state"`
 	AccountEmail   string          `json:"account_email"`
 	LocalRoot      string          `json:"local_root"`
 	WebUIURL       string          `json:"webui_url"`
+	HasCredentials bool            `json:"has_credentials"`
 	CurrentFile    string          `json:"current_file"`
 	ProgressDone   int             `json:"progress_done"`
 	ProgressTotal  int             `json:"progress_total"`
@@ -114,5 +143,6 @@ type StatusSnapshot struct {
 	LastSyncAt     *time.Time      `json:"last_sync_at,omitempty"`
 	LastError      string          `json:"last_error,omitempty"`
 	AutostartOn    bool            `json:"autostart_on"`
+	Accounts       []AccountStatus `json:"accounts,omitempty"`
 	RecentActivity []ActivityEntry `json:"recent_activity"`
 }

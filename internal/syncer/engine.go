@@ -74,6 +74,8 @@ type Engine struct {
 	watcherMu sync.Mutex
 	watcher   *fsutil.Watcher
 
+	migratedAccounts map[string]bool
+
 	syncNowCh       chan struct{}
 	configChangedCh chan struct{}
 }
@@ -95,18 +97,19 @@ func NewEngine(opts Options) *Engine {
 	}
 
 	return &Engine{
-		store:           opts.Store,
-		trashDataHome:   opts.TrashDataHome,
-		debounce:        debounce,
-		nowFn:           nowFn,
-		onStatus:        opts.OnStatus,
-		onActivity:      opts.OnActivity,
-		cfg:             cloneConfig(opts.Config),
-		drive:           opts.Drive,
-		state:           initState,
-		needsFullScan:   true,
-		syncNowCh:       make(chan struct{}, 1),
-		configChangedCh: make(chan struct{}, 1),
+		store:            opts.Store,
+		trashDataHome:    opts.TrashDataHome,
+		debounce:         debounce,
+		nowFn:            nowFn,
+		onStatus:         opts.OnStatus,
+		onActivity:       opts.OnActivity,
+		cfg:              cloneConfig(opts.Config),
+		drive:            opts.Drive,
+		state:            initState,
+		needsFullScan:    true,
+		migratedAccounts: make(map[string]bool),
+		syncNowCh:        make(chan struct{}, 1),
+		configChangedCh:  make(chan struct{}, 1),
 	}
 }
 
@@ -152,6 +155,7 @@ func (e *Engine) UpdateConfig(cfg model.Config) {
 	prev := e.cfg
 	e.cfg = nextCfg
 	if prev.SyncAllMyDrive != nextCfg.SyncAllMyDrive ||
+		prev.SyncRootFiles != nextCfg.SyncRootFiles ||
 		prev.WorkspaceMode != nextCfg.WorkspaceMode ||
 		prev.ExportFormat != nextCfg.ExportFormat ||
 		prev.LocalRoot != nextCfg.LocalRoot ||
@@ -190,7 +194,12 @@ func (e *Engine) Start(ctx context.Context) error {
 	fullScanTicker := time.NewTicker(fullScanInterval)
 	defer fullScanTicker.Stop()
 
-	// Run an initial sync pass on startup when authenticated and not paused.
+	// Run an initial sync pass on startup when authenticated and not paused,
+	// draining any pre-start TriggerSync signal so startup does not run twice.
+	select {
+	case <-e.syncNowCh:
+	default:
+	}
 	_ = e.SyncOnce(ctx)
 
 	watchEvents := w.Events()
@@ -312,11 +321,12 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 			if e.accountEmail == "" {
 				e.accountEmail = fetched
 			}
+			email = e.accountEmail
 			e.mu.Unlock()
 		}
 	}
 
-	if err := e.runSyncPass(ctx, client, cfg, needFull); err != nil {
+	if err := e.runSyncPass(ctx, client, cfg, email, needFull); err != nil {
 		if ctx.Err() != nil {
 			e.finishCancelled()
 			return ctx.Err()
@@ -350,12 +360,25 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 	return nil
 }
 
-func (e *Engine) runSyncPass(ctx context.Context, client drive.Client, cfg model.Config, forceFull bool) error {
+func (e *Engine) runSyncPass(ctx context.Context, client drive.Client, cfg model.Config, accountEmail string, forceFull bool) error {
 	if e.store == nil {
 		return errors.New("syncer: store must not be nil")
 	}
 
-	scopes, err := resolveScopes(ctx, client, e.store, cfg)
+	if accountEmail != "" {
+		migKey := accountEmail + "\x00" + cfg.LocalRoot
+		if e.migratedAccounts == nil {
+			e.migratedAccounts = make(map[string]bool)
+		}
+		if !e.migratedAccounts[migKey] {
+			if err := MigrateOriginPrefixes(ctx, e.store, cfg.LocalRoot, accountEmail); err != nil {
+				return err
+			}
+			e.migratedAccounts[migKey] = true
+		}
+	}
+
+	scopes, err := resolveScopes(ctx, client, e.store, cfg, accountEmail)
 	if err != nil {
 		return err
 	}
@@ -416,6 +439,7 @@ func (e *Engine) runSyncPass(ctx context.Context, client drive.Client, cfg model
 		Client:        client,
 		Store:         e.store,
 		Config:        cfg,
+		AccountEmail:  accountEmail,
 		Scopes:        scopes,
 		TrashDataHome: e.trashDataHome,
 		Changes:       changes,
@@ -440,14 +464,21 @@ func (e *Engine) runSyncPass(ctx context.Context, client drive.Client, cfg model
 	return nil
 }
 
-// Pause suspends synchronization until Resume is called.
+// Pause suspends synchronization until Resume is called, waiting for any
+// in-flight sync pass to finish so local and remote state are quiescent.
 func (e *Engine) Pause() {
 	e.mu.Lock()
 	e.paused = true
-	if e.drive != nil {
+	e.mu.Unlock()
+
+	e.syncMu.Lock()
+	e.mu.Lock()
+	if e.paused && e.drive != nil {
 		e.state = model.StatePaused
 	}
 	e.mu.Unlock()
+	e.syncMu.Unlock()
+
 	e.emitStatus()
 }
 
@@ -528,23 +559,104 @@ func (e *Engine) GetSelectedFolders(ctx context.Context) ([]model.SelectedFolder
 	return e.store.ListSelectedFolders(ctx)
 }
 
-// SetSelectedFolders updates the selective-sync folder selection, clears baseline nodes
-// for deselected folders, optionally trashes deselected local folders, and triggers a full sync.
+// SetSelectedFolders updates the selective-sync folder selection, resolves remote hierarchy paths
+// when authenticated, clears baseline nodes for deselected folders, optionally trashes deselected
+// local folders, records activity entries, and triggers a full sync.
 func (e *Engine) SetSelectedFolders(ctx context.Context, folders []model.SelectedFolder, trashUnselected bool) error {
 	e.syncMu.Lock()
 	defer e.syncMu.Unlock()
 
 	e.mu.Lock()
 	localRoot := e.cfg.LocalRoot
+	client := e.drive
+	email := e.accountEmail
 	e.mu.Unlock()
 
-	if err := ApplySelectedFolders(ctx, e.store, localRoot, e.trashDataHome, folders, trashUnselected); err != nil {
+	if client != nil && email == "" {
+		if fetched, err := client.AboutEmail(ctx); err == nil && fetched != "" {
+			e.mu.Lock()
+			if e.accountEmail == "" {
+				e.accountEmail = fetched
+			}
+			email = e.accountEmail
+			e.mu.Unlock()
+		}
+	}
+
+	enriched, err := enrichSelectedFolders(ctx, client, folders)
+	if err != nil {
 		return err
+	}
+
+	deselected, err := applySelectedFolders(ctx, e.store, localRoot, e.trashDataHome, email, enriched, trashUnselected)
+	if err != nil {
+		return err
+	}
+
+	for _, d := range deselected {
+		actPath := d.EffectivePath
+		if actPath == "" {
+			actPath = d.Folder.Name
+		}
+		var action, detail string
+		switch {
+		case d.CoveredByParent:
+			action = "sync"
+			detail = fmt.Sprintf("Pasta %q abrangida pela seleção da pasta pai", d.Folder.Name)
+		case d.PreservedForOverlap:
+			action = "sync"
+			detail = fmt.Sprintf("Pasta %q desmarcada; subpastas selecionadas preservadas localmente", d.Folder.Name)
+		case d.Trashed:
+			action = "trash_local"
+			detail = fmt.Sprintf("Pasta %q desmarcada e movida para a Lixeira local", d.Folder.Name)
+		case trashUnselected:
+			action = "trash_local"
+			detail = fmt.Sprintf("Pasta %q desmarcada da sincronização (Lixeira local)", d.Folder.Name)
+		default:
+			action = "sync"
+			detail = fmt.Sprintf("Pasta %q desmarcada da sincronização (arquivos locais preservados)", d.Folder.Name)
+		}
+		e.recordActivity(ctx, action, actPath, detail)
 	}
 
 	e.markNeedsFullScan()
 	e.TriggerSync()
 	return nil
+}
+
+func enrichSelectedFolders(ctx context.Context, client drive.Client, folders []model.SelectedFolder) ([]model.SelectedFolder, error) {
+	enriched := make([]model.SelectedFolder, 0, len(folders))
+	var (
+		rootID     string
+		rootLoaded bool
+	)
+
+	for _, sf := range folders {
+		nf := sf
+		if client != nil && strings.TrimSpace(nf.LocalSubdir) == "" {
+			if !rootLoaded {
+				id, err := client.GetRootID(ctx)
+				if err != nil {
+					return nil, fmt.Errorf("syncer: resolve root folder ID: %w", err)
+				}
+				if id == "" {
+					id = "root"
+				}
+				rootID = id
+				rootLoaded = true
+			}
+			resolved, err := resolveRemoteHierarchyPath(ctx, client, nf, rootID)
+			if err != nil {
+				return nil, err
+			}
+			nf.LocalSubdir = resolved
+		} else {
+			nf.LocalSubdir = normalizeScopeSubdir(nf.LocalSubdir, nf.Name)
+		}
+		enriched = append(enriched, nf)
+	}
+
+	return disambiguateSelectedSubdirs(enriched), nil
 }
 
 // --- Internal helpers ---
@@ -612,6 +724,30 @@ func (e *Engine) onProgress(currentFile string, done, total int) {
 	e.emitStatus()
 }
 
+func (e *Engine) recordActivity(ctx context.Context, action, relPath, detail string) {
+	if e.store == nil {
+		return
+	}
+	e.mu.Lock()
+	email := e.accountEmail
+	e.mu.Unlock()
+
+	entry := model.ActivityEntry{
+		Timestamp:    e.nowFn().UTC(),
+		AccountEmail: email,
+		Action:       action,
+		Path:         relPath,
+		Detail:       detail,
+	}
+	saved, addErr := e.store.AddActivity(ctx, entry)
+	if addErr == nil {
+		entry = saved
+	}
+	if e.onActivity != nil {
+		e.onActivity(entry)
+	}
+}
+
 func (e *Engine) setError(err error) {
 	msg := err.Error()
 	e.mu.Lock()
@@ -623,21 +759,7 @@ func (e *Engine) setError(err error) {
 	e.pendingCount = 0
 	e.mu.Unlock()
 
-	if e.store != nil {
-		entry := model.ActivityEntry{
-			Timestamp: e.nowFn().UTC(),
-			Action:    "error",
-			Path:      "",
-			Detail:    msg,
-		}
-		saved, addErr := e.store.AddActivity(context.Background(), entry)
-		if addErr == nil {
-			entry = saved
-		}
-		if e.onActivity != nil {
-			e.onActivity(entry)
-		}
-	}
+	e.recordActivity(context.Background(), "error", "", msg)
 	e.emitStatus()
 }
 
@@ -689,15 +811,16 @@ func cloneConfig(cfg model.Config) model.Config {
 }
 
 func computeScopeSignature(cfg model.Config, scopes []syncScope) string {
-	parts := make([]string, 0, len(scopes)+3)
+	parts := make([]string, 0, len(scopes)+4)
 	parts = append(parts,
 		fmt.Sprintf("all=%t", cfg.SyncAllMyDrive),
+		fmt.Sprintf("rootfiles=%t", cfg.SyncRootFiles),
 		fmt.Sprintf("wmode=%s", cfg.WorkspaceMode),
 		fmt.Sprintf("wfmt=%s", cfg.ExportFormat),
 	)
 	scopeParts := make([]string, 0, len(scopes))
 	for _, s := range scopes {
-		scopeParts = append(scopeParts, fmt.Sprintf("%s|%s|%s", s.DriveID, s.ShortcutID, s.LocalSubdir))
+		scopeParts = append(scopeParts, fmt.Sprintf("%s|%s|%s|%t", s.DriveID, s.ShortcutID, s.LocalSubdir, s.Recursive))
 	}
 	sort.Strings(scopeParts)
 	parts = append(parts, scopeParts...)

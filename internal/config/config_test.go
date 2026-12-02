@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/ronoaldo/driveway/internal/model"
@@ -50,6 +51,9 @@ func TestResolvePaths_WithXDGEnv(t *testing.T) {
 	if paths.DBFile != filepath.Join(wantDataDir, "state.db") {
 		t.Errorf("DBFile = %q, want %q", paths.DBFile, filepath.Join(wantDataDir, "state.db"))
 	}
+	if paths.AuditLogFile != filepath.Join(wantDataDir, "audit.log") {
+		t.Errorf("AuditLogFile = %q, want %q", paths.AuditLogFile, filepath.Join(wantDataDir, "audit.log"))
+	}
 	if paths.SocketFile != filepath.Join(wantRuntimeDir, "driveway.sock") {
 		t.Errorf("SocketFile = %q, want %q", paths.SocketFile, filepath.Join(wantRuntimeDir, "driveway.sock"))
 	}
@@ -84,6 +88,9 @@ func TestResolvePaths_Fallbacks(t *testing.T) {
 	if paths.SocketFile != wantSocketFile {
 		t.Errorf("SocketFile = %q, want %q", paths.SocketFile, wantSocketFile)
 	}
+	if paths.AuditLogFile != filepath.Join(wantDataDir, "audit.log") {
+		t.Errorf("AuditLogFile = %q, want %q", paths.AuditLogFile, filepath.Join(wantDataDir, "audit.log"))
+	}
 }
 
 func TestDefaultConfig(t *testing.T) {
@@ -95,7 +102,7 @@ func TestDefaultConfig(t *testing.T) {
 		t.Fatalf("DefaultConfig() failed validation: %v", err)
 	}
 
-	wantRoot := filepath.Join(home, "Drive")
+	wantRoot := filepath.Join(home, "Driveway")
 	if cfg.LocalRoot != wantRoot {
 		t.Errorf("LocalRoot = %q, want %q", cfg.LocalRoot, wantRoot)
 	}
@@ -244,8 +251,8 @@ func TestLoad_PartialJSONAndBooleans(t *testing.T) {
 		if !cfg.SyncAllMyDrive {
 			t.Errorf("SyncAllMyDrive = false, want true")
 		}
-		if cfg.LocalRoot != filepath.Join(home, "Drive") {
-			t.Errorf("LocalRoot = %q, want default %q", cfg.LocalRoot, filepath.Join(home, "Drive"))
+		if cfg.LocalRoot != filepath.Join(home, "Driveway") {
+			t.Errorf("LocalRoot = %q, want default %q", cfg.LocalRoot, filepath.Join(home, "Driveway"))
 		}
 	})
 
@@ -429,5 +436,103 @@ func TestIgnoreMatcher_MissingFileAndErrors(t *testing.T) {
 	// Invalid glob pattern should return error.
 	if _, err := NewIgnoreMatcher([]string{"[unclosed"}, ""); err == nil {
 		t.Error("expected error for malformed glob pattern, got nil")
+	}
+}
+
+func TestAccountIDForEmailAndPaths(t *testing.T) {
+	tests := []struct {
+		email string
+		want  string
+	}{
+		{"User@Example.COM", "user-example-com"},
+		{"  alice.smith+work@gmail.com  ", "alice-smith-work-gmail-com"},
+		{"foo_bar@domain.org", "foo_bar-domain-org"},
+		{"../evil/path@test.com", "evil-path-test-com"},
+		{"a\\b/c", "a-b-c"},
+		{"", ""},
+		{"   ///..  ", ""},
+	}
+	for _, tc := range tests {
+		got := AccountIDForEmail(tc.email)
+		if got != tc.want {
+			t.Errorf("AccountIDForEmail(%q) = %q, want %q", tc.email, got, tc.want)
+		}
+		if strings.ContainsAny(got, "/\\") {
+			t.Errorf("AccountIDForEmail(%q) = %q contains path separator", tc.email, got)
+		}
+	}
+
+	paths := Paths{
+		ConfigDir: "/tmp/cfg/driveway",
+		DataDir:   "/tmp/data/driveway",
+	}
+	if got, want := paths.AccountConfigDir("user-example-com"), "/tmp/cfg/driveway/accounts/user-example-com"; got != want {
+		t.Errorf("AccountConfigDir = %q, want %q", got, want)
+	}
+	if got, want := paths.AccountTokenFile("user-example-com"), "/tmp/cfg/driveway/accounts/user-example-com/token.json"; got != want {
+		t.Errorf("AccountTokenFile = %q, want %q", got, want)
+	}
+	if got, want := paths.AccountDBFile("user-example-com"), "/tmp/data/driveway/accounts/user-example-com/state.db"; got != want {
+		t.Errorf("AccountDBFile = %q, want %q", got, want)
+	}
+}
+
+func TestSaveAndLoad_MultiAccountAndSyncRootFiles(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	cfg := DefaultConfig()
+	cfg.SyncRootFiles = true
+	cfg.Accounts = []model.AccountConfig{
+		{
+			Email:          "  Alice@Example.COM ",
+			SyncAllMyDrive: true,
+			SyncRootFiles:  true,
+		},
+		{
+			ID:             "work",
+			Email:          "bob@corp.com",
+			SyncAllMyDrive: false,
+			SyncRootFiles:  true,
+			Paused:         true,
+		},
+	}
+
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+
+	got, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !got.SyncRootFiles {
+		t.Fatalf("SyncRootFiles = false, want true")
+	}
+	if len(got.Accounts) != 2 {
+		t.Fatalf("len(Accounts) = %d, want 2", len(got.Accounts))
+	}
+	if got.Accounts[0].ID != "alice-example-com" || got.Accounts[0].Email != "Alice@Example.COM" || !got.Accounts[0].SyncRootFiles || !got.Accounts[0].SyncAllMyDrive {
+		t.Errorf("unexpected Accounts[0]: %+v", got.Accounts[0])
+	}
+	if got.Accounts[1].ID != "work" || !got.Accounts[1].Paused || !got.Accounts[1].SyncRootFiles {
+		t.Errorf("unexpected Accounts[1]: %+v", got.Accounts[1])
+	}
+
+	// Duplicate account IDs must fail validation.
+	dupCfg := DefaultConfig()
+	dupCfg.Accounts = []model.AccountConfig{
+		{ID: "dup", Email: "a@b.com"},
+		{ID: "dup", Email: "c@d.com"},
+	}
+	if err := Validate(dupCfg); err == nil {
+		t.Errorf("expected duplicate account id validation error")
+	}
+
+	// Path separator in account ID must fail validation.
+	badIDCfg := DefaultConfig()
+	badIDCfg.Accounts = []model.AccountConfig{
+		{ID: "../escape", Email: "a@b.com"},
+	}
+	if err := Validate(badIDCfg); err == nil {
+		t.Errorf("expected invalid account id validation error")
 	}
 }

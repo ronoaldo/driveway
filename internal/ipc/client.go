@@ -130,7 +130,15 @@ func (c *Client) Logout(ctx context.Context) error {
 
 // ListRemoteFolders lists remote Google Drive folders under parentID (or shared-with-me when shared is true).
 func (c *Client) ListRemoteFolders(ctx context.Context, parentID string, shared bool) ([]model.RemoteFolderInfo, error) {
+	return c.ListAccountRemoteFolders(ctx, "", parentID, shared)
+}
+
+// ListAccountRemoteFolders lists remote Google Drive folders for accountID (or the primary account if empty).
+func (c *Client) ListAccountRemoteFolders(ctx context.Context, accountID, parentID string, shared bool) ([]model.RemoteFolderInfo, error) {
 	q := url.Values{}
+	if accountID != "" {
+		q.Set("account", accountID)
+	}
 	if parentID != "" {
 		q.Set("parent_id", parentID)
 	}
@@ -143,18 +151,116 @@ func (c *Client) ListRemoteFolders(ctx context.Context, parentID string, shared 
 
 // GetSelectedFolders retrieves the list of remote folders currently selected for synchronization.
 func (c *Client) GetSelectedFolders(ctx context.Context) ([]model.SelectedFolder, error) {
+	return c.GetAccountSelectedFolders(ctx, "")
+}
+
+// GetAccountSelectedFolders retrieves selected folders for accountID (or the primary account if empty).
+func (c *Client) GetAccountSelectedFolders(ctx context.Context, accountID string) ([]model.SelectedFolder, error) {
+	path := "/v1/folders/selected"
+	if accountID != "" {
+		path += "?account=" + url.QueryEscape(accountID)
+	}
 	var out []model.SelectedFolder
-	err := c.doJSON(ctx, http.MethodGet, "/v1/folders/selected", nil, &out)
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
 	return out, err
 }
 
 // SetSelectedFolders updates the list of remote folders selected for synchronization.
 func (c *Client) SetSelectedFolders(ctx context.Context, folders []model.SelectedFolder, trashUnselected bool) error {
+	return c.SetAccountSelectedFolders(ctx, "", folders, trashUnselected)
+}
+
+// SetAccountSelectedFolders updates selected folders for accountID (or the primary account if empty).
+func (c *Client) SetAccountSelectedFolders(ctx context.Context, accountID string, folders []model.SelectedFolder, trashUnselected bool) error {
+	path := "/v1/folders/selected"
+	if accountID != "" {
+		path += "?account=" + url.QueryEscape(accountID)
+	}
 	reqBody := SetSelectedFoldersRequest{
 		Folders:         folders,
 		TrashUnselected: trashUnselected,
 	}
-	return c.doJSON(ctx, http.MethodPut, "/v1/folders/selected", reqBody, nil)
+	return c.doJSON(ctx, http.MethodPut, path, reqBody, nil)
+}
+
+// ListActivity retrieves filtered and paginated activity history along with the audit log path.
+func (c *Client) ListActivity(ctx context.Context, action, query string, limit, offset int) (ActivityListResponse, error) {
+	return c.ListAccountActivity(ctx, "", action, query, limit, offset)
+}
+
+// ListAccountActivity retrieves filtered and paginated activity history for accountID (or all accounts if empty).
+func (c *Client) ListAccountActivity(ctx context.Context, accountID, action, query string, limit, offset int) (ActivityListResponse, error) {
+	q := url.Values{}
+	if accountID != "" {
+		q.Set("account", accountID)
+	}
+	if action != "" {
+		q.Set("action", action)
+	}
+	if query != "" {
+		q.Set("q", query)
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	if offset > 0 {
+		q.Set("offset", strconv.Itoa(offset))
+	}
+	path := "/v1/activity"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+
+	var out ActivityListResponse
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+// ListAccounts retrieves the status of all connected Google accounts.
+func (c *Client) ListAccounts(ctx context.Context) ([]model.AccountStatus, error) {
+	var out []model.AccountStatus
+	err := c.doJSON(ctx, http.MethodGet, "/v1/accounts", nil, &out)
+	return out, err
+}
+
+// RemoveAccount disconnects and removes the specified account from synchronization.
+func (c *Client) RemoveAccount(ctx context.Context, accountID string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/v1/accounts/"+url.PathEscape(accountID), nil, nil)
+}
+
+// SyncAccount triggers an immediate sync pass for accountID (or all accounts when empty).
+func (c *Client) SyncAccount(ctx context.Context, accountID string) error {
+	if accountID == "" {
+		return c.SyncNow(ctx)
+	}
+	return c.doJSON(ctx, http.MethodPost, "/v1/accounts/"+url.PathEscape(accountID)+"/sync", nil, nil)
+}
+
+// PauseAccount pauses automatic synchronization for accountID (or all accounts when empty).
+func (c *Client) PauseAccount(ctx context.Context, accountID string) error {
+	if accountID == "" {
+		return c.Pause(ctx)
+	}
+	return c.doJSON(ctx, http.MethodPost, "/v1/accounts/"+url.PathEscape(accountID)+"/pause", nil, nil)
+}
+
+// ResumeAccount resumes automatic synchronization for accountID (or all accounts when empty).
+func (c *Client) ResumeAccount(ctx context.Context, accountID string) error {
+	if accountID == "" {
+		return c.Resume(ctx)
+	}
+	return c.doJSON(ctx, http.MethodPost, "/v1/accounts/"+url.PathEscape(accountID)+"/resume", nil, nil)
+}
+
+// UpdateAccountSyncSettings updates per-account root sync settings for accountID.
+func (c *Client) UpdateAccountSyncSettings(ctx context.Context, accountID string, syncAllMyDrive, syncRootFiles bool) (model.AccountStatus, error) {
+	reqBody := AccountSyncSettingsRequest{
+		SyncAllMyDrive: syncAllMyDrive,
+		SyncRootFiles:  syncRootFiles,
+	}
+	var out model.AccountStatus
+	err := c.doJSON(ctx, http.MethodPut, "/v1/accounts/"+url.PathEscape(accountID)+"/sync-settings", reqBody, &out)
+	return out, err
 }
 
 // SetAutostart enables or disables desktop autostart integration.

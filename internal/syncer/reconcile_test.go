@@ -2,9 +2,11 @@ package syncer_test
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +16,26 @@ import (
 	"github.com/ronoaldo/driveway/internal/syncer"
 	"github.com/ronoaldo/driveway/internal/testutil/fakedrive"
 )
+
+const (
+	testAccountEmail = "esposa@example.com"
+	testMyDriveBase  = testAccountEmail + "/Drive"
+	testSharedBase   = testAccountEmail + "/Shared"
+)
+
+func myDriveRel(rel string) string {
+	if rel == "" {
+		return testMyDriveBase
+	}
+	return testMyDriveBase + "/" + rel
+}
+
+func sharedRel(rel string) string {
+	if rel == "" {
+		return testSharedBase
+	}
+	return testSharedBase + "/" + rel
+}
 
 type testHarness struct {
 	t         *testing.T
@@ -226,9 +248,9 @@ func TestSelectiveSyncShortcutsSharedAndDeselect(t *testing.T) {
 		t.Fatalf("unexpected shared folders: %+v", sharedFolders)
 	}
 
-	// Select Documentos, Familia (shared), and AtalhoProjetos (passing shortcut ID directly to test resolution)
+	// Select Documentos (recursive to include AtalhoSub), Familia (shared), and AtalhoProjetos (passing shortcut ID directly to test resolution)
 	err = h.engine.SetSelectedFolders(ctx, []model.SelectedFolder{
-		{DriveID: docs.ID, Name: "Documentos", LocalSubdir: "Documentos"},
+		{DriveID: docs.ID, Name: "Documentos", LocalSubdir: "Documentos", Recursive: true},
 		{DriveID: shared.ID, Name: "Familia", IsShared: true, LocalSubdir: "Compartilhados/Familia"},
 		{DriveID: sc.ID, Name: "AtalhoProjetos", LocalSubdir: "AtalhoProjetos"},
 	}, false)
@@ -239,20 +261,20 @@ func TestSelectiveSyncShortcutsSharedAndDeselect(t *testing.T) {
 	h.syncOnce()
 
 	// Verify selected folders + shortcuts + shared synced cleanly without cycle loop!
-	if got := h.readLocal("Documentos/nota.txt"); got != "conteudo nota" {
+	if got := h.readLocal(myDriveRel("Documentos/nota.txt")); got != "conteudo nota" {
 		t.Fatalf("Documentos/nota.txt = %q", got)
 	}
-	if got := h.readLocal("Documentos/AtalhoSub/sub.txt"); got != "sub conteudo" {
+	if got := h.readLocal(myDriveRel("Documentos/AtalhoSub/sub.txt")); got != "sub conteudo" {
 		t.Fatalf("Documentos/AtalhoSub/sub.txt = %q", got)
 	}
-	if got := h.readLocal("Compartilhados/Familia/foto.txt"); got != "foto familia" {
-		t.Fatalf("Compartilhados/Familia/foto.txt = %q", got)
+	if got := h.readLocal(sharedRel("Familia/foto.txt")); got != "foto familia" {
+		t.Fatalf("Shared/Familia/foto.txt = %q", got)
 	}
-	if got := h.readLocal("AtalhoProjetos/plano.txt"); got != "plano secreto" {
+	if got := h.readLocal(myDriveRel("AtalhoProjetos/plano.txt")); got != "plano secreto" {
 		t.Fatalf("AtalhoProjetos/plano.txt = %q", got)
 	}
-	h.assertNotExists("NaoSelecionada/ignorado.txt")
-	h.assertNotExists("NaoSelecionada")
+	h.assertNotExists(myDriveRel("NaoSelecionada/ignorado.txt"))
+	h.assertNotExists(myDriveRel("NaoSelecionada"))
 
 	// Deselect Documentos with trashUnselected=false -> keep local files, stop syncing!
 	err = h.engine.SetSelectedFolders(ctx, []model.SelectedFolder{
@@ -264,18 +286,18 @@ func TestSelectiveSyncShortcutsSharedAndDeselect(t *testing.T) {
 	}
 
 	// Local files remain untouched
-	if got := h.readLocal("Documentos/nota.txt"); got != "conteudo nota" {
+	if got := h.readLocal(myDriveRel("Documentos/nota.txt")); got != "conteudo nota" {
 		t.Fatalf("expected deselected local file to stay untouched, got %q", got)
 	}
 	// Baseline nodes for Documentos must be gone
-	if node, _ := h.store.GetNodeByPath(ctx, "Documentos/nota.txt"); node != nil {
+	if node, _ := h.store.GetNodeByPath(ctx, myDriveRel("Documentos/nota.txt")); node != nil {
 		t.Fatalf("expected baseline node for Documentos/nota.txt to be deleted")
 	}
 
 	// Remote addition inside deselected Documentos must NOT be downloaded
 	h.srv.AddFile("nova_nota.txt", docs.ID, "text/plain", []byte("nao sincronizar"))
 	h.syncOnce()
-	h.assertNotExists("Documentos/nova_nota.txt")
+	h.assertNotExists(myDriveRel("Documentos/nova_nota.txt"))
 
 	// Deselect Familia with trashUnselected=true -> move local folder to FreeDesktop Trash!
 	err = h.engine.SetSelectedFolders(ctx, []model.SelectedFolder{
@@ -284,7 +306,7 @@ func TestSelectiveSyncShortcutsSharedAndDeselect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("deselect Familia with trash: %v", err)
 	}
-	h.assertNotExists("Compartilhados/Familia")
+	h.assertNotExists(sharedRel("Familia"))
 	h.assertTrashContains("Familia")
 }
 
@@ -300,13 +322,13 @@ func TestLocalCreateEditRenameAndIncrementalRemoteChanges(t *testing.T) {
 	}
 
 	// Ignored files must not be uploaded
-	h.writeLocal(".~lock.planilha.ods#", "lock")
-	h.writeLocal("draft.tmp", "temp")
+	h.writeLocal(myDriveRel(".~lock.planilha.ods#"), "lock")
+	h.writeLocal(myDriveRel("draft.tmp"), "temp")
 	h.writeLocal(".drivewayignore", "*.bak\n")
-	h.writeLocal("backup.bak", "ignored by .drivewayignore")
+	h.writeLocal(myDriveRel("backup.bak"), "ignored by .drivewayignore")
 
 	// Local create subfolder + file
-	h.writeLocal("Trabalho/relatorio.txt", "versao 1")
+	h.writeLocal(myDriveRel("Trabalho/relatorio.txt"), "versao 1")
 	h.syncOnce()
 
 	rem := h.findRemoteByName("relatorio.txt", false)
@@ -326,7 +348,7 @@ func TestLocalCreateEditRenameAndIncrementalRemoteChanges(t *testing.T) {
 	// Touch mtime without changing content -> must NOT trigger PATCH!
 	h.advanceTime(5 * time.Second)
 	future := h.now.Add(10 * time.Second)
-	if err := os.Chtimes(filepath.Join(h.localRoot, "Trabalho", "relatorio.txt"), future, future); err != nil {
+	if err := os.Chtimes(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Trabalho/relatorio.txt"))), future, future); err != nil {
 		t.Fatalf("chtimes: %v", err)
 	}
 	h.syncOnce()
@@ -335,7 +357,7 @@ func TestLocalCreateEditRenameAndIncrementalRemoteChanges(t *testing.T) {
 	}
 
 	// Local edit -> PATCH existing file ID
-	h.writeLocal("Trabalho/relatorio.txt", "versao 2 editada")
+	h.writeLocal(myDriveRel("Trabalho/relatorio.txt"), "versao 2 editada")
 	h.syncOnce()
 	updated, ok := h.srv.GetStoredFile(rem.ID)
 	if !ok || string(updated.Content) != "versao 2 editada" {
@@ -346,10 +368,10 @@ func TestLocalCreateEditRenameAndIncrementalRemoteChanges(t *testing.T) {
 	}
 
 	// Local rename + move to another folder -> MoveOrRenameFile (same Drive ID!)
-	h.writeLocal("Arquivo/.keep", "keep")
+	h.writeLocal(myDriveRel("Arquivo/.keep"), "keep")
 	h.syncOnce()
-	oldAbs := filepath.Join(h.localRoot, "Trabalho", "relatorio.txt")
-	newAbs := filepath.Join(h.localRoot, "Arquivo", "relatorio_final.txt")
+	oldAbs := filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Trabalho/relatorio.txt")))
+	newAbs := filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Arquivo/relatorio_final.txt")))
 	if err := os.Rename(oldAbs, newAbs); err != nil {
 		t.Fatalf("rename local: %v", err)
 	}
@@ -375,10 +397,10 @@ func TestLocalCreateEditRenameAndIncrementalRemoteChanges(t *testing.T) {
 	h.srv.AddFile("remoto_novo.txt", arquivoFolder.ID, "text/plain", []byte("vindo da nuvem"))
 	h.syncOnce()
 
-	if got := h.readLocal("Arquivo/relatorio_final.txt"); got != "versao 3 remota" {
+	if got := h.readLocal(myDriveRel("Arquivo/relatorio_final.txt")); got != "versao 3 remota" {
 		t.Fatalf("expected remote edit synced locally, got %q", got)
 	}
-	if got := h.readLocal("Arquivo/remoto_novo.txt"); got != "vindo da nuvem" {
+	if got := h.readLocal(myDriveRel("Arquivo/remoto_novo.txt")); got != "vindo da nuvem" {
 		t.Fatalf("expected new remote file synced locally, got %q", got)
 	}
 
@@ -404,17 +426,17 @@ func TestGoogleWorkspaceModes(t *testing.T) {
 
 		h.syncOnce()
 
-		if got := h.readLocal("Orcamento.ods"); got != "ODS-v1" {
+		if got := h.readLocal(myDriveRel("Orcamento.ods")); got != "ODS-v1" {
 			t.Fatalf("Orcamento.ods = %q", got)
 		}
-		if got := h.readLocal("Diagrama.svg"); got != "<svg>v1</svg>" {
+		if got := h.readLocal(myDriveRel("Diagrama.svg")); got != "<svg>v1</svg>" {
 			t.Fatalf("Diagrama.svg = %q", got)
 		}
 
 		// Edit Sheet locally -> MUST patch the SAME Drive file ID!
-		h.writeLocal("Orcamento.ods", "ODS-editado-localmente")
+		h.writeLocal(myDriveRel("Orcamento.ods"), "ODS-editado-localmente")
 		// Edit Drawing locally -> Drawings are NOT bidirectional, so Drive MUST NOT be patched and local edit preserved!
-		h.writeLocal("Diagrama.svg", "<svg>local-edit</svg>")
+		h.writeLocal(myDriveRel("Diagrama.svg"), "<svg>local-edit</svg>")
 		h.syncOnce()
 
 		if pc := h.srv.PatchCount(sheet.ID); pc != 1 {
@@ -428,10 +450,10 @@ func TestGoogleWorkspaceModes(t *testing.T) {
 		if pc := h.srv.PatchCount(drawing.ID); pc != 0 {
 			t.Fatalf("expected 0 PATCHes on non-bidirectional drawing, got %d", pc)
 		}
-		if got := h.readLocal("Diagrama.svg"); got != "<svg>v1</svg>" {
+		if got := h.readLocal(myDriveRel("Diagrama.svg")); got != "<svg>v1</svg>" {
 			t.Fatalf("expected original Diagrama.svg restored, got %q", got)
 		}
-		matches, _ := filepath.Glob(filepath.Join(h.localRoot, "Diagrama (edição local *).svg"))
+		matches, _ := filepath.Glob(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Diagrama (edição local *).svg"))))
 		if len(matches) != 1 {
 			t.Fatalf("expected local edit backup for drawing, got %v", matches)
 		}
@@ -452,12 +474,12 @@ func TestGoogleWorkspaceModes(t *testing.T) {
 		})
 
 		h.syncOnce()
-		if got := h.readLocal("Financeiro.ods"); got != "ODS-original" {
+		if got := h.readLocal(myDriveRel("Financeiro.ods")); got != "ODS-original" {
 			t.Fatalf("Financeiro.ods = %q", got)
 		}
 
 		// User edits Financeiro.ods locally in download_only mode
-		h.writeLocal("Financeiro.ods", "ODS-modificado-usuario")
+		h.writeLocal(myDriveRel("Financeiro.ods"), "ODS-modificado-usuario")
 		h.syncOnce()
 
 		// Drive MUST NOT be patched
@@ -465,11 +487,11 @@ func TestGoogleWorkspaceModes(t *testing.T) {
 			t.Fatalf("expected 0 patches on Drive in download_only mode, got %d", pc)
 		}
 		// Original exported content is restored at canonical path
-		if got := h.readLocal("Financeiro.ods"); got != "ODS-original" {
+		if got := h.readLocal(myDriveRel("Financeiro.ods")); got != "ODS-original" {
 			t.Fatalf("Financeiro.ods = %q, want ODS-original", got)
 		}
 		// User's edit is safely preserved as "(edição local ...)"
-		matches, _ := filepath.Glob(filepath.Join(h.localRoot, "Financeiro (edição local *).ods"))
+		matches, _ := filepath.Glob(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Financeiro (edição local *).ods"))))
 		if len(matches) != 1 {
 			t.Fatalf("expected 1 local edit copy, got %v", matches)
 		}
@@ -482,7 +504,7 @@ func TestGoogleWorkspaceModes(t *testing.T) {
 		activities, _ := h.store.ListRecentActivity(context.Background(), 10)
 		var sawWarning bool
 		for _, a := range activities {
-			if a.Action == "warning" && a.Path == "Financeiro.ods" {
+			if a.Action == "warning" && a.Path == myDriveRel("Financeiro.ods") {
 				sawWarning = true
 			}
 		}
@@ -499,7 +521,7 @@ func TestGoogleWorkspaceModes(t *testing.T) {
 		doc := h.srv.AddWorkspaceFile("Ata Reuniao", "root", drive.DocMime, nil)
 		h.syncOnce()
 
-		raw := h.readLocal("Ata Reuniao.desktop")
+		raw := h.readLocal(myDriveRel("Ata Reuniao.desktop"))
 		gotURL := drive.ParseDesktopShortcutURL([]byte(raw))
 		if gotURL != doc.WebViewLink || gotURL == "" {
 			t.Fatalf("desktop URL = %q, want %q (raw=%q)", gotURL, doc.WebViewLink, raw)
@@ -516,8 +538,8 @@ func TestGoogleWorkspaceModes(t *testing.T) {
 		})
 		h.syncOnce()
 
-		h.assertNotExists("IgnoradoDoc.odt")
-		h.assertNotExists("IgnoradoDoc.desktop")
+		h.assertNotExists(myDriveRel("IgnoradoDoc.odt"))
+		h.assertNotExists(myDriveRel("IgnoradoDoc.desktop"))
 
 		// Now switch to download_only -> file gets exported, then switch back to ignore -> local file must NOT be trashed!
 		cfg := model.Config{
@@ -530,14 +552,14 @@ func TestGoogleWorkspaceModes(t *testing.T) {
 		}
 		h.engine.UpdateConfig(cfg)
 		h.syncOnce()
-		if got := h.readLocal("IgnoradoDoc.odt"); got != "doc-data" {
+		if got := h.readLocal(myDriveRel("IgnoradoDoc.odt")); got != "doc-data" {
 			t.Fatalf("IgnoradoDoc.odt = %q", got)
 		}
 
 		cfg.WorkspaceMode = model.WorkspaceIgnore
 		h.engine.UpdateConfig(cfg)
 		h.syncOnce()
-		if got := h.readLocal("IgnoradoDoc.odt"); got != "doc-data" {
+		if got := h.readLocal(myDriveRel("IgnoradoDoc.odt")); got != "doc-data" {
 			t.Fatalf("switching to WorkspaceIgnore must not delete local file, got %q", got)
 		}
 	})
@@ -548,22 +570,22 @@ func TestSimultaneousConflictPreservesBothVersions(t *testing.T) {
 
 	f := h.srv.AddFile("contrato.txt", "root", "text/plain", []byte("versao inicial"))
 	h.syncOnce()
-	if got := h.readLocal("contrato.txt"); got != "versao inicial" {
+	if got := h.readLocal(myDriveRel("contrato.txt")); got != "versao inicial" {
 		t.Fatalf("initial contrato.txt = %q", got)
 	}
 
 	// Simultaneous local and remote edits!
-	h.writeLocal("contrato.txt", "edicao local concorrente")
+	h.writeLocal(myDriveRel("contrato.txt"), "edicao local concorrente")
 	h.srv.UpdateFileRemote(f.ID, []byte("edicao remota concorrente"))
 	h.syncOnce()
 
 	// Canonical local path gets remote version
-	if got := h.readLocal("contrato.txt"); got != "edicao remota concorrente" {
+	if got := h.readLocal(myDriveRel("contrato.txt")); got != "edicao remota concorrente" {
 		t.Fatalf("contrato.txt = %q, want remote version", got)
 	}
 
 	// Local conflict copy exists with local edits
-	matches, _ := filepath.Glob(filepath.Join(h.localRoot, "contrato (conflito *).txt"))
+	matches, _ := filepath.Glob(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("contrato (conflito *).txt"))))
 	if len(matches) != 1 {
 		t.Fatalf("expected 1 local conflict file, got %v", matches)
 	}
@@ -590,7 +612,7 @@ func TestSimultaneousConflictPreservesBothVersions(t *testing.T) {
 	acts, _ := h.store.ListRecentActivity(context.Background(), 10)
 	var sawConflict bool
 	for _, a := range acts {
-		if a.Action == "conflict" && a.Path == "contrato.txt" {
+		if a.Action == "conflict" && a.Path == myDriveRel("contrato.txt") {
 			sawConflict = true
 		}
 	}
@@ -610,7 +632,7 @@ func TestDeletionsAndZeroDataLoss(t *testing.T) {
 	h.syncOnce()
 
 	// 1. Delete locally (remote unchanged) -> trash in Drive
-	if err := os.Remove(filepath.Join(h.localRoot, "apagar_local.txt")); err != nil {
+	if err := os.Remove(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("apagar_local.txt")))); err != nil {
 		t.Fatalf("remove apagar_local.txt: %v", err)
 	}
 
@@ -618,14 +640,14 @@ func TestDeletionsAndZeroDataLoss(t *testing.T) {
 	h.srv.TrashFileRemote(fRemoteDel.ID)
 
 	// 3. Delete locally + edit remotely -> restore remote locally!
-	if err := os.Remove(filepath.Join(h.localRoot, "conflito_del_local.txt")); err != nil {
+	if err := os.Remove(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("conflito_del_local.txt")))); err != nil {
 		t.Fatalf("remove conflito_del_local.txt: %v", err)
 	}
 	h.srv.UpdateFileRemote(fLocalDelRemoteEdit.ID, []byte("c2-remoto-salvo"))
 
 	// 4. Trash remotely + edit locally -> re-upload local edit to Drive!
 	h.srv.TrashFileRemote(fRemoteDelLocalEdit.ID)
-	h.writeLocal("conflito_del_remoto.txt", "d2-local-salvo")
+	h.writeLocal(myDriveRel("conflito_del_remoto.txt"), "d2-local-salvo")
 
 	h.syncOnce()
 
@@ -636,16 +658,16 @@ func TestDeletionsAndZeroDataLoss(t *testing.T) {
 	}
 
 	// Verify 2: Local file moved to FreeDesktop Trash
-	h.assertNotExists("apagar_remoto.txt")
+	h.assertNotExists(myDriveRel("apagar_remoto.txt"))
 	h.assertTrashContains("apagar_remoto.txt")
 
 	// Verify 3: Remote edit restored locally
-	if got := h.readLocal("conflito_del_local.txt"); got != "c2-remoto-salvo" {
+	if got := h.readLocal(myDriveRel("conflito_del_local.txt")); got != "c2-remoto-salvo" {
 		t.Fatalf("expected remote edit restored locally, got %q", got)
 	}
 
 	// Verify 4: Local edit re-uploaded as new file in Drive
-	if got := h.readLocal("conflito_del_remoto.txt"); got != "d2-local-salvo" {
+	if got := h.readLocal(myDriveRel("conflito_del_remoto.txt")); got != "d2-local-salvo" {
 		t.Fatalf("local file should remain intact, got %q", got)
 	}
 	reup := h.findRemoteByName("conflito_del_remoto.txt", false)
@@ -672,14 +694,14 @@ func TestFolderDeletions(t *testing.T) {
 	h.syncOnce()
 
 	// Delete dirA locally -> trashed on Drive
-	if err := os.RemoveAll(filepath.Join(h.localRoot, "PastaLocalDel")); err != nil {
+	if err := os.RemoveAll(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("PastaLocalDel")))); err != nil {
 		t.Fatalf("remove PastaLocalDel: %v", err)
 	}
 	// Trash dirB remotely -> moved to FreeDesktop Trash locally
 	h.srv.TrashFileRemote(dirB.ID)
 	// Trash dirC remotely BUT edit c.txt locally -> preserved & re-uploaded!
 	h.srv.TrashFileRemote(dirC.ID)
-	h.writeLocal("PastaRemoteDelLocalEdit/c.txt", "ccc-editado")
+	h.writeLocal(myDriveRel("PastaRemoteDelLocalEdit/c.txt"), "ccc-editado")
 
 	h.syncOnce()
 
@@ -688,10 +710,10 @@ func TestFolderDeletions(t *testing.T) {
 		t.Fatalf("expected PastaLocalDel to be trashed remotely")
 	}
 
-	h.assertNotExists("PastaRemoteDel")
+	h.assertNotExists(myDriveRel("PastaRemoteDel"))
 	h.assertTrashContains("PastaRemoteDel")
 
-	if got := h.readLocal("PastaRemoteDelLocalEdit/c.txt"); got != "ccc-editado" {
+	if got := h.readLocal(myDriveRel("PastaRemoteDelLocalEdit/c.txt")); got != "ccc-editado" {
 		t.Fatalf("expected locally edited file inside remotely trashed folder to survive, got %q", got)
 	}
 	recreatedDir := h.findRemoteByName("PastaRemoteDelLocalEdit", false)
@@ -712,10 +734,10 @@ func TestBothNewAndRemoteRenamesAndWorkspacePull(t *testing.T) {
 
 	// Both new at same path: identical content -> adopted without conflict; different content -> conflict.
 	h.srv.AddFile("igual.txt", "root", "text/plain", []byte("mesmo conteudo"))
-	h.writeLocal("igual.txt", "mesmo conteudo")
+	h.writeLocal(myDriveRel("igual.txt"), "mesmo conteudo")
 
 	h.srv.AddFile("diferente.txt", "root", "text/plain", []byte("conteudo remoto"))
-	h.writeLocal("diferente.txt", "conteudo local")
+	h.writeLocal(myDriveRel("diferente.txt"), "conteudo local")
 
 	// Folder & file that will be renamed remotely.
 	dir := h.srv.AddFolder("AntigaPasta", "root")
@@ -729,18 +751,18 @@ func TestBothNewAndRemoteRenamesAndWorkspacePull(t *testing.T) {
 	h.syncOnce()
 
 	// igual.txt adopted with zero conflict files
-	if got := h.readLocal("igual.txt"); got != "mesmo conteudo" {
+	if got := h.readLocal(myDriveRel("igual.txt")); got != "mesmo conteudo" {
 		t.Fatalf("igual.txt = %q", got)
 	}
-	if m, _ := filepath.Glob(filepath.Join(h.localRoot, "igual (conflito *).txt")); len(m) != 0 {
+	if m, _ := filepath.Glob(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("igual (conflito *).txt")))); len(m) != 0 {
 		t.Fatalf("expected no conflict copy for identical files, got %v", m)
 	}
 
 	// diferente.txt produced a conflict copy preserving both
-	if got := h.readLocal("diferente.txt"); got != "conteudo remoto" {
+	if got := h.readLocal(myDriveRel("diferente.txt")); got != "conteudo remoto" {
 		t.Fatalf("diferente.txt = %q", got)
 	}
-	if m, _ := filepath.Glob(filepath.Join(h.localRoot, "diferente (conflito *).txt")); len(m) != 1 {
+	if m, _ := filepath.Glob(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("diferente (conflito *).txt")))); len(m) != 1 {
 		t.Fatalf("expected conflict copy for different files, got %v", m)
 	}
 
@@ -756,11 +778,768 @@ func TestBothNewAndRemoteRenamesAndWorkspacePull(t *testing.T) {
 
 	h.syncOnce()
 
-	h.assertNotExists("AntigaPasta")
-	if got := h.readLocal("NovaPasta/novo.txt"); got != "dados" {
+	h.assertNotExists(myDriveRel("AntigaPasta"))
+	if got := h.readLocal(myDriveRel("NovaPasta/novo.txt")); got != "dados" {
 		t.Fatalf("NovaPasta/novo.txt = %q", got)
 	}
-	if got := h.readLocal("Metas.ods"); got != "ods-v2-remoto" {
+	if got := h.readLocal(myDriveRel("Metas.ods")); got != "ods-v2-remoto" {
 		t.Fatalf("Metas.ods = %q", got)
 	}
+}
+
+type countingDriveClient struct {
+	drive.Client
+	mu                sync.Mutex
+	downloads         int
+	exports           int
+	trashes           int
+	moves             int
+	creates           int
+	uploads           int
+	updates           int
+	listChangesHookFn func([]drive.Change) []drive.Change
+}
+
+func (c *countingDriveClient) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.downloads = 0
+	c.exports = 0
+	c.trashes = 0
+	c.moves = 0
+	c.creates = 0
+	c.uploads = 0
+	c.updates = 0
+}
+
+func (c *countingDriveClient) DownloadFile(ctx context.Context, fileID string, w io.Writer) error {
+	c.mu.Lock()
+	c.downloads++
+	c.mu.Unlock()
+	return c.Client.DownloadFile(ctx, fileID, w)
+}
+
+func (c *countingDriveClient) ExportFile(ctx context.Context, fileID, exportMime string, w io.Writer) error {
+	c.mu.Lock()
+	c.exports++
+	c.mu.Unlock()
+	return c.Client.ExportFile(ctx, fileID, exportMime, w)
+}
+
+func (c *countingDriveClient) TrashFile(ctx context.Context, fileID string) error {
+	c.mu.Lock()
+	c.trashes++
+	c.mu.Unlock()
+	return c.Client.TrashFile(ctx, fileID)
+}
+
+func (c *countingDriveClient) MoveOrRenameFile(ctx context.Context, fileID, newName, addParent, removeParent string) (*drive.RemoteFile, error) {
+	c.mu.Lock()
+	c.moves++
+	c.mu.Unlock()
+	return c.Client.MoveOrRenameFile(ctx, fileID, newName, addParent, removeParent)
+}
+
+func (c *countingDriveClient) CreateFolder(ctx context.Context, name, parentID string) (*drive.RemoteFile, error) {
+	c.mu.Lock()
+	c.creates++
+	c.mu.Unlock()
+	return c.Client.CreateFolder(ctx, name, parentID)
+}
+
+func (c *countingDriveClient) UploadNewFile(ctx context.Context, name, parentID, contentMime, targetDriveMime string, r io.Reader, size int64) (*drive.RemoteFile, error) {
+	c.mu.Lock()
+	c.uploads++
+	c.mu.Unlock()
+	return c.Client.UploadNewFile(ctx, name, parentID, contentMime, targetDriveMime, r, size)
+}
+
+func (c *countingDriveClient) UpdateFileContent(ctx context.Context, fileID, contentMime string, r io.Reader, size int64) (*drive.RemoteFile, error) {
+	c.mu.Lock()
+	c.updates++
+	c.mu.Unlock()
+	return c.Client.UpdateFileContent(ctx, fileID, contentMime, r, size)
+}
+
+func (c *countingDriveClient) ListChanges(ctx context.Context, pageToken string) ([]drive.Change, string, string, error) {
+	changes, nextTok, startTok, err := c.Client.ListChanges(ctx, pageToken)
+	c.mu.Lock()
+	hook := c.listChangesHookFn
+	c.mu.Unlock()
+	if err == nil && hook != nil {
+		changes = hook(changes)
+	}
+	return changes, nextTok, startTok, err
+}
+
+func newCountingHarness(t *testing.T, cfgMod func(*model.Config)) (*testHarness, *countingDriveClient) {
+	t.Helper()
+	h := newHarness(t, cfgMod)
+	cc := &countingDriveClient{Client: h.client}
+	h.client = cc
+	cfg := model.Config{
+		LocalRoot:           h.localRoot,
+		PollIntervalSec:     30,
+		FullScanIntervalMin: 15,
+		WorkspaceMode:       model.WorkspaceDownloadOnly,
+		ExportFormat:        model.FormatODF,
+		SyncAllMyDrive:      true,
+	}
+	if cfgMod != nil {
+		cfgMod(&cfg)
+	}
+	h.engine = syncer.NewEngine(syncer.Options{
+		Config:        cfg,
+		Drive:         cc,
+		Store:         h.store,
+		TrashDataHome: h.trashHome,
+		Debounce:      50 * time.Millisecond,
+		Now:           func() time.Time { return h.now },
+	})
+	return h, cc
+}
+
+func TestPostUploadVersionBumpDoesNotRedownload(t *testing.T) {
+	h, cc := newCountingHarness(t, nil)
+	ctx := context.Background()
+
+	// Initial upload of new local file.
+	h.writeLocal(myDriveRel("estavel.txt"), "conteudo estavel")
+	h.syncOnce()
+
+	rem := h.findRemoteByName("estavel.txt", false)
+	if rem == nil {
+		t.Fatalf("expected estavel.txt uploaded")
+	}
+
+	// Simulate Google Drive background indexing bumping Version & ModifiedTime with identical MD5.
+	h.srv.UpdateFileRemote(rem.ID, []byte("conteudo estavel"))
+	cc.reset()
+	h.syncOnce()
+
+	if cc.downloads != 0 {
+		t.Fatalf("expected 0 downloads after same-MD5 version bump, got %d", cc.downloads)
+	}
+	node, err := h.store.GetNodeByDriveID(ctx, rem.ID)
+	if err != nil || node == nil {
+		t.Fatalf("GetNodeByDriveID: %v, %+v", err, node)
+	}
+	bumped, _ := h.srv.GetStoredFile(rem.ID)
+	if node.RemoteVersion != bumped.Version {
+		t.Fatalf("expected baseline RemoteVersion=%d, got %d", bumped.Version, node.RemoteVersion)
+	}
+
+	// Ensure no fake download activity was recorded.
+	acts, _ := h.store.ListRecentActivity(ctx, 20)
+	for _, a := range acts {
+		if a.Action == "download" && a.Path == myDriveRel("estavel.txt") {
+			t.Fatalf("unexpected download activity after version bump: %+v", a)
+		}
+	}
+
+	// Also verify after UpdateFileContent (local edit -> upload -> Drive version bump).
+	h.writeLocal(myDriveRel("estavel.txt"), "conteudo editado v2")
+	h.syncOnce()
+	h.srv.UpdateFileRemote(rem.ID, []byte("conteudo editado v2"))
+	cc.reset()
+	h.syncOnce()
+
+	if cc.downloads != 0 {
+		t.Fatalf("expected 0 downloads after UpdateFileContent + version bump, got %d", cc.downloads)
+	}
+	acts, _ = h.store.ListRecentActivity(ctx, 20)
+	for _, a := range acts {
+		if a.Action == "download" && a.Path == myDriveRel("estavel.txt") {
+			t.Fatalf("unexpected download activity after update + version bump: %+v", a)
+		}
+	}
+}
+
+func TestLocalFolderRenameAndMoveProtectsDriveFiles(t *testing.T) {
+	t.Run("single_zero_byte_and_multi_file_folders", func(t *testing.T) {
+		h, cc := newCountingHarness(t, nil)
+		ctx := context.Background()
+
+		h.writeLocal(myDriveRel("PastaUnica/unico.txt"), "conteudo unico")
+		h.writeLocal(myDriveRel("PastaZero/vazio.txt"), "")
+		h.writeLocal(myDriveRel("PastaMulti/a.txt"), "aaa")
+		h.writeLocal(myDriveRel("PastaMulti/b.txt"), "bbb")
+		h.writeLocal(myDriveRel("PastaMulti/c.txt"), "ccc")
+		h.writeLocal(myDriveRel("PastaMulti/d.txt"), "ddd")
+		h.writeLocal(myDriveRel("PastaMulti/e.txt"), "eee")
+		h.syncOnce()
+
+		dirUnica := h.findRemoteByName("PastaUnica", false)
+		dirZero := h.findRemoteByName("PastaZero", false)
+		dirMulti := h.findRemoteByName("PastaMulti", false)
+		fileA := h.findRemoteByName("a.txt", false)
+		if dirUnica == nil || dirZero == nil || dirMulti == nil || fileA == nil {
+			t.Fatalf("missing initial remote items")
+		}
+
+		// Rename single-file folder, rename 0-byte-file folder, and move multi-file folder into a new parent
+		// while simultaneously editing 1 of 5 files (80% match >= 60%).
+		if err := os.Rename(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("PastaUnica"))), filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("PastaUnicaRenomeada")))); err != nil {
+			t.Fatalf("rename PastaUnica: %v", err)
+		}
+		if err := os.Rename(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("PastaZero"))), filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("PastaZeroRenomeada")))); err != nil {
+			t.Fatalf("rename PastaZero: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("NovoPai"))), 0o755); err != nil {
+			t.Fatalf("mkdir NovoPai: %v", err)
+		}
+		if err := os.Rename(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("PastaMulti"))), filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("NovoPai/PastaMultiMovida")))); err != nil {
+			t.Fatalf("move PastaMulti: %v", err)
+		}
+		h.writeLocal(myDriveRel("NovoPai/PastaMultiMovida/a.txt"), "aaa-editado")
+
+		cc.reset()
+		h.syncOnce()
+
+		if cc.trashes != 0 {
+			t.Fatalf("expected 0 TrashFile calls on folder renames/moves, got %d", cc.trashes)
+		}
+		if cc.moves != 3 {
+			t.Fatalf("expected 3 MoveOrRenameFile calls, got %d", cc.moves)
+		}
+
+		gotUnica, _ := h.srv.GetStoredFile(dirUnica.ID)
+		if gotUnica.Trashed || gotUnica.Name != "PastaUnicaRenomeada" {
+			t.Fatalf("unexpected PastaUnica after rename: %+v", gotUnica)
+		}
+		gotZero, _ := h.srv.GetStoredFile(dirZero.ID)
+		if gotZero.Trashed || gotZero.Name != "PastaZeroRenomeada" {
+			t.Fatalf("unexpected PastaZero after rename: %+v", gotZero)
+		}
+		novoPai := h.findRemoteByName("NovoPai", false)
+		if novoPai == nil {
+			t.Fatalf("expected NovoPai folder created on Drive")
+		}
+		gotMulti, _ := h.srv.GetStoredFile(dirMulti.ID)
+		if gotMulti.Trashed || gotMulti.Name != "PastaMultiMovida" || len(gotMulti.Parents) == 0 || gotMulti.Parents[0] != novoPai.ID {
+			t.Fatalf("unexpected PastaMulti after move: %+v (novoPai=%s)", gotMulti, novoPai.ID)
+		}
+		gotA, _ := h.srv.GetStoredFile(fileA.ID)
+		if gotA.Trashed || string(gotA.Content) != "aaa-editado" {
+			t.Fatalf("expected edited a.txt inside moved folder to update original Drive file, got %+v", gotA)
+		}
+
+		// Verify move & folder_upload activities.
+		acts, _ := h.store.ListRecentActivity(ctx, 30)
+		seenMove := map[string]bool{}
+		var seenFolderUpload bool
+		for _, a := range acts {
+			if a.Action == "move" {
+				seenMove[a.Path] = true
+			}
+			if a.Action == "folder_upload" && a.Path == myDriveRel("NovoPai") {
+				seenFolderUpload = true
+			}
+		}
+		if !seenMove[myDriveRel("PastaUnicaRenomeada")] || !seenMove[myDriveRel("PastaZeroRenomeada")] || !seenMove[myDriveRel("NovoPai/PastaMultiMovida")] {
+			t.Fatalf("expected move activities for all renamed folders, got %+v", acts)
+		}
+		if !seenFolderUpload {
+			t.Fatalf("expected folder_upload activity for NovoPai, got %+v", acts)
+		}
+	})
+
+	t.Run("empty_folder_1to1_and_ambiguous", func(t *testing.T) {
+		h, cc := newCountingHarness(t, nil)
+
+		vazia := h.srv.AddFolder("Vazia", "root")
+		sub := h.srv.AddFolder("Sub", "root")
+		amb1 := h.srv.AddFolder("Amb1", sub.ID)
+		amb2 := h.srv.AddFolder("Amb2", sub.ID)
+		h.syncOnce()
+
+		// 1:1 empty folder rename in root -> MoveOrRenameFile!
+		if err := os.Rename(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Vazia"))), filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("VaziaRenomeada")))); err != nil {
+			t.Fatalf("rename Vazia: %v", err)
+		}
+		// 2 empty folders renamed simultaneously in Sub -> ambiguous, must NOT guess!
+		if err := os.Rename(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Sub/Amb1"))), filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Sub/Amb1New")))); err != nil {
+			t.Fatalf("rename Amb1: %v", err)
+		}
+		if err := os.Rename(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Sub/Amb2"))), filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Sub/Amb2New")))); err != nil {
+			t.Fatalf("rename Amb2: %v", err)
+		}
+
+		cc.reset()
+		h.syncOnce()
+
+		gotVazia, _ := h.srv.GetStoredFile(vazia.ID)
+		if gotVazia.Trashed || gotVazia.Name != "VaziaRenomeada" {
+			t.Fatalf("expected 1:1 empty folder Vazia renamed via MoveOrRenameFile, got %+v", gotVazia)
+		}
+		if cc.moves != 1 {
+			t.Fatalf("expected exactly 1 MoveOrRenameFile call (only Vazia), got %d", cc.moves)
+		}
+		gotAmb1, _ := h.srv.GetStoredFile(amb1.ID)
+		gotAmb2, _ := h.srv.GetStoredFile(amb2.ID)
+		if !gotAmb1.Trashed || !gotAmb2.Trashed {
+			t.Fatalf("expected ambiguous empty folders to be recreated cleanly rather than guessed, got amb1=%+v amb2=%+v", gotAmb1, gotAmb2)
+		}
+	})
+}
+
+func TestLocalFileRenamesWorkspaceAndZeroByte(t *testing.T) {
+	t.Run("workspace_bidirectional_rename_preserves_native_doc", func(t *testing.T) {
+		h, cc := newCountingHarness(t, func(c *model.Config) {
+			c.WorkspaceMode = model.WorkspaceBidirectional
+			c.ExportFormat = model.FormatODF
+		})
+		ctx := context.Background()
+
+		doc := h.srv.AddWorkspaceFile("Ata", "root", drive.DocMime, map[string][]byte{
+			"application/vnd.oasis.opendocument.text": []byte("odt-conteudo-v1"),
+		})
+		arquivo := h.srv.AddFolder("Arquivo", "root")
+		h.syncOnce()
+
+		if got := h.readLocal(myDriveRel("Ata.odt")); got != "odt-conteudo-v1" {
+			t.Fatalf("Ata.odt = %q", got)
+		}
+
+		if err := os.Rename(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Ata.odt"))), filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Arquivo/Ata Final.odt")))); err != nil {
+			t.Fatalf("rename workspace local: %v", err)
+		}
+
+		cc.reset()
+		h.syncOnce()
+
+		if cc.trashes != 0 {
+			t.Fatalf("expected 0 TrashFile calls for Workspace rename, got %d", cc.trashes)
+		}
+		if cc.moves != 1 {
+			t.Fatalf("expected 1 MoveOrRenameFile call, got %d", cc.moves)
+		}
+		gotDoc, _ := h.srv.GetStoredFile(doc.ID)
+		if gotDoc.Trashed || gotDoc.Name != "Ata Final" || len(gotDoc.Parents) == 0 || gotDoc.Parents[0] != arquivo.ID {
+			t.Fatalf("expected native Google Doc renamed & moved with stripped .odt extension, got %+v", gotDoc)
+		}
+
+		acts, _ := h.store.ListRecentActivity(ctx, 10)
+		var sawMove bool
+		for _, a := range acts {
+			if a.Action == "move" && a.Path == myDriveRel("Arquivo/Ata Final.odt") {
+				sawMove = true
+			}
+			if a.Action == "upload" && a.Path == myDriveRel("Arquivo/Ata Final.odt") {
+				t.Fatalf("expected action=move rather than upload for rename: %+v", a)
+			}
+		}
+		if !sawMove {
+			t.Fatalf("expected move activity for Arquivo/Ata Final.odt, got %+v", acts)
+		}
+	})
+
+	t.Run("zero_byte_regular_files_same_parent_and_global_1to1", func(t *testing.T) {
+		h, cc := newCountingHarness(t, nil)
+
+		dirA := h.srv.AddFolder("DirA", "root")
+		dirB := h.srv.AddFolder("DirB", "root")
+		dirC := h.srv.AddFolder("DirC", "root")
+		z1 := h.srv.AddFile("z1.txt", dirA.ID, "text/plain", []byte{})
+		z2 := h.srv.AddFile("z2.txt", dirB.ID, "text/plain", []byte{})
+		h.syncOnce()
+
+		// 1:1 in DirA, plus 1:1 globally from DirB -> DirC.
+		if err := os.Rename(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("DirA/z1.txt"))), filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("DirA/z1_renamed.txt")))); err != nil {
+			t.Fatalf("rename z1: %v", err)
+		}
+		if err := os.Rename(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("DirB/z2.txt"))), filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("DirC/z2_moved.txt")))); err != nil {
+			t.Fatalf("move z2: %v", err)
+		}
+
+		cc.reset()
+		h.syncOnce()
+
+		if cc.trashes != 0 {
+			t.Fatalf("expected 0 TrashFile calls for 0-byte renames, got %d", cc.trashes)
+		}
+		if cc.moves != 2 {
+			t.Fatalf("expected 2 MoveOrRenameFile calls, got %d", cc.moves)
+		}
+		got1, _ := h.srv.GetStoredFile(z1.ID)
+		got2, _ := h.srv.GetStoredFile(z2.ID)
+		if got1.Trashed || got1.Name != "z1_renamed.txt" {
+			t.Fatalf("unexpected z1 after rename: %+v", got1)
+		}
+		if got2.Trashed || got2.Name != "z2_moved.txt" || len(got2.Parents) == 0 || got2.Parents[0] != dirC.ID {
+			t.Fatalf("unexpected z2 after move: %+v", got2)
+		}
+	})
+}
+
+func TestRemoteRenameConflictProtectionAndFolderMerge(t *testing.T) {
+	t.Run("remote_file_rename_preserves_existing_local_destination", func(t *testing.T) {
+		h := newHarness(t, nil)
+		ctx := context.Background()
+
+		f := h.srv.AddFile("origem.txt", "root", "text/plain", []byte("conteudo origem"))
+		h.syncOnce()
+
+		if _, err := h.client.MoveOrRenameFile(ctx, f.ID, "destino.txt", "", ""); err != nil {
+			t.Fatalf("remote rename: %v", err)
+		}
+		h.writeLocal(myDriveRel("destino.txt"), "arquivo local pre-existente")
+
+		h.syncOnce()
+
+		h.assertNotExists(myDriveRel("origem.txt"))
+		if got := h.readLocal(myDriveRel("destino.txt")); got != "conteudo origem" {
+			t.Fatalf("destino.txt = %q, want %q", got, "conteudo origem")
+		}
+		matches, _ := filepath.Glob(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("destino (conflito *).txt"))))
+		if len(matches) != 1 {
+			t.Fatalf("expected preserved conflict file for existing destination, got %v", matches)
+		}
+		saved, _ := os.ReadFile(matches[0])
+		if string(saved) != "arquivo local pre-existente" {
+			t.Fatalf("conflict file content = %q", string(saved))
+		}
+
+		acts, _ := h.store.ListRecentActivity(ctx, 20)
+		var sawConflict, sawMove bool
+		for _, a := range acts {
+			if a.Action == "conflict" && a.Path == myDriveRel("destino.txt") {
+				sawConflict = true
+			}
+			if a.Action == "move" && a.Path == myDriveRel("destino.txt") {
+				sawMove = true
+			}
+		}
+		if !sawConflict || !sawMove {
+			t.Fatalf("expected conflict and move activities, got %+v", acts)
+		}
+	})
+
+	t.Run("remote_folder_rename_merges_existing_local_destination", func(t *testing.T) {
+		h := newHarness(t, nil)
+		ctx := context.Background()
+
+		dir := h.srv.AddFolder("Antiga", "root")
+		sub := h.srv.AddFolder("sub", dir.ID)
+		h.srv.AddFile("f1.txt", dir.ID, "text/plain", []byte("f1-remoto"))
+		h.srv.AddFile("s1.txt", sub.ID, "text/plain", []byte("s1-remoto"))
+		h.syncOnce()
+
+		if _, err := h.client.MoveOrRenameFile(ctx, dir.ID, "Destino", "", ""); err != nil {
+			t.Fatalf("remote folder rename: %v", err)
+		}
+		h.writeLocal(myDriveRel("Destino/f1.txt"), "f1-local-existente")
+		h.writeLocal(myDriveRel("Destino/extra.txt"), "extra-local")
+
+		h.syncOnce()
+
+		h.assertNotExists(myDriveRel("Antiga"))
+		if got := h.readLocal(myDriveRel("Destino/f1.txt")); got != "f1-remoto" {
+			t.Fatalf("Destino/f1.txt = %q", got)
+		}
+		if got := h.readLocal(myDriveRel("Destino/sub/s1.txt")); got != "s1-remoto" {
+			t.Fatalf("Destino/sub/s1.txt = %q", got)
+		}
+		if got := h.readLocal(myDriveRel("Destino/extra.txt")); got != "extra-local" {
+			t.Fatalf("Destino/extra.txt = %q", got)
+		}
+		matches, _ := filepath.Glob(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Destino/f1 (conflito *).txt"))))
+		if len(matches) != 1 {
+			t.Fatalf("expected conflict backup for Destino/f1.txt, got %v", matches)
+		}
+		saved, _ := os.ReadFile(matches[0])
+		if string(saved) != "f1-local-existente" {
+			t.Fatalf("conflict backup content = %q", string(saved))
+		}
+
+		acts, _ := h.store.ListRecentActivity(ctx, 20)
+		var sawMove, sawConflict bool
+		for _, a := range acts {
+			if a.Action == "move" && a.Path == myDriveRel("Destino") {
+				sawMove = true
+			}
+			if a.Action == "conflict" && a.Path == myDriveRel("Destino/f1.txt") {
+				sawConflict = true
+			}
+		}
+		if !sawMove || !sawConflict {
+			t.Fatalf("expected move (Destino) and conflict (Destino/f1.txt) activities, got %+v", acts)
+		}
+	})
+
+	t.Run("local_edit_with_remote_rename_and_unchanged_version_protects_dest", func(t *testing.T) {
+		h, cc := newCountingHarness(t, nil)
+		ctx := context.Background()
+
+		f := h.srv.AddFile("nota.txt", "root", "text/plain", []byte("v1"))
+		h.syncOnce()
+		origStored, _ := h.srv.GetStoredFile(f.ID)
+
+		// Remotely rename nota.txt -> renomeada.txt, but simulate Drive returning the same Version/ModifiedTime
+		// (e.g. parent path changed without child version bump) while local edits nota.txt and destination exists.
+		if _, err := h.client.MoveOrRenameFile(ctx, f.ID, "renomeada.txt", "", ""); err != nil {
+			t.Fatalf("remote rename: %v", err)
+		}
+		cc.mu.Lock()
+		cc.listChangesHookFn = func(changes []drive.Change) []drive.Change {
+			for i := range changes {
+				if changes[i].FileID == f.ID && changes[i].File != nil {
+					changes[i].File.Version = origStored.Version
+					changes[i].File.ModifiedTime = origStored.ModifiedTime
+				}
+			}
+			return changes
+		}
+		cc.mu.Unlock()
+
+		h.writeLocal(myDriveRel("nota.txt"), "v2-local-edit")
+		h.writeLocal(myDriveRel("renomeada.txt"), "destino-existente")
+
+		h.syncOnce()
+
+		cc.mu.Lock()
+		cc.listChangesHookFn = nil
+		cc.mu.Unlock()
+
+		h.assertNotExists(myDriveRel("nota.txt"))
+		if got := h.readLocal(myDriveRel("renomeada.txt")); got != "v2-local-edit" {
+			t.Fatalf("renomeada.txt = %q, want v2-local-edit", got)
+		}
+		updated, _ := h.srv.GetStoredFile(f.ID)
+		if string(updated.Content) != "v2-local-edit" {
+			t.Fatalf("remote content = %q, want v2-local-edit", string(updated.Content))
+		}
+		matches, _ := filepath.Glob(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("renomeada (conflito *).txt"))))
+		if len(matches) != 1 {
+			t.Fatalf("expected destination conflict backup for renomeada.txt, got %v", matches)
+		}
+	})
+}
+
+func TestActivityLoggingCompleteness(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+
+	// 1. Remote folder -> folder_download.
+	remDir := h.srv.AddFolder("PastaRemota", "root")
+	// 2. Identical file at same path -> adopted (sync).
+	h.srv.AddFile("identico.txt", "root", "text/plain", []byte("igual"))
+	h.writeLocal(myDriveRel("identico.txt"), "igual")
+	// 3. File that will be deleted on both sides -> both deleted cleanup (sync).
+	bothDel := h.srv.AddFile("ambos_del.txt", "root", "text/plain", []byte("temp"))
+
+	h.syncOnce()
+
+	// 4. New local folder -> folder_upload.
+	h.writeLocal(myDriveRel("PastaLocal/item.txt"), "item")
+	// Delete bothDel on both sides.
+	_ = os.Remove(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("ambos_del.txt"))))
+	h.srv.TrashFileRemote(bothDel.ID)
+	_ = remDir
+
+	h.syncOnce()
+
+	acts, err := h.store.ListRecentActivity(ctx, 50)
+	if err != nil {
+		t.Fatalf("ListRecentActivity: %v", err)
+	}
+	var sawFolderDown, sawFolderUp, sawAdopted, sawBothDel bool
+	for _, a := range acts {
+		switch {
+		case a.Action == "folder_download" && a.Path == myDriveRel("PastaRemota"):
+			sawFolderDown = true
+		case a.Action == "folder_upload" && a.Path == myDriveRel("PastaLocal"):
+			sawFolderUp = true
+		case a.Action == "sync" && a.Path == myDriveRel("identico.txt"):
+			sawAdopted = true
+		case a.Action == "sync" && a.Path == myDriveRel("ambos_del.txt"):
+			sawBothDel = true
+		}
+	}
+	if !sawFolderDown || !sawFolderUp || !sawAdopted || !sawBothDel {
+		t.Fatalf("missing expected activities (folderDown=%v folderUp=%v adopted=%v bothDel=%v), acts=%+v",
+			sawFolderDown, sawFolderUp, sawAdopted, sawBothDel, acts)
+	}
+	for _, a := range acts {
+		if a.AccountEmail != testAccountEmail {
+			t.Fatalf("expected AccountEmail=%q on activity %+v", testAccountEmail, a)
+		}
+	}
+}
+
+func TestShallowSelectiveSyncAndSyncRootFiles(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("shallow_parent_downloads_only_direct_files", func(t *testing.T) {
+		h := newHarness(t, func(c *model.Config) {
+			c.SyncAllMyDrive = false
+		})
+
+		parent := h.srv.AddFolder("Projetos", "root")
+		h.srv.AddFile("direto.txt", parent.ID, "text/plain", []byte("direto"))
+		sub := h.srv.AddFolder("SubNaoSelecionada", parent.ID)
+		h.srv.AddFile("oculto.txt", sub.ID, "text/plain", []byte("oculto"))
+
+		if err := h.engine.SetSelectedFolders(ctx, []model.SelectedFolder{
+			{DriveID: parent.ID, Name: "Projetos", LocalSubdir: "Projetos", Recursive: false},
+		}, false); err != nil {
+			t.Fatalf("SetSelectedFolders: %v", err)
+		}
+		h.syncOnce()
+
+		if got := h.readLocal(myDriveRel("Projetos/direto.txt")); got != "direto" {
+			t.Fatalf("direto.txt = %q, want direto", got)
+		}
+		h.assertNotExists(myDriveRel("Projetos/SubNaoSelecionada"))
+		h.assertNotExists(myDriveRel("Projetos/SubNaoSelecionada/oculto.txt"))
+
+		// Incremental sync: adding another remote subfolder and a new direct file only syncs the direct file.
+		sub2 := h.srv.AddFolder("SubIncremental", parent.ID)
+		h.srv.AddFile("sub2.txt", sub2.ID, "text/plain", []byte("sub2"))
+		h.srv.AddFile("direto2.txt", parent.ID, "text/plain", []byte("direto2"))
+		h.syncOnce()
+
+		if got := h.readLocal(myDriveRel("Projetos/direto2.txt")); got != "direto2" {
+			t.Fatalf("direto2.txt = %q, want direto2", got)
+		}
+		h.assertNotExists(myDriveRel("Projetos/SubIncremental"))
+	})
+
+	t.Run("shallow_parent_plus_selected_child_and_local_shallow_upload_guard", func(t *testing.T) {
+		h := newHarness(t, func(c *model.Config) {
+			c.SyncAllMyDrive = false
+		})
+
+		parent := h.srv.AddFolder("Work", "root")
+		h.srv.AddFile("readme.txt", parent.ID, "text/plain", []byte("readme"))
+		childSel := h.srv.AddFolder("ClientA", parent.ID)
+		h.srv.AddFile("spec.txt", childSel.ID, "text/plain", []byte("spec"))
+		childSub := h.srv.AddFolder("DeepInA", childSel.ID)
+		h.srv.AddFile("deep.txt", childSub.ID, "text/plain", []byte("deep"))
+		childSkip := h.srv.AddFolder("ClientB", parent.ID)
+		h.srv.AddFile("skip.txt", childSkip.ID, "text/plain", []byte("skip"))
+
+		if err := h.engine.SetSelectedFolders(ctx, []model.SelectedFolder{
+			{DriveID: parent.ID, Name: "Work", LocalSubdir: "Work", Recursive: false},
+			{DriveID: childSel.ID, Name: "ClientA", LocalSubdir: "Work/ClientA", Recursive: true},
+		}, false); err != nil {
+			t.Fatalf("SetSelectedFolders: %v", err)
+		}
+		h.syncOnce()
+
+		if got := h.readLocal(myDriveRel("Work/readme.txt")); got != "readme" {
+			t.Fatalf("readme.txt = %q", got)
+		}
+		if got := h.readLocal(myDriveRel("Work/ClientA/spec.txt")); got != "spec" {
+			t.Fatalf("spec.txt = %q", got)
+		}
+		if got := h.readLocal(myDriveRel("Work/ClientA/DeepInA/deep.txt")); got != "deep" {
+			t.Fatalf("deep.txt = %q", got)
+		}
+		h.assertNotExists(myDriveRel("Work/ClientB"))
+
+		// Create an unselected local subfolder inside shallow Work -> must NOT upload!
+		h.writeLocal(myDriveRel("Work/LocalOnlyDir/secret.txt"), "local only")
+		h.writeLocal(myDriveRel("Work/direct_upload.txt"), "uploaded")
+		h.syncOnce()
+
+		if h.findRemoteByName("direct_upload.txt", false) == nil {
+			t.Fatalf("expected direct_upload.txt uploaded to Drive")
+		}
+		if h.findRemoteByName("LocalOnlyDir", false) != nil {
+			t.Fatalf("unselected local subfolder LocalOnlyDir inside shallow parent must NOT be uploaded")
+		}
+		if h.findRemoteByName("secret.txt", false) != nil {
+			t.Fatalf("file inside unselected local subfolder must NOT be uploaded")
+		}
+
+		// Toggle Work to Recursive: true -> downloads ClientB and uploads LocalOnlyDir.
+		if err := h.engine.SetSelectedFolders(ctx, []model.SelectedFolder{
+			{DriveID: parent.ID, Name: "Work", LocalSubdir: "Work", Recursive: true},
+		}, false); err != nil {
+			t.Fatalf("SetSelectedFolders recursive=true: %v", err)
+		}
+		h.syncOnce()
+
+		if got := h.readLocal(myDriveRel("Work/ClientB/skip.txt")); got != "skip" {
+			t.Fatalf("ClientB/skip.txt = %q after Recursive=true", got)
+		}
+		if h.findRemoteByName("LocalOnlyDir", false) == nil {
+			t.Fatalf("expected LocalOnlyDir uploaded after Recursive=true")
+		}
+	})
+
+	t.Run("sync_root_files_only_without_subfolders", func(t *testing.T) {
+		h := newHarness(t, func(c *model.Config) {
+			c.SyncAllMyDrive = false
+			c.SyncRootFiles = true
+		})
+
+		h.srv.AddFile("raiz.txt", "root", "text/plain", []byte("na raiz"))
+		sub := h.srv.AddFolder("PastaRaiz", "root")
+		h.srv.AddFile("interno.txt", sub.ID, "text/plain", []byte("interno"))
+
+		h.syncOnce()
+
+		if got := h.readLocal(myDriveRel("raiz.txt")); got != "na raiz" {
+			t.Fatalf("raiz.txt = %q, want 'na raiz'", got)
+		}
+		h.assertNotExists(myDriveRel("PastaRaiz"))
+		h.assertNotExists(myDriveRel("PastaRaiz/interno.txt"))
+
+		// Local unselected subfolder under Drive root must not upload when SyncRootFiles=true, SyncAllMyDrive=false.
+		h.writeLocal(myDriveRel("LocalSub/ignore.txt"), "nope")
+		h.writeLocal(myDriveRel("raiz_up.txt"), "root upload")
+		h.syncOnce()
+
+		if h.findRemoteByName("raiz_up.txt", false) == nil {
+			t.Fatalf("expected raiz_up.txt uploaded")
+		}
+		if h.findRemoteByName("LocalSub", false) != nil {
+			t.Fatalf("LocalSub must not be uploaded when SyncRootFiles=true, SyncAllMyDrive=false")
+		}
+	})
+
+	t.Run("expand_shallow_parent_keeping_child_preserves_child_across_incremental_sync", func(t *testing.T) {
+		h := newHarness(t, func(c *model.Config) {
+			c.SyncAllMyDrive = false
+			c.SyncRootFiles = false
+		})
+		ctx := context.Background()
+
+		parent := h.srv.AddFolder("Parent", "root")
+		childA := h.srv.AddFolder("ChildA", parent.ID)
+		h.srv.AddFile("a.txt", childA.ID, "text/plain", []byte("alpha"))
+
+		// First: shallow Parent + explicit ChildA (ChildA stored as ScopeRoot).
+		if err := h.engine.SetSelectedFolders(ctx, []model.SelectedFolder{
+			{DriveID: parent.ID, Name: "Parent", LocalSubdir: "Parent", Recursive: false},
+			{DriveID: childA.ID, Name: "ChildA", LocalSubdir: "Parent/ChildA", Recursive: false},
+		}, false); err != nil {
+			t.Fatalf("SetSelectedFolders initial: %v", err)
+		}
+		h.syncOnce()
+		if got := h.readLocal(myDriveRel("Parent/ChildA/a.txt")); got != "alpha" {
+			t.Fatalf("ChildA/a.txt = %q", got)
+		}
+
+		// Expand Parent to Recursive: true while keeping ChildA in selected_folders.
+		if err := h.engine.SetSelectedFolders(ctx, []model.SelectedFolder{
+			{DriveID: parent.ID, Name: "Parent", LocalSubdir: "Parent", Recursive: true},
+			{DriveID: childA.ID, Name: "ChildA", LocalSubdir: "Parent/ChildA", Recursive: false},
+		}, false); err != nil {
+			t.Fatalf("SetSelectedFolders expand: %v", err)
+		}
+		// Full scan pass updates ChildA's ParentDriveID; second pass exercises incremental tree!
+		h.syncOnce()
+		h.syncOnce()
+
+		if got := h.readLocal(myDriveRel("Parent/ChildA/a.txt")); got != "alpha" {
+			t.Fatalf("ChildA/a.txt missing or changed after incremental sync: %q", got)
+		}
+		node, err := h.store.GetNodeByDriveID(ctx, childA.ID)
+		if err != nil || node == nil || node.ParentDriveID != parent.ID {
+			t.Fatalf("expected ChildA ParentDriveID=%q after expansion, got %+v err=%v", parent.ID, node, err)
+		}
+	})
 }

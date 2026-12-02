@@ -22,7 +22,63 @@ type Paths struct {
 	TokenFile       string
 	CredentialsFile string
 	DBFile          string
+	AuditLogFile    string
 	SocketFile      string
+}
+
+// AccountIDForEmail normalizes an email address (lowercase/trim) and returns a
+// directory-safe slug with no path separators. Returns "" if no valid slug can
+// be formed.
+func AccountIDForEmail(email string) string {
+	s := strings.ToLower(strings.TrimSpace(email))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	lastDash := false
+	for _, r := range s {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_':
+			b.WriteRune(r)
+			lastDash = false
+		default:
+			if b.Len() > 0 && !lastDash {
+				b.WriteByte('-')
+				lastDash = true
+			}
+		}
+	}
+	out := strings.Trim(b.String(), "-_")
+	if out == "" || out == "." || out == ".." {
+		return ""
+	}
+	return out
+}
+
+func safeAccountSegment(accountID string) string {
+	s := strings.TrimSpace(accountID)
+	s = strings.ReplaceAll(s, "/", "-")
+	s = strings.ReplaceAll(s, "\\", "-")
+	if s == "" || s == "." || s == ".." {
+		return "default"
+	}
+	return s
+}
+
+// AccountConfigDir returns the per-account configuration directory under <ConfigDir>/accounts/<accountID>.
+func (p Paths) AccountConfigDir(accountID string) string {
+	return filepath.Join(p.ConfigDir, "accounts", safeAccountSegment(accountID))
+}
+
+// AccountTokenFile returns the per-account OAuth token file path under <ConfigDir>/accounts/<accountID>/token.json.
+func (p Paths) AccountTokenFile(accountID string) string {
+	return filepath.Join(p.AccountConfigDir(accountID), "token.json")
+}
+
+// AccountDBFile returns the per-account SQLite state database path under <DataDir>/accounts/<accountID>/state.db.
+func (p Paths) AccountDBFile(accountID string) string {
+	return filepath.Join(p.DataDir, "accounts", safeAccountSegment(accountID), "state.db")
 }
 
 // ResolvePaths resolves XDG Base Directory paths for configuration, persistent data,
@@ -81,15 +137,16 @@ func ResolvePaths() (Paths, error) {
 		TokenFile:       filepath.Join(configDir, "token.json"),
 		CredentialsFile: filepath.Join(configDir, "credentials.json"),
 		DBFile:          filepath.Join(dataDir, "state.db"),
+		AuditLogFile:    filepath.Join(dataDir, "audit.log"),
 		SocketFile:      socketFile,
 	}, nil
 }
 
 // DefaultConfig returns the default user configuration.
 func DefaultConfig() model.Config {
-	localRoot := "~/Drive"
+	localRoot := "~/Driveway"
 	if h, err := os.UserHomeDir(); err == nil && h != "" {
-		localRoot = filepath.Join(h, "Drive")
+		localRoot = filepath.Join(h, "Driveway")
 	}
 
 	return model.Config{
@@ -144,6 +201,7 @@ func Load(path string) (model.Config, error) {
 	if cfg.ExportFormat == "" {
 		cfg.ExportFormat = def.ExportFormat
 	}
+	cfg.Accounts = normalizeAccounts(cfg.Accounts)
 
 	if err := Validate(cfg); err != nil {
 		return model.Config{}, err
@@ -154,6 +212,7 @@ func Load(path string) (model.Config, error) {
 // Save validates cfg and writes it atomically to path with mode 0600,
 // creating parent directories with mode 0700 if needed.
 func Save(path string, cfg model.Config) error {
+	cfg.Accounts = normalizeAccounts(cfg.Accounts)
 	if err := Validate(cfg); err != nil {
 		return err
 	}
@@ -230,7 +289,40 @@ func Validate(cfg model.Config) error {
 	default:
 		return fmt.Errorf("config: invalid export_format %q", cfg.ExportFormat)
 	}
+	seenAccounts := make(map[string]struct{}, len(cfg.Accounts))
+	for i, acct := range cfg.Accounts {
+		id := strings.TrimSpace(acct.ID)
+		if id == "" {
+			id = AccountIDForEmail(acct.Email)
+		}
+		if id == "" {
+			return fmt.Errorf("config: account[%d] id and email must not both be empty", i)
+		}
+		if strings.ContainsAny(id, "/\\") || id == "." || id == ".." {
+			return fmt.Errorf("config: invalid account[%d] id %q", i, id)
+		}
+		if _, dup := seenAccounts[id]; dup {
+			return fmt.Errorf("config: duplicate account id %q", id)
+		}
+		seenAccounts[id] = struct{}{}
+	}
 	return nil
+}
+
+func normalizeAccounts(accounts []model.AccountConfig) []model.AccountConfig {
+	if len(accounts) == 0 {
+		return accounts
+	}
+	out := make([]model.AccountConfig, len(accounts))
+	for i, acct := range accounts {
+		acct.Email = strings.TrimSpace(acct.Email)
+		acct.ID = strings.TrimSpace(acct.ID)
+		if acct.ID == "" && acct.Email != "" {
+			acct.ID = AccountIDForEmail(acct.Email)
+		}
+		out[i] = acct
+	}
+	return out
 }
 
 func expandHome(p string) string {

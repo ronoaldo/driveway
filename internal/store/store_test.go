@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -401,13 +402,13 @@ func TestActivityLogAndRetention(t *testing.T) {
 		t.Fatalf("expected non-zero UTC timestamp, got %v", added.Timestamp)
 	}
 
-	// Insert 524 more entries (total 525) to verify pruning to latest 500.
+	// Insert 5024 more entries (total 5025) to verify pruning to latest 5000.
 	baseTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	for i := 2; i <= 525; i++ {
+	for i := 2; i <= 5025; i++ {
 		e, err := st.AddActivity(ctx, model.ActivityEntry{
 			Timestamp: baseTime.Add(time.Duration(i) * time.Second),
 			Action:    "download",
-			Path:      fmt.Sprintf("file-%03d.txt", i),
+			Path:      fmt.Sprintf("file-%04d.txt", i),
 			Detail:    fmt.Sprintf("entry %d", i),
 		})
 		if err != nil {
@@ -418,19 +419,19 @@ func TestActivityLogAndRetention(t *testing.T) {
 		}
 	}
 
-	// Request all (limit=600) -> should return exactly 500, ordered newest first (525..26).
-	all, err := st.ListRecentActivity(ctx, 600)
+	// Request all (limit=6000) -> should return exactly 5000, ordered newest first (5025..26).
+	all, err := st.ListRecentActivity(ctx, 6000)
 	if err != nil {
-		t.Fatalf("ListRecentActivity(600): %v", err)
+		t.Fatalf("ListRecentActivity(6000): %v", err)
 	}
-	if len(all) != 500 {
-		t.Fatalf("expected 500 retained entries, got %d", len(all))
+	if len(all) != 5000 {
+		t.Fatalf("expected 5000 retained entries, got %d", len(all))
 	}
-	if all[0].ID != 525 || all[0].Path != "file-525.txt" {
+	if all[0].ID != 5025 || all[0].Path != "file-5025.txt" {
 		t.Fatalf("unexpected newest entry: %+v", all[0])
 	}
-	if all[499].ID != 26 || all[499].Path != "file-026.txt" {
-		t.Fatalf("unexpected oldest retained entry: %+v", all[499])
+	if all[4999].ID != 26 || all[4999].Path != "file-0026.txt" {
+		t.Fatalf("unexpected oldest retained entry: %+v", all[4999])
 	}
 
 	// Request limited subset.
@@ -438,17 +439,133 @@ func TestActivityLogAndRetention(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListRecentActivity(5): %v", err)
 	}
-	if len(top5) != 5 || top5[0].ID != 525 || top5[4].ID != 521 {
+	if len(top5) != 5 || top5[0].ID != 5025 || top5[4].ID != 5021 {
 		t.Fatalf("unexpected top5: %+v", top5)
 	}
 
-	// limit <= 0 defaults to up to 500.
+	// limit <= 0 defaults to up to 5000.
 	defaultList, err := st.ListRecentActivity(ctx, 0)
 	if err != nil {
 		t.Fatalf("ListRecentActivity(0): %v", err)
 	}
-	if len(defaultList) != 500 {
-		t.Fatalf("expected 500 entries for limit<=0, got %d", len(defaultList))
+	if len(defaultList) != 5000 {
+		t.Fatalf("expected 5000 entries for limit<=0, got %d", len(defaultList))
+	}
+}
+
+func TestQueryActivity(t *testing.T) {
+	ctx := context.Background()
+	st := openMemoryStore(t)
+
+	// Empty store returns non-nil empty slice and total 0.
+	entries, total, err := st.QueryActivity(ctx, ActivityFilter{})
+	if err != nil {
+		t.Fatalf("QueryActivity empty: %v", err)
+	}
+	if entries == nil || len(entries) != 0 || total != 0 {
+		t.Fatalf("expected ([], 0), got (%v, %d)", entries, total)
+	}
+
+	baseTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	seed := []model.ActivityEntry{
+		{Timestamp: baseTime.Add(1 * time.Second), Action: "upload", Path: "Docs/Report_2026.odt", Detail: "Enviado 100%"},
+		{Timestamp: baseTime.Add(2 * time.Second), Action: "download", Path: "Photos/Vacation.JPG", Detail: "Baixado do Drive"},
+		{Timestamp: baseTime.Add(3 * time.Second), Action: "upload", Path: "Notes/todo.txt", Detail: "Relatório atualizado"},
+		{Timestamp: baseTime.Add(4 * time.Second), Action: "move", Path: "Archive/old_report.pdf", Detail: "Movido de Docs"},
+		{Timestamp: baseTime.Add(5 * time.Second), Action: "error", Path: "Broken/fail.bin", Detail: "Falha 50% de rede"},
+	}
+	for _, e := range seed {
+		if _, err := st.AddActivity(ctx, e); err != nil {
+			t.Fatalf("AddActivity seed: %v", err)
+		}
+	}
+
+	// Filter by exact action.
+	uploads, total, err := st.QueryActivity(ctx, ActivityFilter{Action: "upload"})
+	if err != nil {
+		t.Fatalf("QueryActivity action=upload: %v", err)
+	}
+	if total != 2 || len(uploads) != 2 || uploads[0].Path != "Notes/todo.txt" || uploads[1].Path != "Docs/Report_2026.odt" {
+		t.Fatalf("unexpected upload filter result: total=%d entries=%+v", total, uploads)
+	}
+
+	// Case-insensitive query matching path OR detail.
+	matches, total, err := st.QueryActivity(ctx, ActivityFilter{Query: "rEpOrT"})
+	if err != nil {
+		t.Fatalf("QueryActivity query=rEpOrT: %v", err)
+	}
+	if total != 2 || len(matches) != 2 || matches[0].Path != "Archive/old_report.pdf" || matches[1].Path != "Docs/Report_2026.odt" {
+		t.Fatalf("unexpected query=rEpOrT result: total=%d entries=%+v", total, matches)
+	}
+
+	// Query matching detail field and wildcard escaping (% and _).
+	pctMatches, total, err := st.QueryActivity(ctx, ActivityFilter{Query: "100%"})
+	if err != nil {
+		t.Fatalf("QueryActivity query=100%%: %v", err)
+	}
+	if total != 1 || len(pctMatches) != 1 || pctMatches[0].Path != "Docs/Report_2026.odt" {
+		t.Fatalf("expected only 100%% match, got total=%d entries=%+v", total, pctMatches)
+	}
+
+	underMatches, total, err := st.QueryActivity(ctx, ActivityFilter{Query: "old_r"})
+	if err != nil {
+		t.Fatalf("QueryActivity query=old_r: %v", err)
+	}
+	if total != 1 || len(underMatches) != 1 || underMatches[0].Path != "Archive/old_report.pdf" {
+		t.Fatalf("expected only old_r match, got total=%d entries=%+v", total, underMatches)
+	}
+
+	// Combined action + query.
+	combined, total, err := st.QueryActivity(ctx, ActivityFilter{Action: "upload", Query: "relatório"})
+	if err != nil {
+		t.Fatalf("QueryActivity combined: %v", err)
+	}
+	if total != 1 || len(combined) != 1 || combined[0].Path != "Notes/todo.txt" {
+		t.Fatalf("unexpected combined result: total=%d entries=%+v", total, combined)
+	}
+
+	// Pagination: total reflects all matches while slice respects limit/offset.
+	page1, total, err := st.QueryActivity(ctx, ActivityFilter{Limit: 2, Offset: 0})
+	if err != nil {
+		t.Fatalf("QueryActivity page1: %v", err)
+	}
+	if total != 5 || len(page1) != 2 || page1[0].ID != 5 || page1[1].ID != 4 {
+		t.Fatalf("unexpected page1: total=%d entries=%+v", total, page1)
+	}
+
+	page2, total, err := st.QueryActivity(ctx, ActivityFilter{Limit: 2, Offset: 2})
+	if err != nil {
+		t.Fatalf("QueryActivity page2: %v", err)
+	}
+	if total != 5 || len(page2) != 2 || page2[0].ID != 3 || page2[1].ID != 2 {
+		t.Fatalf("unexpected page2: total=%d entries=%+v", total, page2)
+	}
+
+	// Negative offset clamps to 0; limit > 500 caps at 500; limit <= 0 defaults to 100.
+	for i := 6; i <= 520; i++ {
+		if _, err := st.AddActivity(ctx, model.ActivityEntry{
+			Timestamp: baseTime.Add(time.Duration(i) * time.Second),
+			Action:    "sync",
+			Path:      fmt.Sprintf("bulk-%03d.txt", i),
+		}); err != nil {
+			t.Fatalf("AddActivity bulk %d: %v", i, err)
+		}
+	}
+
+	defPage, total, err := st.QueryActivity(ctx, ActivityFilter{Limit: 0, Offset: -5})
+	if err != nil {
+		t.Fatalf("QueryActivity default limit: %v", err)
+	}
+	if total != 520 || len(defPage) != 100 || defPage[0].ID != 520 {
+		t.Fatalf("unexpected default limit page: total=%d len=%d first=%+v", total, len(defPage), defPage[0])
+	}
+
+	capPage, total, err := st.QueryActivity(ctx, ActivityFilter{Limit: 999, Offset: 0})
+	if err != nil {
+		t.Fatalf("QueryActivity capped limit: %v", err)
+	}
+	if total != 520 || len(capPage) != 500 || capPage[0].ID != 520 || capPage[499].ID != 21 {
+		t.Fatalf("unexpected capped limit page: total=%d len=%d", total, len(capPage))
 	}
 }
 
@@ -615,5 +732,196 @@ func TestConcurrentAccess(t *testing.T) {
 	}
 	if len(acts) != workers*iters {
 		t.Fatalf("expected %d activities, got %d", workers*iters, len(acts))
+	}
+}
+
+func TestSelectedFoldersRecursiveAndActivityAccountEmail(t *testing.T) {
+	ctx := context.Background()
+	st := openMemoryStore(t)
+
+	folders := []model.SelectedFolder{
+		{
+			DriveID:     "shallow-1",
+			Name:        "Shallow",
+			ParentID:    "root",
+			LocalSubdir: "Shallow",
+			Recursive:   false,
+		},
+		{
+			DriveID:     "rec-1",
+			Name:        "Deep",
+			ParentID:    "root",
+			LocalSubdir: "Deep",
+			Recursive:   true,
+		},
+	}
+	if err := st.ReplaceSelectedFolders(ctx, folders); err != nil {
+		t.Fatalf("ReplaceSelectedFolders: %v", err)
+	}
+
+	got, err := st.ListSelectedFolders(ctx)
+	if err != nil {
+		t.Fatalf("ListSelectedFolders: %v", err)
+	}
+	want := []model.SelectedFolder{folders[1], folders[0]} // Deep before Shallow
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("folders mismatch:\ngot:  %+v\nwant: %+v", got, want)
+	}
+
+	ts := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
+	entry, err := st.AddActivity(ctx, model.ActivityEntry{
+		Timestamp:    ts,
+		AccountEmail: "alice@example.com",
+		Action:       "download",
+		Path:         "alice@example.com/Drive/report.pdf",
+		Detail:       "Baixado",
+	})
+	if err != nil {
+		t.Fatalf("AddActivity: %v", err)
+	}
+	if entry.AccountEmail != "alice@example.com" {
+		t.Fatalf("entry.AccountEmail = %q, want alice@example.com", entry.AccountEmail)
+	}
+
+	recent, err := st.ListRecentActivity(ctx, 5)
+	if err != nil || len(recent) != 1 || recent[0].AccountEmail != "alice@example.com" {
+		t.Fatalf("ListRecentActivity mismatch: %+v, err=%v", recent, err)
+	}
+
+	queried, total, err := st.QueryActivity(ctx, ActivityFilter{Action: "download"})
+	if err != nil || total != 1 || len(queried) != 1 || queried[0].AccountEmail != "alice@example.com" {
+		t.Fatalf("QueryActivity mismatch: total=%d entries=%+v err=%v", total, queried, err)
+	}
+}
+
+func TestOpenIdempotentLegacyMigrations(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy: %v", err)
+	}
+	legacySchema := `
+CREATE TABLE selected_folders (
+    drive_id     TEXT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    parent_id    TEXT NOT NULL DEFAULT '',
+    is_shared    INTEGER NOT NULL DEFAULT 0,
+    shortcut_id  TEXT NOT NULL DEFAULT '',
+    local_subdir TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE activity_log (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    action    TEXT NOT NULL,
+    path      TEXT NOT NULL DEFAULT '',
+    detail    TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO selected_folders (drive_id, name, parent_id, is_shared, shortcut_id, local_subdir)
+VALUES ('f-legacy', 'Legacy', 'root', 0, '', 'Legacy');
+INSERT INTO activity_log (timestamp, action, path, detail)
+VALUES ('2026-01-01T00:00:00Z', 'sync', 'Legacy/a.txt', 'ok');
+`
+	if _, err := rawDB.Exec(legacySchema); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("exec legacy schema: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	// First Open migrates columns cleanly.
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open legacy db: %v", err)
+	}
+	folders, err := st.ListSelectedFolders(ctx)
+	if err != nil || len(folders) != 1 || folders[0].DriveID != "f-legacy" || folders[0].Recursive {
+		t.Fatalf("migrated selected_folders mismatch: %+v, err=%v", folders, err)
+	}
+	acts, err := st.ListRecentActivity(ctx, 10)
+	if err != nil || len(acts) != 1 || acts[0].AccountEmail != "" || acts[0].Path != "Legacy/a.txt" {
+		t.Fatalf("migrated activity_log mismatch: %+v, err=%v", acts, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close migrated db: %v", err)
+	}
+
+	// Second Open must be idempotent.
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("re-open migrated db: %v", err)
+	}
+	defer st2.Close()
+
+	if err := st2.ReplaceSelectedFolders(ctx, []model.SelectedFolder{
+		{DriveID: "f-new", Name: "New", LocalSubdir: "New", Recursive: true},
+	}); err != nil {
+		t.Fatalf("ReplaceSelectedFolders after migration: %v", err)
+	}
+	if _, err := st2.AddActivity(ctx, model.ActivityEntry{
+		AccountEmail: "bob@example.com",
+		Action:       "upload",
+		Path:         "bob@example.com/Drive/x.txt",
+	}); err != nil {
+		t.Fatalf("AddActivity after migration: %v", err)
+	}
+}
+
+func TestDeleteDirectFileNodesAndMigrateNodePathPrefix(t *testing.T) {
+	ctx := context.Background()
+	st := openMemoryStore(t)
+
+	nodes := []model.SyncNode{
+		{DriveID: "parent-dir", ParentDriveID: "root", LocalRelPath: "alice@example.com/Meu Drive/Parent", Name: "Parent", IsFolder: true},
+		{DriveID: "direct-file", ParentDriveID: "parent-dir", LocalRelPath: "alice@example.com/Meu Drive/Parent/direct.txt", Name: "direct.txt", IsFolder: false},
+		{DriveID: "child-dir", ParentDriveID: "parent-dir", LocalRelPath: "alice@example.com/Meu Drive/Parent/Sub", Name: "Sub", IsFolder: true},
+		{DriveID: "child-file", ParentDriveID: "child-dir", LocalRelPath: "alice@example.com/Meu Drive/Parent/Sub/nested.txt", Name: "nested.txt", IsFolder: false},
+		{DriveID: "shared-dir", ParentDriveID: "", LocalRelPath: "alice@example.com/Compartilhados/Team", Name: "Team", IsFolder: true},
+		{DriveID: "other-prefix", ParentDriveID: "", LocalRelPath: "alice@example.com/Meu Drive Extra/keep.txt", Name: "keep.txt", IsFolder: false},
+	}
+	for _, n := range nodes {
+		if err := st.UpsertNode(ctx, n); err != nil {
+			t.Fatalf("UpsertNode %s: %v", n.DriveID, err)
+		}
+	}
+
+	// DeleteDirectFileNodes deletes only non-folder direct children of parent-dir.
+	if err := st.DeleteDirectFileNodes(ctx, "parent-dir"); err != nil {
+		t.Fatalf("DeleteDirectFileNodes: %v", err)
+	}
+	if n, _ := st.GetNodeByDriveID(ctx, "direct-file"); n != nil {
+		t.Fatalf("expected direct-file deleted, got %+v", n)
+	}
+	for _, keepID := range []string{"parent-dir", "child-dir", "child-file"} {
+		if n, _ := st.GetNodeByDriveID(ctx, keepID); n == nil {
+			t.Fatalf("expected %s preserved after DeleteDirectFileNodes", keepID)
+		}
+	}
+
+	// MigrateNodePathPrefix updates exact prefix and descendants, ignoring similar prefixes.
+	if err := st.MigrateNodePathPrefix(ctx, "alice@example.com/Meu Drive", "alice@example.com/Drive"); err != nil {
+		t.Fatalf("MigrateNodePathPrefix My Drive: %v", err)
+	}
+	if err := st.MigrateNodePathPrefix(ctx, "alice@example.com/Compartilhados", "alice@example.com/Shared"); err != nil {
+		t.Fatalf("MigrateNodePathPrefix Shared: %v", err)
+	}
+
+	gotParent, _ := st.GetNodeByDriveID(ctx, "parent-dir")
+	if gotParent == nil || gotParent.LocalRelPath != "alice@example.com/Drive/Parent" {
+		t.Fatalf("parent-dir path = %+v", gotParent)
+	}
+	gotChildFile, _ := st.GetNodeByDriveID(ctx, "child-file")
+	if gotChildFile == nil || gotChildFile.LocalRelPath != "alice@example.com/Drive/Parent/Sub/nested.txt" {
+		t.Fatalf("child-file path = %+v", gotChildFile)
+	}
+	gotShared, _ := st.GetNodeByDriveID(ctx, "shared-dir")
+	if gotShared == nil || gotShared.LocalRelPath != "alice@example.com/Shared/Team" {
+		t.Fatalf("shared-dir path = %+v", gotShared)
+	}
+	gotOther, _ := st.GetNodeByDriveID(ctx, "other-prefix")
+	if gotOther == nil || gotOther.LocalRelPath != "alice@example.com/Meu Drive Extra/keep.txt" {
+		t.Fatalf("other-prefix must remain unchanged, got %+v", gotOther)
 	}
 }

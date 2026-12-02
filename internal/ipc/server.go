@@ -202,9 +202,17 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("POST /v1/auth/credentials", s.handleSaveCredentials)
 	mux.HandleFunc("POST /v1/auth/start", s.handleStartAuth)
 	mux.HandleFunc("POST /v1/auth/logout", s.handleLogout)
+	mux.HandleFunc("GET /v1/accounts", s.handleListAccounts)
+	mux.HandleFunc("POST /v1/accounts/auth/start", s.handleStartAuth)
+	mux.HandleFunc("DELETE /v1/accounts/{id}", s.handleRemoveAccount)
+	mux.HandleFunc("POST /v1/accounts/{id}/sync", s.handleSyncAccount)
+	mux.HandleFunc("POST /v1/accounts/{id}/pause", s.handlePauseAccount)
+	mux.HandleFunc("POST /v1/accounts/{id}/resume", s.handleResumeAccount)
+	mux.HandleFunc("PUT /v1/accounts/{id}/sync-settings", s.handleUpdateAccountSyncSettings)
 	mux.HandleFunc("GET /v1/folders/remote", s.handleListRemoteFolders)
 	mux.HandleFunc("GET /v1/folders/selected", s.handleGetSelectedFolders)
 	mux.HandleFunc("PUT /v1/folders/selected", s.handleSetSelectedFolders)
+	mux.HandleFunc("GET /v1/activity", s.handleListActivity)
 	mux.HandleFunc("POST /v1/autostart", s.handleSetAutostart)
 	mux.HandleFunc("POST /v1/shutdown", s.handleShutdown)
 	return mux
@@ -277,23 +285,43 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSyncNow(w http.ResponseWriter, r *http.Request) {
-	if err := s.ctrl.SyncNow(r.Context()); err != nil {
-		writeControllerError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, OKResponse{OK: true})
+	s.handleAccountOrGlobalAction(w, r, s.ctrl.SyncNow, AccountController.SyncAccount)
 }
 
 func (s *Server) handlePause(w http.ResponseWriter, r *http.Request) {
-	if err := s.ctrl.Pause(r.Context()); err != nil {
+	s.handleAccountOrGlobalAction(w, r, s.ctrl.Pause, AccountController.PauseAccount)
+}
+
+func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
+	s.handleAccountOrGlobalAction(w, r, s.ctrl.Resume, AccountController.ResumeAccount)
+}
+
+func (s *Server) handleAccountOrGlobalAction(
+	w http.ResponseWriter,
+	r *http.Request,
+	globalFn func(context.Context) error,
+	acctFn func(AccountController, context.Context, string) error,
+) {
+	if account := r.URL.Query().Get("account"); account != "" {
+		s.withAccountController(w, func(ac AccountController) error {
+			return acctFn(ac, r.Context(), account)
+		})
+		return
+	}
+	if err := globalFn(r.Context()); err != nil {
 		writeControllerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, OKResponse{OK: true})
 }
 
-func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
-	if err := s.ctrl.Resume(r.Context()); err != nil {
+func (s *Server) withAccountController(w http.ResponseWriter, fn func(AccountController) error) {
+	ac, ok := s.ctrl.(AccountController)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, errors.New("multi-account not supported"))
+		return
+	}
+	if err := fn(ac); err != nil {
 		writeControllerError(w, err)
 		return
 	}
@@ -334,8 +362,74 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, OKResponse{OK: true})
 }
 
+func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
+	if ac, ok := s.ctrl.(AccountController); ok {
+		accounts := ac.ListAccounts(r.Context())
+		if accounts == nil {
+			accounts = []model.AccountStatus{}
+		}
+		writeJSON(w, http.StatusOK, accounts)
+		return
+	}
+	snap := s.ctrl.Status(r.Context())
+	if len(snap.Accounts) > 0 {
+		writeJSON(w, http.StatusOK, snap.Accounts)
+		return
+	}
+	writeJSON(w, http.StatusOK, []model.AccountStatus{})
+}
+
+func (s *Server) handleRemoveAccount(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	s.withAccountController(w, func(ac AccountController) error {
+		return ac.RemoveAccount(r.Context(), id)
+	})
+}
+
+func (s *Server) handleSyncAccount(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	s.withAccountController(w, func(ac AccountController) error {
+		return ac.SyncAccount(r.Context(), id)
+	})
+}
+
+func (s *Server) handlePauseAccount(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	s.withAccountController(w, func(ac AccountController) error {
+		return ac.PauseAccount(r.Context(), id)
+	})
+}
+
+func (s *Server) handleResumeAccount(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	s.withAccountController(w, func(ac AccountController) error {
+		return ac.ResumeAccount(r.Context(), id)
+	})
+}
+
+func (s *Server) handleUpdateAccountSyncSettings(w http.ResponseWriter, r *http.Request) {
+	ac, ok := s.ctrl.(AccountController)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, errors.New("multi-account not supported"))
+		return
+	}
+	id := r.PathValue("id")
+	var req AccountSyncSettingsRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	updated, err := ac.UpdateAccountSyncSettings(r.Context(), id, req.SyncAllMyDrive, req.SyncRootFiles)
+	if err != nil {
+		writeControllerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
 func (s *Server) handleListRemoteFolders(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	account := q.Get("account")
 	parentID := q.Get("parent_id")
 	shared := false
 	if sharedParam := q.Get("shared"); sharedParam != "" {
@@ -346,7 +440,20 @@ func (s *Server) handleListRemoteFolders(w http.ResponseWriter, r *http.Request)
 		}
 		shared = parsed
 	}
-	folders, err := s.ctrl.ListRemoteFolders(r.Context(), parentID, shared)
+	var (
+		folders []model.RemoteFolderInfo
+		err     error
+	)
+	if account != "" {
+		ac, ok := s.ctrl.(AccountController)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, errors.New("multi-account not supported"))
+			return
+		}
+		folders, err = ac.ListAccountRemoteFolders(r.Context(), account, parentID, shared)
+	} else {
+		folders, err = s.ctrl.ListRemoteFolders(r.Context(), parentID, shared)
+	}
 	if err != nil {
 		writeControllerError(w, err)
 		return
@@ -358,7 +465,21 @@ func (s *Server) handleListRemoteFolders(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleGetSelectedFolders(w http.ResponseWriter, r *http.Request) {
-	folders, err := s.ctrl.GetSelectedFolders(r.Context())
+	account := r.URL.Query().Get("account")
+	var (
+		folders []model.SelectedFolder
+		err     error
+	)
+	if account != "" {
+		ac, ok := s.ctrl.(AccountController)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, errors.New("multi-account not supported"))
+			return
+		}
+		folders, err = ac.GetAccountSelectedFolders(r.Context(), account)
+	} else {
+		folders, err = s.ctrl.GetSelectedFolders(r.Context())
+	}
 	if err != nil {
 		writeControllerError(w, err)
 		return
@@ -370,16 +491,78 @@ func (s *Server) handleGetSelectedFolders(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleSetSelectedFolders(w http.ResponseWriter, r *http.Request) {
+	account := r.URL.Query().Get("account")
 	var req SetSelectedFoldersRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if err := s.ctrl.SetSelectedFolders(r.Context(), req.Folders, req.TrashUnselected); err != nil {
+	var err error
+	if account != "" {
+		ac, ok := s.ctrl.(AccountController)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, errors.New("multi-account not supported"))
+			return
+		}
+		err = ac.SetAccountSelectedFolders(r.Context(), account, req.Folders, req.TrashUnselected)
+	} else {
+		err = s.ctrl.SetSelectedFolders(r.Context(), req.Folders, req.TrashUnselected)
+	}
+	if err != nil {
 		writeControllerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, OKResponse{OK: true})
+}
+
+func (s *Server) handleListActivity(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	account := q.Get("account")
+	action := q.Get("action")
+	query := q.Get("q")
+
+	limit := 0
+	if limitParam := q.Get("limit"); limitParam != "" {
+		parsed, err := strconv.Atoi(limitParam)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("invalid limit parameter %q: %w", limitParam, err))
+			return
+		}
+		limit = parsed
+	}
+
+	offset := 0
+	if offsetParam := q.Get("offset"); offsetParam != "" {
+		parsed, err := strconv.Atoi(offsetParam)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("invalid offset parameter %q: %w", offsetParam, err))
+			return
+		}
+		offset = parsed
+	}
+
+	var (
+		resp ActivityListResponse
+		err  error
+	)
+	if account != "" {
+		ac, ok := s.ctrl.(AccountController)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, errors.New("multi-account not supported"))
+			return
+		}
+		resp, err = ac.ListAccountActivity(r.Context(), account, action, query, limit, offset)
+	} else {
+		resp, err = s.ctrl.ListActivity(r.Context(), action, query, limit, offset)
+	}
+	if err != nil {
+		writeControllerError(w, err)
+		return
+	}
+	if resp.Entries == nil {
+		resp.Entries = []model.ActivityEntry{}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleSetAutostart(w http.ResponseWriter, r *http.Request) {

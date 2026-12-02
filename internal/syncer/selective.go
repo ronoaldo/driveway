@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -18,7 +19,15 @@ import (
 	"github.com/ronoaldo/driveway/internal/store"
 )
 
-const maxShortcutHops = 10
+const (
+	maxShortcutHops   = 10
+	maxHierarchyDepth = 64
+
+	myDriveFolderName       = "Drive"
+	sharedFolderName        = "Shared"
+	legacyMyDriveFolderName = "Meu Drive"
+	legacySharedFolderName  = "Compartilhados"
+)
 
 // syncScope describes a single active synchronization root mapping a remote Drive folder
 // to a local subdirectory under Config.LocalRoot.
@@ -28,19 +37,23 @@ type syncScope struct {
 	Name        string
 	LocalSubdir string // "" for SyncAllMyDrive root, otherwise slash-normalized relative path
 	IsShared    bool
+	Recursive   bool
 }
 
 // ListRemoteFolders lists remote Drive folders for selective sync browsing.
 //
-// When shared is true, it queries folders from "Shared with me" and returns them with IsShared=true.
-// When shared is false, it lists folders and shortcuts-to-folders inside parentID
-// (defaulting to My Drive root when parentID is empty).
+// When shared is true and parentID is empty, it queries top-level folders from
+// "Shared with me" and returns them with IsShared=true.
+// When parentID is non-empty (even if shared is true), or when shared is false,
+// it lists folders and shortcuts-to-folders inside parentID (defaulting to My Drive
+// root when parentID is empty).
 func ListRemoteFolders(ctx context.Context, client drive.Client, parentID string, shared bool) ([]model.RemoteFolderInfo, error) {
 	if client == nil {
 		return nil, ErrUnauthenticated
 	}
 
-	if shared {
+	resolvedParent := strings.TrimSpace(parentID)
+	if shared && resolvedParent == "" {
 		files, err := client.ListSharedWithMeFolders(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("syncer: list shared folders: %w", err)
@@ -62,7 +75,6 @@ func ListRemoteFolders(ctx context.Context, client drive.Client, parentID string
 		return out, nil
 	}
 
-	resolvedParent := strings.TrimSpace(parentID)
 	if resolvedParent == "" {
 		rootID, err := client.GetRootID(ctx)
 		if err != nil {
@@ -84,13 +96,14 @@ func ListRemoteFolders(ctx context.Context, client drive.Client, parentID string
 		if f.Trashed {
 			continue
 		}
+		isShared := shared || f.Shared
 		switch f.MimeType {
 		case drive.FolderMimeType:
 			out = append(out, model.RemoteFolderInfo{
 				DriveID:  f.ID,
 				Name:     f.Name,
 				ParentID: resolvedParent,
-				IsShared: f.Shared,
+				IsShared: isShared,
 				HasKids:  true,
 			})
 		case drive.ShortcutMimeType:
@@ -101,7 +114,7 @@ func ListRemoteFolders(ctx context.Context, client drive.Client, parentID string
 					DriveID:    f.ShortcutTarget.TargetID,
 					Name:       f.Name,
 					ParentID:   resolvedParent,
-					IsShared:   f.Shared,
+					IsShared:   isShared,
 					ShortcutID: f.ID,
 					HasKids:    true,
 				})
@@ -113,82 +126,331 @@ func ListRemoteFolders(ctx context.Context, client drive.Client, parentID string
 	return out, nil
 }
 
+type deselectedFolderInfo struct {
+	Folder              model.SelectedFolder
+	EffectivePath       string
+	Trashed             bool
+	CoveredByParent     bool
+	PreservedForOverlap bool
+}
+
 // ApplySelectedFolders replaces the active selective-sync folder list in st.
 //
-// For any previously selected folder that is no longer selected at its LocalSubdir,
-// baseline sync nodes under that prefix are removed so the folder stops syncing.
+// For any previously selected folder that is no longer selected at its LocalSubdir
+// (and not covered by an active ancestor selection), baseline sync nodes under its
+// account-prefixed path are removed so the folder stops syncing.
 // By default (trashUnselected == false), local files are preserved untouched on disk.
 // When trashUnselected is true, deselected local subdirectories are moved to FreeDesktop Trash.
 func ApplySelectedFolders(
 	ctx context.Context,
 	st *store.Store,
-	localRoot, trashDataHome string,
+	localRoot, trashDataHome, accountEmail string,
 	next []model.SelectedFolder,
 	trashUnselected bool,
 ) error {
+	_, err := applySelectedFolders(ctx, st, localRoot, trashDataHome, accountEmail, next, trashUnselected)
+	return err
+}
+
+func applySelectedFolders(
+	ctx context.Context,
+	st *store.Store,
+	localRoot, trashDataHome, accountEmail string,
+	next []model.SelectedFolder,
+	trashUnselected bool,
+) ([]deselectedFolderInfo, error) {
 	if st == nil {
-		return errors.New("syncer: store must not be nil")
+		return nil, errors.New("syncer: store must not be nil")
 	}
 
 	prev, err := st.ListSelectedFolders(ctx)
 	if err != nil {
-		return fmt.Errorf("syncer: list previous selected folders: %w", err)
+		return nil, fmt.Errorf("syncer: list previous selected folders: %w", err)
 	}
 
 	normalizedNext := make([]model.SelectedFolder, 0, len(next))
-	nextByKey := make(map[string]struct{}, len(next))
+	nextByKey := make(map[string]model.SelectedFolder, len(next))
 	nextDriveIDs := make(map[string]struct{}, len(next))
-	nextSubdirs := make([]string, 0, len(next))
+	nextEffectiveSubdirs := make([]string, 0, len(next))
+	nextRecursiveEffectiveSubdirs := make([]string, 0, len(next))
 
 	for _, f := range next {
 		nf := f
 		nf.LocalSubdir = normalizeScopeSubdir(f.LocalSubdir, f.Name)
+		if _, dupID := nextDriveIDs[nf.DriveID]; dupID && nf.DriveID != "" {
+			continue
+		}
 		normalizedNext = append(normalizedNext, nf)
-		nextByKey[nf.DriveID+"\x00"+nf.LocalSubdir] = struct{}{}
-		nextDriveIDs[nf.DriveID] = struct{}{}
-		if nf.LocalSubdir != "" {
-			nextSubdirs = append(nextSubdirs, nf.LocalSubdir)
+		nextByKey[nf.DriveID+"\x00"+nf.LocalSubdir] = nf
+		if nf.DriveID != "" {
+			nextDriveIDs[nf.DriveID] = struct{}{}
+		}
+		if eff := scopePrefixedSubdir(accountEmail, nf.IsShared, nf.LocalSubdir); eff != "" {
+			nextEffectiveSubdirs = append(nextEffectiveSubdirs, eff)
+			if nf.Recursive {
+				nextRecursiveEffectiveSubdirs = append(nextRecursiveEffectiveSubdirs, eff)
+			}
 		}
 	}
 
 	if err := st.ReplaceSelectedFolders(ctx, normalizedNext); err != nil {
-		return fmt.Errorf("syncer: replace selected folders: %w", err)
+		return nil, fmt.Errorf("syncer: replace selected folders: %w", err)
 	}
 
+	var deselected []deselectedFolderInfo
 	for _, p := range prev {
 		prevSubdir := normalizeScopeSubdir(p.LocalSubdir, p.Name)
-		if _, stillSelected := nextByKey[p.DriveID+"\x00"+prevSubdir]; stillSelected {
+		prevEffective := scopePrefixedSubdir(accountEmail, p.IsShared, prevSubdir)
+
+		if nextFolder, stillSelected := nextByKey[p.DriveID+"\x00"+prevSubdir]; stillSelected {
+			if p.Recursive && !nextFolder.Recursive {
+				if err := clearUncoveredBaselineNodes(ctx, st, accountEmail, prevEffective, prevSubdir, normalizedNext); err != nil {
+					return nil, fmt.Errorf("syncer: clear deep baseline for shallow folder %q: %w", prevEffective, err)
+				}
+			}
 			continue
 		}
 
-		if prevSubdir != "" {
-			if err := st.DeleteNodesByPathPrefix(ctx, prevSubdir); err != nil {
-				return fmt.Errorf("syncer: clear baseline for deselected folder %q: %w", prevSubdir, err)
-			}
-		}
-		if _, idStillSelected := nextDriveIDs[p.DriveID]; !idStillSelected && p.DriveID != "" {
-			if err := st.DeleteNodeByDriveID(ctx, p.DriveID); err != nil {
-				return fmt.Errorf("syncer: clear baseline node %q: %w", p.DriveID, err)
+		coveredByParent := prevEffective != "" && isCoveredByAny(prevEffective, nextRecursiveEffectiveSubdirs)
+		preservedForOverlap := prevEffective != "" && isPrefixUsedByAny(prevEffective, nextEffectiveSubdirs)
+
+		if !coveredByParent {
+			if preservedForOverlap {
+				if !p.Recursive {
+					if p.DriveID != "" {
+						if err := st.DeleteDirectFileNodes(ctx, p.DriveID); err != nil {
+							return nil, fmt.Errorf("syncer: clear direct file nodes for shallow folder %q: %w", prevEffective, err)
+						}
+						if _, idStillSelected := nextDriveIDs[p.DriveID]; !idStillSelected {
+							if err := st.DeleteNodeByDriveID(ctx, p.DriveID); err != nil {
+								return nil, fmt.Errorf("syncer: clear baseline node %q: %w", p.DriveID, err)
+							}
+						}
+					}
+				} else {
+					if err := clearUncoveredBaselineNodes(ctx, st, accountEmail, prevEffective, prevSubdir, normalizedNext); err != nil {
+						return nil, fmt.Errorf("syncer: clear uncovered baseline for folder %q: %w", prevEffective, err)
+					}
+				}
+			} else {
+				if prevEffective != "" {
+					if err := st.DeleteNodesByPathPrefix(ctx, prevEffective); err != nil {
+						return nil, fmt.Errorf("syncer: clear baseline for deselected folder %q: %w", prevEffective, err)
+					}
+				}
+				if prevSubdir != "" && prevSubdir != prevEffective {
+					if err := st.DeleteNodesByPathPrefix(ctx, prevSubdir); err != nil {
+						return nil, fmt.Errorf("syncer: clear legacy baseline for deselected folder %q: %w", prevSubdir, err)
+					}
+				}
+				if _, idStillSelected := nextDriveIDs[p.DriveID]; !idStillSelected && p.DriveID != "" {
+					if err := st.DeleteNodeByDriveID(ctx, p.DriveID); err != nil {
+						return nil, fmt.Errorf("syncer: clear baseline node %q: %w", p.DriveID, err)
+					}
+				}
 			}
 		}
 
-		if trashUnselected && prevSubdir != "" && localRoot != "" && !isPrefixUsedByAny(prevSubdir, nextSubdirs) {
-			absPath := filepath.Join(localRoot, filepath.FromSlash(prevSubdir))
+		trashed := false
+		if trashUnselected && prevEffective != "" && localRoot != "" && !preservedForOverlap {
+			absPath := filepath.Join(localRoot, filepath.FromSlash(prevEffective))
 			if _, statErr := os.Lstat(absPath); statErr == nil {
 				if _, err := trashPath(absPath, trashDataHome); err != nil {
-					return fmt.Errorf("syncer: move deselected folder %q to trash: %w", prevSubdir, err)
+					return nil, fmt.Errorf("syncer: move deselected folder %q to trash: %w", prevEffective, err)
 				}
+				trashed = true
 			} else if !errors.Is(statErr, os.ErrNotExist) {
-				return fmt.Errorf("syncer: stat deselected folder %q: %w", prevSubdir, statErr)
+				return nil, fmt.Errorf("syncer: stat deselected folder %q: %w", prevEffective, statErr)
 			}
 		}
+
+		deselected = append(deselected, deselectedFolderInfo{
+			Folder:              p,
+			EffectivePath:       prevEffective,
+			Trashed:             trashed,
+			CoveredByParent:     coveredByParent,
+			PreservedForOverlap: preservedForOverlap,
+		})
 	}
 
+	return deselected, nil
+}
+
+func clearUncoveredBaselineNodes(
+	ctx context.Context,
+	st *store.Store,
+	accountEmail, prevEffective, prevSubdir string,
+	selections []model.SelectedFolder,
+) error {
+	nodes, err := st.ListAllNodes(ctx)
+	if err != nil {
+		return err
+	}
+	for _, n := range nodes {
+		matchesPrev := (prevEffective != "" && isUnderPrefix(n.LocalRelPath, prevEffective)) ||
+			(prevSubdir != "" && prevSubdir != prevEffective && isUnderPrefix(n.LocalRelPath, prevSubdir))
+		if !matchesPrev {
+			continue
+		}
+		if isNodeCoveredBySelections(n, accountEmail, selections) {
+			continue
+		}
+		if err := st.DeleteNodeByDriveID(ctx, n.DriveID); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-// resolveScopes determines the active remote->local sync scopes based on cfg and stored selections.
-func resolveScopes(ctx context.Context, client drive.Client, st *store.Store, cfg model.Config) ([]syncScope, error) {
+func isNodeCoveredBySelections(n model.SyncNode, accountEmail string, selections []model.SelectedFolder) bool {
+	for _, nf := range selections {
+		eff := scopePrefixedSubdir(accountEmail, nf.IsShared, nf.LocalSubdir)
+		if eff == "" {
+			continue
+		}
+		if nf.Recursive {
+			if isUnderPrefix(n.LocalRelPath, eff) {
+				return true
+			}
+		} else {
+			if n.LocalRelPath == eff || (!n.IsFolder && parentRel(n.LocalRelPath) == eff) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// resolveRemoteHierarchyPath resolves the full sanitized remote folder path
+// (relative to My Drive root or the root of a shared folder) by walking Parents up to rootID
+// or until a folder has no accessible parent.
+func resolveRemoteHierarchyPath(ctx context.Context, client drive.Client, sf model.SelectedFolder, rootID string) (string, error) {
+	if client == nil {
+		return normalizeScopeSubdir(sf.LocalSubdir, sf.Name), nil
+	}
+
+	driveID := strings.TrimSpace(sf.DriveID)
+	shortcutID := strings.TrimSpace(sf.ShortcutID)
+	startID := shortcutID
+	if startID == "" {
+		startID = driveID
+	}
+	if startID == "" {
+		return normalizeScopeSubdir(sf.LocalSubdir, sf.Name), nil
+	}
+	if rootID != "" && startID == rootID {
+		return "", nil
+	}
+
+	var segments []string
+	visited := make(map[string]bool)
+	curID := startID
+
+	for depth := 0; depth < maxHierarchyDepth; depth++ {
+		if curID == "" || (rootID != "" && curID == rootID) || visited[curID] {
+			break
+		}
+		visited[curID] = true
+
+		rf, err := client.GetFile(ctx, curID)
+		if err != nil {
+			if isNotFoundOrForbidden(err) {
+				if len(segments) == 0 && shortcutID != "" && curID == shortcutID && driveID != "" && driveID != shortcutID {
+					curID = driveID
+					continue
+				}
+				break
+			}
+			return "", fmt.Errorf("syncer: resolve remote hierarchy for %q: %w", curID, err)
+		}
+
+		segments = append(segments, fsutil.SanitizeFilename(rf.Name))
+		nextParent := firstParent(rf.Parents)
+		if nextParent == "" || (rootID != "" && nextParent == rootID) {
+			break
+		}
+		curID = nextParent
+	}
+
+	if len(segments) == 0 {
+		return normalizeScopeSubdir(sf.LocalSubdir, sf.Name), nil
+	}
+
+	for i, j := 0, len(segments)-1; i < j; i, j = i+1, j-1 {
+		segments[i], segments[j] = segments[j], segments[i]
+	}
+	return strings.Join(segments, "/"), nil
+}
+
+// disambiguateSelectedSubdirs deduplicates DriveIDs and appends " (<id[:8]>)" suffixes
+// when two distinct DriveIDs resolve to the same local_subdir within the same origin.
+func disambiguateSelectedSubdirs(folders []model.SelectedFolder) []model.SelectedFolder {
+	out := make([]model.SelectedFolder, 0, len(folders))
+	seenIDs := make(map[string]bool, len(folders))
+	usedSubdirs := make(map[string]string, len(folders))
+
+	for _, f := range folders {
+		nf := f
+		nf.LocalSubdir = normalizeScopeSubdir(f.LocalSubdir, f.Name)
+		if nf.DriveID != "" {
+			if seenIDs[nf.DriveID] {
+				continue
+			}
+			seenIDs[nf.DriveID] = true
+		}
+
+		if nf.LocalSubdir != "" {
+			key := originSubdirKey(nf.IsShared, nf.LocalSubdir)
+			if owner, exists := usedSubdirs[key]; exists && owner != nf.DriveID {
+				shortID := nf.DriveID
+				if len(shortID) > 8 {
+					shortID = shortID[:8]
+				}
+				if shortID == "" {
+					shortID = "dup"
+				}
+				base := nf.LocalSubdir
+				for i := 0; ; i++ {
+					var cand string
+					if i == 0 {
+						cand = fmt.Sprintf("%s (%s)", base, shortID)
+					} else {
+						cand = fmt.Sprintf("%s (%s-%d)", base, shortID, i)
+					}
+					candKey := originSubdirKey(nf.IsShared, cand)
+					if _, taken := usedSubdirs[candKey]; !taken {
+						nf.LocalSubdir = cand
+						key = candKey
+						break
+					}
+				}
+			}
+			usedSubdirs[key] = nf.DriveID
+		}
+
+		out = append(out, nf)
+	}
+
+	return out
+}
+
+func originSubdirKey(isShared bool, subdir string) string {
+	if isShared {
+		return "shared\x00" + subdir
+	}
+	return "mydrive\x00" + subdir
+}
+
+// resolveScopes determines the active remote->local sync scopes based on cfg, accountEmail, and stored selections.
+func resolveScopes(ctx context.Context, client drive.Client, st *store.Store, cfg model.Config, accountEmail string) ([]syncScope, error) {
+	selected, err := st.ListSelectedFolders(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("syncer: list selected folders: %w", err)
+	}
+
+	myDrivePrefix := scopeBasePrefix(accountEmail, false)
+	var scopes []syncScope
+
 	if cfg.SyncAllMyDrive {
 		rootID, err := client.GetRootID(ctx)
 		if err != nil {
@@ -197,23 +459,34 @@ func resolveScopes(ctx context.Context, client drive.Client, st *store.Store, cf
 		if rootID == "" {
 			rootID = "root"
 		}
-		return []syncScope{
-			{
-				DriveID:     rootID,
-				Name:        "Meu Drive",
-				LocalSubdir: "",
-				IsShared:    false,
-			},
-		}, nil
+		scopes = append(scopes, syncScope{
+			DriveID:     rootID,
+			Name:        myDriveFolderName,
+			LocalSubdir: myDrivePrefix,
+			IsShared:    false,
+			Recursive:   true,
+		})
+	} else if cfg.SyncRootFiles {
+		rootID, err := client.GetRootID(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("syncer: resolve My Drive root ID: %w", err)
+		}
+		if rootID == "" {
+			rootID = "root"
+		}
+		scopes = append(scopes, syncScope{
+			DriveID:     rootID,
+			Name:        myDriveFolderName,
+			LocalSubdir: myDrivePrefix,
+			IsShared:    false,
+			Recursive:   false,
+		})
 	}
 
-	selected, err := st.ListSelectedFolders(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("syncer: list selected folders: %w", err)
-	}
-
-	scopes := make([]syncScope, 0, len(selected))
 	for _, sf := range selected {
+		if cfg.SyncAllMyDrive && !sf.IsShared {
+			continue
+		}
 		targetID, shortcutID, err := resolveScopeTarget(ctx, client, sf)
 		if err != nil {
 			return nil, err
@@ -221,20 +494,81 @@ func resolveScopes(ctx context.Context, client drive.Client, st *store.Store, cf
 		if targetID == "" {
 			continue
 		}
-		subdir := normalizeScopeSubdir(sf.LocalSubdir, sf.Name)
+		rawSubdir := normalizeScopeSubdir(sf.LocalSubdir, sf.Name)
+		fullSubdir := scopePrefixedSubdir(accountEmail, sf.IsShared, rawSubdir)
 		name := sf.Name
-		if name == "" && subdir != "" {
-			name = path.Base(subdir)
+		if name == "" && fullSubdir != "" {
+			name = path.Base(fullSubdir)
 		}
 		scopes = append(scopes, syncScope{
 			DriveID:     targetID,
 			ShortcutID:  shortcutID,
 			Name:        name,
-			LocalSubdir: subdir,
+			LocalSubdir: fullSubdir,
 			IsShared:    sf.IsShared,
+			Recursive:   sf.Recursive,
 		})
 	}
-	return scopes, nil
+
+	return deduplicateScopes(scopes), nil
+}
+
+func deduplicateScopes(scopes []syncScope) []syncScope {
+	if len(scopes) <= 1 {
+		return scopes
+	}
+
+	hasRecursiveID := make(map[string]bool, len(scopes))
+	for _, s := range scopes {
+		if s.DriveID != "" && s.Recursive {
+			hasRecursiveID[s.DriveID] = true
+		}
+	}
+
+	sorted := make([]syncScope, 0, len(scopes))
+	for _, s := range scopes {
+		if s.DriveID != "" && !s.Recursive && hasRecursiveID[s.DriveID] {
+			continue
+		}
+		sorted = append(sorted, s)
+	}
+
+	sort.SliceStable(sorted, func(i, j int) bool {
+		di, dj := pathDepth(sorted[i].LocalSubdir), pathDepth(sorted[j].LocalSubdir)
+		if di != dj {
+			return di < dj
+		}
+		if sorted[i].LocalSubdir != sorted[j].LocalSubdir {
+			return sorted[i].LocalSubdir < sorted[j].LocalSubdir
+		}
+		if sorted[i].Recursive != sorted[j].Recursive {
+			return sorted[i].Recursive
+		}
+		return sorted[i].DriveID < sorted[j].DriveID
+	})
+
+	kept := make([]syncScope, 0, len(sorted))
+	seenDriveIDs := make(map[string]bool, len(sorted))
+	for _, cand := range sorted {
+		if cand.DriveID != "" && seenDriveIDs[cand.DriveID] {
+			continue
+		}
+		redundant := false
+		for _, parent := range kept {
+			if parent.Recursive && parent.IsShared == cand.IsShared && isUnderPrefix(cand.LocalSubdir, parent.LocalSubdir) {
+				redundant = true
+				break
+			}
+		}
+		if redundant {
+			continue
+		}
+		if cand.DriveID != "" {
+			seenDriveIDs[cand.DriveID] = true
+		}
+		kept = append(kept, cand)
+	}
+	return kept
 }
 
 // resolveScopeTarget resolves Drive shortcuts on a SelectedFolder to its underlying target folder ID,
@@ -322,14 +656,127 @@ func resolveFolderShortcut(ctx context.Context, client drive.Client, shortcut dr
 }
 
 func normalizeScopeSubdir(subdir, fallbackName string) string {
-	clean := normalizeRelPath(subdir)
-	if clean != "" {
-		return clean
+	raw := strings.Split(filepath.ToSlash(subdir), "/")
+	parts := make([]string, 0, len(raw))
+	for _, seg := range raw {
+		seg = strings.TrimSpace(seg)
+		if seg == "" || seg == "." {
+			continue
+		}
+		parts = append(parts, fsutil.SanitizeFilename(seg))
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, "/")
 	}
 	if strings.TrimSpace(fallbackName) != "" {
 		return fsutil.SanitizeFilename(fallbackName)
 	}
 	return ""
+}
+
+func sanitizeAccountPrefix(accountEmail string) string {
+	trimmed := strings.TrimSpace(accountEmail)
+	if trimmed == "" {
+		return ""
+	}
+	return fsutil.SanitizeFilename(trimmed)
+}
+
+func scopeBasePrefix(accountEmail string, isShared bool) string {
+	origin := myDriveFolderName
+	if isShared {
+		origin = sharedFolderName
+	}
+	return joinRel(sanitizeAccountPrefix(accountEmail), origin)
+}
+
+func stripOriginPrefix(relSubdir, accountEmail string, isShared bool) string {
+	if relSubdir == "" {
+		return ""
+	}
+	origins := []string{myDriveFolderName, legacyMyDriveFolderName}
+	if isShared {
+		origins = []string{sharedFolderName, legacySharedFolderName}
+	}
+	acct := sanitizeAccountPrefix(accountEmail)
+	for _, origin := range origins {
+		if acct != "" {
+			fullOrigin := acct + "/" + origin
+			if relSubdir == fullOrigin {
+				return ""
+			}
+			if strings.HasPrefix(relSubdir, fullOrigin+"/") {
+				return strings.TrimPrefix(relSubdir, fullOrigin+"/")
+			}
+		}
+		if strings.HasPrefix(relSubdir, origin+"/") {
+			return strings.TrimPrefix(relSubdir, origin+"/")
+		}
+	}
+	return relSubdir
+}
+
+// MigrateOriginPrefixes idempotently renames legacy local origin directories
+// ("Meu Drive" -> "Drive", "Compartilhados" -> "Shared") under <localRoot>/<sanitizedEmail>/
+// and updates the corresponding sync_nodes baseline paths in st.
+func MigrateOriginPrefixes(ctx context.Context, st *store.Store, localRoot, accountEmail string) error {
+	acct := sanitizeAccountPrefix(accountEmail)
+	if acct == "" {
+		return nil
+	}
+
+	migrations := []struct {
+		oldName string
+		newName string
+	}{
+		{oldName: legacyMyDriveFolderName, newName: myDriveFolderName},
+		{oldName: legacySharedFolderName, newName: sharedFolderName},
+	}
+
+	for _, m := range migrations {
+		if localRoot != "" {
+			accountDir := filepath.Join(localRoot, acct)
+			oldDir := filepath.Join(accountDir, m.oldName)
+			newDir := filepath.Join(accountDir, m.newName)
+			if _, err := os.Stat(oldDir); err == nil {
+				if _, newErr := os.Stat(newDir); errors.Is(newErr, os.ErrNotExist) {
+					if err := os.Rename(oldDir, newDir); err != nil {
+						return fmt.Errorf("syncer: migrate origin directory %q -> %q: %w", oldDir, newDir, err)
+					}
+				}
+			}
+		}
+
+		if st != nil {
+			oldPrefix := joinRel(acct, m.oldName)
+			newPrefix := joinRel(acct, m.newName)
+			if err := st.MigrateNodePathPrefix(ctx, oldPrefix, newPrefix); err != nil {
+				return fmt.Errorf("syncer: migrate origin prefix %q -> %q: %w", oldPrefix, newPrefix, err)
+			}
+		}
+	}
+
+	return nil
+}
+
+func scopePrefixedSubdir(accountEmail string, isShared bool, rawSubdir string) string {
+	clean := normalizeScopeSubdir(rawSubdir, "")
+	stripped := stripOriginPrefix(clean, accountEmail, isShared)
+	return joinRel(scopeBasePrefix(accountEmail, isShared), stripped)
+}
+
+func isCoveredByAny(candidate string, ancestors []string) bool {
+	for _, a := range ancestors {
+		if isUnderPrefix(candidate, a) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNotFoundOrForbidden(err error) bool {
+	var apiErr *drive.APIError
+	return errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusNotFound || apiErr.StatusCode == http.StatusForbidden)
 }
 
 func normalizeRelPath(p string) string {

@@ -19,6 +19,7 @@ var defaultIgnorePatterns = []string{
 	"*~",
 	".DS_Store",
 	"Thumbs.db",
+	".directory",
 	".git/",
 	".driveway.tmp.*",
 }

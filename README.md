@@ -10,7 +10,7 @@ Repositório oficial: [https://github.com/ronoaldo/driveway](https://github.com/
 
 ## Principais recursos
 
-- **Sincronização bidirecional completa** entre uma pasta local (padrão `~/Drive`) e o seu Google Drive.
+- **Sincronização bidirecional completa** entre uma pasta local (padrão `~/Driveway`) e o seu Google Drive.
 - **Sincronização seletiva de pastas e `.drivewayignore`:** sincronize o *Meu Drive* inteiro ou apenas as pastas que escolher, com suporte a regras de exclusão no arquivo `.drivewayignore`.
 - **Suporte inteligente ao Google Workspace** (Docs, Sheets, Slides):
   - Exportação para **ODF** (`.odt`, `.ods`, `.odp`), **OOXML** (`.docx`, `.xlsx`, `.pptx`) ou **PDF**;
@@ -54,8 +54,8 @@ O `driveway` é distribuído como um **único binário estático em Go puro (`CG
 | Token OAuth (`token.json`) | `~/.config/driveway/token.json` |
 | Banco de estado SQLite (`state.db`) | `~/.local/share/driveway/state.db` |
 | Socket IPC do daemon | `$XDG_RUNTIME_DIR/driveway.sock` |
-| Regras de exclusão local | `~/Drive/.drivewayignore` |
-| Pasta local sincronizada | `~/Drive` *(configurável)* |
+| Regras de exclusão local | `~/Driveway/.drivewayignore` |
+| Pasta local sincronizada | `~/Driveway` *(configurável)* |
 
 ---
 
