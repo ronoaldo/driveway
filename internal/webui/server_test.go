@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -893,8 +894,14 @@ func TestStaticAssetsPTBRAndZeroInlineStyles(t *testing.T) {
 	}
 
 	requiredPTBR := []string{
-		"Status e Atividade",
-		"Atividade e Auditoria",
+		"Visão Geral",
+		"Pastas",
+		"Atividade",
+		"Configurações",
+		"Tema: Sistema",
+		"Configuração Inicial",
+		"Estado da Sincronização",
+		"Atividade Recente",
 		"Ver histórico completo →",
 		"Todas as ações",
 		"Pasta Enviada",
@@ -904,18 +911,15 @@ func TestStaticAssetsPTBRAndZeroInlineStyles(t *testing.T) {
 		"Carregar mais",
 		"Atualizar",
 		"Arquivo de auditoria:",
-		"Contas e Pasta Local",
-		"Pastas (Sync Seletivo)",
-		"Preferências",
 		"Sincronizar Agora",
 		"Abrir Pasta Local",
 		"+ Conectar conta Google",
-		"Configuração do Client Driveway",
 		"Contas Google",
 		"Pasta Local de Sincronização",
 		"Iniciar automaticamente com o sistema",
-		"Sincronizar arquivos na raiz do Meu Drive (sem subpastas)",
-		"Sincronizar todo o Meu Drive (incluir todas as subpastas)",
+		"Sincronizar arquivos na raiz do Meu Drive",
+		"Sincronizar todo o Meu Drive",
+		"Escolher pastas específicas",
 		"Meu Drive",
 		"Compartilhados comigo",
 		"Recarregar Lista",
@@ -938,61 +942,97 @@ func TestStaticAssetsPTBRAndZeroInlineStyles(t *testing.T) {
 	}
 
 	for _, idToken := range []string{
-		`id="account-selector"`,
-		`id="status-accounts-card"`,
-		`id="status-accounts-list"`,
-		`id="tab-activity"`,
-		`id="panel-activity"`,
-		`id="activity-filter-action"`,
-		`id="activity-filter-query"`,
-		`id="btn-refresh-activity"`,
-		`id="audit-log-path"`,
-		`id="audit-activity-body"`,
-		`id="btn-activity-more"`,
+		`type="module" src="/js/main.js"`,
+		`class="sidebar"`,
+		`class="app-main"`,
+		`id="nav-overview"`,
+		`id="nav-folders"`,
+		`id="nav-activity"`,
+		`id="nav-settings"`,
+		`id="sse-indicator"`,
+		`id="btn-theme-toggle"`,
+		`id="theme-label"`,
+		`id="view-overview"`,
+		`id="onboarding-card"`,
+		`id="step-creds"`,
+		`id="step-account"`,
+		`id="step-folder"`,
+		`id="btn-onboard-creds"`,
+		`id="btn-onboard-account"`,
+		`id="btn-onboard-folder"`,
+		`id="status-hero-card"`,
+		`id="progress-block"`,
+		`id="overview-accounts-card"`,
+		`id="overview-accounts-list"`,
+		`id="overview-activity-body"`,
 		`id="btn-view-full-activity"`,
-		`id="credentials-status-badge"`,
-		`id="accounts-list"`,
-		`id="selection-summary"`,
-		`data-folder-tab="mydrive"`,
-		`data-folder-tab="shared"`,
+		`id="view-folders"`,
+		`id="folders-account-pills"`,
+		`id="folders-empty-state"`,
+		`id="folders-workspace"`,
+		`id="folders-mode-all"`,
+		`id="folders-mode-selective"`,
+		`id="sync-root-files-toggle"`,
+		`id="subtab-mydrive"`,
+		`id="subtab-shared"`,
 		`id="folder-panel-mydrive"`,
 		`id="folder-panel-shared"`,
-		`id="sync-root-files-toggle"`,
-		`id="sync-all-toggle"`,
-		`id="folders-account-subtitle"`,
-		`id="folders-account-required-note"`,
+		`id="folder-search-input"`,
+		`id="btn-reload-folders"`,
+		`id="mydrive-tree"`,
+		`id="shared-tree"`,
+		`id="folders-dirty-bar"`,
+		`id="folders-dirty-summary"`,
+		`id="btn-discard-folders"`,
+		`id="btn-apply-folders"`,
+		`id="view-activity"`,
+		`id="activity-filter-action"`,
+		`id="activity-filter-account"`,
+		`id="activity-filter-query"`,
+		`id="btn-refresh-activity"`,
+		`id="audit-activity-body"`,
+		`id="audit-activity-count"`,
+		`id="btn-activity-more"`,
+		`id="audit-tech-details"`,
+		`id="audit-log-path"`,
+		`id="view-settings"`,
+		`id="settings-accounts-list"`,
+		`id="btn-auth-start"`,
+		`id="auth-link-box"`,
+		`id="auth-external-link"`,
+		`id="local-root-input"`,
+		`id="btn-browse-local"`,
+		`id="pref-workspace-mode"`,
+		`id="pref-export-format"`,
+		`id="pdf-bidirectional-note"`,
+		`id="pref-poll-interval"`,
+		`id="pref-full-scan"`,
+		`id="pref-ignore-patterns"`,
+		`id="pref-desktop-notify"`,
+		`id="autostart-toggle"`,
+		`id="settings-advanced-details"`,
+		`id="credentials-status-badge"`,
+		`id="credentials-file"`,
+		`id="btn-upload-creds"`,
+		`id="credentials-path-hint"`,
+		`id="settings-dirty-bar"`,
+		`id="btn-discard-settings"`,
+		`id="btn-save-settings"`,
+		`id="toast"`,
+		`id="local-picker-dialog"`,
+		`id="picker-breadcrumbs"`,
+		`id="unselect-dialog"`,
 	} {
 		if !strings.Contains(indexHTML, idToken) {
 			t.Errorf("index.html missing expected element %s", idToken)
 		}
 	}
 
-	// Verify header order: brand -> account-selector -> header-status.
-	brandIdx := strings.Index(indexHTML, `class="header-brand"`)
-	selectorIdx := strings.Index(indexHTML, `id="account-selector"`)
-	statusIdx := strings.Index(indexHTML, `class="header-status"`)
-	if !(brandIdx >= 0 && selectorIdx > brandIdx && statusIdx > selectorIdx) {
-		t.Errorf("header order invalid: brand=%d selector=%d status=%d", brandIdx, selectorIdx, statusIdx)
-	}
-
-	// Verify guided order in Contas e Pasta Local: 1-Client -> 2-Contas -> 3-Pasta Local.
-	clientIdx := strings.Index(indexHTML, `id="card-client-config"`)
-	accountsIdx := strings.Index(indexHTML, `id="card-google-accounts"`)
-	localRootIdx := strings.Index(indexHTML, `id="card-local-root"`)
-	if !(clientIdx >= 0 && accountsIdx > clientIdx && localRootIdx > accountsIdx) {
-		t.Errorf("panel-account card order invalid: client=%d accounts=%d localRoot=%d", clientIdx, accountsIdx, localRootIdx)
-	}
-
-	// Verify autostart card is inside #panel-prefs (after #panel-prefs start, not inside #panel-account).
-	prefsIdx := strings.Index(indexHTML, `id="panel-prefs"`)
+	// Verify autostart toggle is inside #view-settings.
+	settingsIdx := strings.Index(indexHTML, `id="view-settings"`)
 	autostartIdx := strings.Index(indexHTML, `id="autostart-toggle"`)
-	if !(prefsIdx >= 0 && autostartIdx > prefsIdx) {
-		t.Errorf("autostart-toggle must be located inside #panel-prefs: prefs=%d autostart=%d", prefsIdx, autostartIdx)
-	}
-
-	// Verify full-width sub-tabs replaced .folder-sections 2-col grid.
-	if strings.Contains(indexHTML, `folder-sections`) {
-		t.Errorf("index.html should replace .folder-sections 2-col grid with full-width sub-tabs")
+	if !(settingsIdx >= 0 && autostartIdx > settingsIdx) {
+		t.Errorf("autostart-toggle must be located inside #view-settings: settings=%d autostart=%d", settingsIdx, autostartIdx)
 	}
 
 	// GET /styles.css
@@ -1005,13 +1045,16 @@ func TestStaticAssetsPTBRAndZeroInlineStyles(t *testing.T) {
 	css := recCSS.Body.String()
 	for _, token := range []string{
 		"@media (prefers-color-scheme: dark)",
+		`html[data-theme="light"]`,
+		`html[data-theme="dark"]`,
 		"--bg:", "--surface:", "--border:", "--text:", "--muted:",
 		"--accent:", "--success:", "--neutral:", "--warning:", "--danger:",
 		"#1D99F3", "#00ADD8", "#27AE60", "#7F8C8D", "#F39C12", "#E74C3C",
-		".header-account-select", ".account-summary-item", ".accounts-list",
+		".sidebar", ".nav-btn", ".onboarding-card", ".account-pills", ".dirty-bar",
+		".picker-breadcrumbs", ".account-summary-item", ".accounts-list",
 		".activity-filters", ".audit-path-hint", ".activity-account-badge",
 		".subtab-bar", ".subtab-btn", ".folder-root-controls",
-		".tree-inherited-badge", ".tree-recursive-btn", ".selection-summary",
+		".tree-inherited-badge", ".tree-recursive-btn",
 		".action-folder_upload", ".action-folder_download", ".action-move", ".action-sync",
 	} {
 		if !strings.Contains(css, token) {
@@ -1019,40 +1062,60 @@ func TestStaticAssetsPTBRAndZeroInlineStyles(t *testing.T) {
 		}
 	}
 
-	// GET /app.js
-	reqJS := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/app.js", nil)
-	recJS := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recJS, reqJS)
-	if recJS.Code != http.StatusOK {
-		t.Fatalf("GET /app.js status = %d, want 200", recJS.Code)
-	}
-	js := recJS.Body.String()
-	for _, token := range []string{
-		`new EventSource("/api/v1/events")`,
-		`/api/v1/activity?`,
-		`/api/v1/accounts/`,
-		`sync-settings`,
-		`sync_root_files`,
-		`recursive`,
-		`+ Subpastas`,
-		`Com subpastas`,
-		`Incluída pela pasta pai`,
-		`Marcar esta pasta e incluir todas as subpastas`,
-		`Selecione uma conta…`,
-		`syncAccountSelectorForTab`,
-		`tree-children-wrap`,
-		`folder_upload`,
-		`folder_download`,
+	// GET /js/main.js and module assets
+	for _, jsPath := range []string{
+		"/js/main.js",
+		"/js/api.js",
+		"/js/state.js",
+		"/js/ui.js",
+		"/js/views/overview.js",
+		"/js/views/folders.js",
+		"/js/views/activity.js",
+		"/js/views/settings.js",
+		"/js/modals/local-picker.js",
+		"/js/modals/unselect-folders.js",
 	} {
-		if !strings.Contains(js, token) {
-			t.Errorf("app.js missing expected token %q", token)
+		reqJS := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+jsPath, nil)
+		recJS := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recJS, reqJS)
+		if recJS.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", jsPath, recJS.Code)
+		}
+		if ct := recJS.Header().Get("Content-Type"); !strings.Contains(ct, "application/javascript") {
+			t.Errorf("GET %s Content-Type = %q, want application/javascript", jsPath, ct)
+		}
+		if cc := recJS.Header().Get("Cache-Control"); cc != "no-cache" {
+			t.Errorf("GET %s Cache-Control = %q, want no-cache", jsPath, cc)
+		}
+		js := recJS.Body.String()
+		if strings.Contains(js, ".style.") {
+			t.Errorf("%s should use CSS classes rather than inline .style. assignments", jsPath)
+		}
+		if strings.Contains(strings.ToLower(js), "style=") {
+			t.Errorf("%s must not contain inline style= attributes", jsPath)
 		}
 	}
-	if strings.Contains(js, ".style.") {
-		t.Errorf("app.js should use CSS classes rather than inline .style. assignments")
+}
+
+func TestServeStaticJSValidation(t *testing.T) {
+	ctrl := newFakeController(t.TempDir())
+	srv, err := NewServer(ctrl, nil)
+	if err != nil {
+		t.Fatalf("NewServer() error = %v", err)
 	}
-	if strings.Contains(strings.ToLower(js), "style=") {
-		t.Errorf("app.js must not contain inline style= attributes")
+
+	for _, badPath := range []string{
+		"/js/../index.html",
+		"/js/..%2Fstyles.css",
+		"/js/nao-existe.js",
+		"/app.js",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+badPath, nil)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s status = %d, want 404", badPath, rec.Code)
+		}
 	}
 }
 
@@ -1211,4 +1274,152 @@ func TestMultiAccountAPIRoutes(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || ctrl.removedAccountID != "acc-1" {
 		t.Fatalf("DELETE /api/v1/accounts/acc-1 status=%d removed=%q", resp.StatusCode, ctrl.removedAccountID)
 	}
+}
+
+func TestNewServerWithOptions_DefaultsCustomAndWildcard(t *testing.T) {
+	t.Run("default options generate unique 32-byte hex tokens", func(t *testing.T) {
+		ctrl := newFakeController(t.TempDir())
+		srv1, err := NewServerWithOptions(ctrl, nil, Options{})
+		if err != nil {
+			t.Fatalf("NewServerWithOptions #1 error = %v", err)
+		}
+		srv2, err := NewServerWithOptions(ctrl, nil, Options{})
+		if err != nil {
+			t.Fatalf("NewServerWithOptions #2 error = %v", err)
+		}
+		if len(srv1.Token()) != 64 || len(srv2.Token()) != 64 {
+			t.Fatalf("expected 64-char hex tokens, got %d and %d", len(srv1.Token()), len(srv2.Token()))
+		}
+		if srv1.Token() == srv2.Token() {
+			t.Fatalf("expected unique random tokens, got identical %q", srv1.Token())
+		}
+	})
+
+	t.Run("custom ListenAddr and SessionToken", func(t *testing.T) {
+		// Reserve an ephemeral port then release it to test binding a specific ListenAddr.
+		probe, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("probe listen: %v", err)
+		}
+		addr := probe.Addr().String()
+		_ = probe.Close()
+
+		ctrl := newFakeController(t.TempDir())
+		srv, err := NewServerWithOptions(ctrl, nil, Options{
+			ListenAddr:   addr,
+			SessionToken: "qa-fixed-token-123",
+		})
+		if err != nil {
+			t.Fatalf("NewServerWithOptions error = %v", err)
+		}
+		if srv.Token() != "qa-fixed-token-123" {
+			t.Fatalf("Token() = %q, want qa-fixed-token-123", srv.Token())
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		authURL, err := srv.Start(ctx)
+		if err != nil {
+			t.Fatalf("Start() error = %v", err)
+		}
+		t.Cleanup(func() { _ = srv.Close() })
+
+		wantBase := "http://" + addr
+		if srv.BaseURL() != wantBase {
+			t.Fatalf("BaseURL() = %q, want %q", srv.BaseURL(), wantBase)
+		}
+		if authURL != wantBase+"/auth?token=qa-fixed-token-123" {
+			t.Fatalf("AuthURL = %q, want %q", authURL, wantBase+"/auth?token=qa-fixed-token-123")
+		}
+
+		// Verify fixed token authenticates and wrong token is rejected.
+		client := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+		resp, err := client.Get(authURL)
+		if err != nil {
+			t.Fatalf("GET authURL: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("GET authURL status = %d, want 303", resp.StatusCode)
+		}
+
+		badResp, err := client.Get(wantBase + "/auth?token=wrong")
+		if err != nil {
+			t.Fatalf("GET wrong token: %v", err)
+		}
+		_ = badResp.Body.Close()
+		if badResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("GET wrong token status = %d, want 403", badResp.StatusCode)
+		}
+	})
+
+	t.Run("wildcard host advertises 127.0.0.1 and allows loopback origins", func(t *testing.T) {
+		for _, listenAddr := range []string{"0.0.0.0:0", "[::]:0"} {
+			t.Run(listenAddr, func(t *testing.T) {
+				ctrl := newFakeController(t.TempDir())
+				srv, err := NewServerWithOptions(ctrl, nil, Options{
+					ListenAddr:   listenAddr,
+					SessionToken: "wildcard-token",
+				})
+				if err != nil {
+					t.Fatalf("NewServerWithOptions(%s) error = %v", listenAddr, err)
+				}
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				authURL, err := srv.Start(ctx)
+				if err != nil {
+					t.Fatalf("Start(%s) error = %v", listenAddr, err)
+				}
+				t.Cleanup(func() { _ = srv.Close() })
+
+				parsedBase, err := url.Parse(srv.BaseURL())
+				if err != nil {
+					t.Fatalf("parse BaseURL %q: %v", srv.BaseURL(), err)
+				}
+				if parsedBase.Hostname() != "127.0.0.1" || parsedBase.Port() == "" {
+					t.Fatalf("expected http://127.0.0.1:<port>, got %q", srv.BaseURL())
+				}
+				if authURL != srv.BaseURL()+"/auth?token=wildcard-token" {
+					t.Fatalf("unexpected AuthURL %q", authURL)
+				}
+
+				// Both 127.0.0.1:<port> and localhost:<port> must be allowed on mutating requests.
+				for _, originHost := range []string{"127.0.0.1", "localhost"} {
+					req, err := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/v1/sync/now", nil)
+					if err != nil {
+						t.Fatalf("NewRequest: %v", err)
+					}
+					req.Header.Set(sessionHeaderName, "wildcard-token")
+					req.Header.Set("Origin", "http://"+net.JoinHostPort(originHost, parsedBase.Port()))
+					resp, err := http.DefaultClient.Do(req)
+					if err != nil {
+						t.Fatalf("POST /api/v1/sync/now origin=%s error: %v", originHost, err)
+					}
+					_ = resp.Body.Close()
+					if resp.StatusCode != http.StatusOK {
+						t.Fatalf("POST /api/v1/sync/now origin=%s status = %d, want 200", originHost, resp.StatusCode)
+					}
+				}
+
+				// External origin must still be rejected with 403.
+				badOriginReq, err := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/v1/sync/now", nil)
+				if err != nil {
+					t.Fatalf("NewRequest bad origin: %v", err)
+				}
+				badOriginReq.Header.Set(sessionHeaderName, "wildcard-token")
+				badOriginReq.Header.Set("Origin", "http://"+net.JoinHostPort("evil.example", parsedBase.Port()))
+				badOriginResp, err := http.DefaultClient.Do(badOriginReq)
+				if err != nil {
+					t.Fatalf("POST bad origin error: %v", err)
+				}
+				_ = badOriginResp.Body.Close()
+				if badOriginResp.StatusCode != http.StatusForbidden {
+					t.Fatalf("POST bad origin status = %d, want 403", badOriginResp.StatusCode)
+				}
+			})
+		}
+	})
 }

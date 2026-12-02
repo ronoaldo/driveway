@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -21,6 +22,7 @@ import (
 	"github.com/ronoaldo/driveway/internal/autostart"
 	"github.com/ronoaldo/driveway/internal/config"
 	"github.com/ronoaldo/driveway/internal/daemon"
+	"github.com/ronoaldo/driveway/internal/desktopui"
 	"github.com/ronoaldo/driveway/internal/ipc"
 	"github.com/ronoaldo/driveway/internal/model"
 	"github.com/ronoaldo/driveway/internal/tray"
@@ -43,6 +45,7 @@ type cliApp struct {
 	stdout      io.Writer
 	stderr      io.Writer
 	openURL     func(string) error
+	openUI      func(context.Context, string, desktopui.Options) error
 	spawnDaemon func(socketPath string) error
 }
 
@@ -51,6 +54,7 @@ func defaultCLIApp() *cliApp {
 		stdout:      os.Stdout,
 		stderr:      os.Stderr,
 		openURL:     openWithXDG,
+		openUI:      desktopui.Open,
 		spawnDaemon: spawnDetachedDaemon,
 	}
 }
@@ -155,7 +159,7 @@ Sem argumentos, abre a interface web local (equivalente a "driveway ui").
 Comandos disponíveis:
   daemon        Executa o daemon de sincronização em segundo plano
   tray          Inicia o ícone nativo na bandeja do sistema (D-Bus StatusNotifierItem)
-  ui            Abre a interface web local no navegador (inicia o daemon se necessário)
+  ui            Abre a interface web local em janela nativa (ou navegador com --browser)
   status        Exibe o estado atual do daemon e da sincronização
   sync          Dispara imediatamente um ciclo de sincronização
   pause         Pausa temporariamente a sincronização automática
@@ -194,30 +198,12 @@ func resolveSocketPath(override string) (string, error) {
 }
 
 func (a *cliApp) cmdDaemon(ctx context.Context, globalSocket string, args []string) error {
-	fs := a.newFlagSet("daemon", func(w io.Writer) {
-		fmt.Fprintf(w, "Uso: driveway daemon [--config-dir <dir>] [--socket <caminho>]\n\nExecuta o daemon de sincronização até receber SIGINT ou SIGTERM.\n")
-	})
-	configDir := fs.String("config-dir", "", "Diretório alternativo de configuração")
-	socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
-	if err := fs.Parse(args); err != nil {
+	opts, err := a.parseDaemonOptions(globalSocket, args, os.Getenv)
+	if err != nil {
 		return err
 	}
 
-	var customPaths config.Paths
-	if *configDir != "" {
-		absDir, err := filepath.Abs(*configDir)
-		if err != nil {
-			return fmt.Errorf("diretório de configuração inválido: %w", err)
-		}
-		customPaths.ConfigDir = absDir
-	}
-	if *socketPath != "" {
-		customPaths.SocketFile = *socketPath
-	}
-
-	d, err := daemon.New(daemon.Options{
-		Paths: customPaths,
-	})
+	d, err := daemon.New(opts)
 	if err != nil {
 		return err
 	}
@@ -245,6 +231,94 @@ func (a *cliApp) cmdDaemon(ctx context.Context, globalSocket string, args []stri
 	return nil
 }
 
+func (a *cliApp) parseDaemonOptions(globalSocket string, args []string, getenv func(string) string) (daemon.Options, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	envVal := func(key string) string {
+		return strings.TrimSpace(getenv(key))
+	}
+
+	fs := a.newFlagSet("daemon", func(w io.Writer) {
+		fmt.Fprintf(w, `Uso: driveway daemon [opções]
+
+Executa o daemon de sincronização até receber SIGINT ou SIGTERM.
+
+Opções:
+  --config-dir <dir>              Diretório alternativo de configuração
+  --socket <caminho>              Caminho do socket Unix IPC
+  --drive-base-url <url>          URL base alternativa da API Google Drive (env: DRIVEWAY_DRIVE_BASE_URL)
+  --drive-upload-url <url>        URL base alternativa de upload (env: DRIVEWAY_DRIVE_UPLOAD_URL)
+  --webui-addr <host:porta>       Endereço TCP da interface web (env: DRIVEWAY_WEBUI_ADDR)
+  --webui-token <token>           Token fixo de sessão da interface web (env: DRIVEWAY_WEBUI_TOKEN)
+  --oauth-callback-addr <addr>    Endereço TCP do callback OAuth (env: DRIVEWAY_OAUTH_CALLBACK_ADDR)
+  --oauth-redirect-host <host>    Host anunciado na redirect_uri OAuth (env: DRIVEWAY_OAUTH_REDIRECT_HOST)
+  --debounce-ms <ms>              Tempo de debounce em milissegundos (env: DRIVEWAY_DEBOUNCE_MS)
+`)
+	})
+
+	configDir := fs.String("config-dir", "", "Diretório alternativo de configuração")
+	socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+	driveBaseURL := fs.String("drive-base-url", envVal("DRIVEWAY_DRIVE_BASE_URL"), "URL base alternativa da API Google Drive")
+	driveUploadURL := fs.String("drive-upload-url", envVal("DRIVEWAY_DRIVE_UPLOAD_URL"), "URL base alternativa de upload")
+	webUIAddr := fs.String("webui-addr", envVal("DRIVEWAY_WEBUI_ADDR"), "Endereço TCP da interface web")
+	webUIToken := fs.String("webui-token", envVal("DRIVEWAY_WEBUI_TOKEN"), "Token fixo de sessão da interface web")
+	oauthCallbackAddr := fs.String("oauth-callback-addr", envVal("DRIVEWAY_OAUTH_CALLBACK_ADDR"), "Endereço TCP do callback OAuth")
+	oauthRedirectHost := fs.String("oauth-redirect-host", envVal("DRIVEWAY_OAUTH_REDIRECT_HOST"), "Host anunciado na redirect_uri OAuth")
+
+	defaultDebounceMS := 0
+	var envDebounceErr error
+	if rawDebounce := envVal("DRIVEWAY_DEBOUNCE_MS"); rawDebounce != "" {
+		v, err := strconv.Atoi(rawDebounce)
+		if err != nil {
+			envDebounceErr = fmt.Errorf("valor inválido para DRIVEWAY_DEBOUNCE_MS (%q): %w", rawDebounce, err)
+		} else {
+			defaultDebounceMS = v
+		}
+	}
+	debounceMS := fs.Int("debounce-ms", defaultDebounceMS, "Tempo de debounce em milissegundos")
+
+	if err := fs.Parse(args); err != nil {
+		return daemon.Options{}, err
+	}
+
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+	if !visited["debounce-ms"] && envDebounceErr != nil {
+		return daemon.Options{}, envDebounceErr
+	}
+
+	var customPaths config.Paths
+	if *configDir != "" {
+		absDir, err := filepath.Abs(*configDir)
+		if err != nil {
+			return daemon.Options{}, fmt.Errorf("diretório de configuração inválido: %w", err)
+		}
+		customPaths.ConfigDir = absDir
+	}
+	if *socketPath != "" {
+		customPaths.SocketFile = *socketPath
+	}
+
+	var debounce time.Duration
+	if *debounceMS > 0 {
+		debounce = time.Duration(*debounceMS) * time.Millisecond
+	}
+
+	return daemon.Options{
+		Paths:             customPaths,
+		DriveBaseURL:      strings.TrimSpace(*driveBaseURL),
+		DriveUploadURL:    strings.TrimSpace(*driveUploadURL),
+		WebUIAddr:         strings.TrimSpace(*webUIAddr),
+		WebUIToken:        strings.TrimSpace(*webUIToken),
+		OAuthCallbackAddr: strings.TrimSpace(*oauthCallbackAddr),
+		OAuthRedirectHost: strings.TrimSpace(*oauthRedirectHost),
+		Debounce:          debounce,
+	}, nil
+}
+
 func (a *cliApp) cmdTray(ctx context.Context, globalSocket string, args []string) error {
 	fs := a.newFlagSet("tray", func(w io.Writer) {
 		fmt.Fprintf(w, "Uso: driveway tray [--socket <caminho>]\n\nExecuta o ícone na bandeja do sistema até receber SIGINT ou SIGTERM.\n")
@@ -264,14 +338,16 @@ func (a *cliApp) cmdTray(ctx context.Context, globalSocket string, args []string
 
 	runner := tray.New(tray.Options{
 		SocketPath: sock,
+		OpenURL:    newTrayUILauncher(sock, a.openURL),
 	})
 	return runner.Run(sigCtx)
 }
 
 func (a *cliApp) cmdUI(ctx context.Context, globalSocket string, args []string) error {
 	fs := a.newFlagSet("ui", func(w io.Writer) {
-		fmt.Fprintf(w, "Uso: driveway ui [--socket <caminho>]\n\nInicia o daemon em segundo plano (se necessário) e abre a interface web local.\n")
+		fmt.Fprintf(w, "Uso: driveway ui [--browser] [--socket <caminho>]\n\nInicia o daemon em segundo plano (se necessário) e abre a interface web local.\n")
 	})
+	browser := fs.Bool("browser", false, "Abrir no navegador padrão em vez da janela nativa")
 	socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -311,7 +387,16 @@ func (a *cliApp) cmdUI(ctx context.Context, globalSocket string, args []string) 
 	}
 
 	fmt.Fprintf(a.stdout, "Interface web disponível em: %s\n", snap.WebUIURL)
-	if a.openURL != nil {
+	if a.openUI != nil {
+		err := a.openUI(ctx, snap.WebUIURL, desktopui.Options{
+			Title:        "driveway",
+			ForceBrowser: *browser,
+			FallbackOpen: a.openURL,
+		})
+		if err != nil {
+			fmt.Fprintf(a.stderr, "Aviso: não foi possível abrir a interface automaticamente (%v). Abra o link acima manualmente.\n", err)
+		}
+	} else if a.openURL != nil {
 		if err := a.openURL(snap.WebUIURL); err != nil {
 			fmt.Fprintf(a.stderr, "Aviso: não foi possível abrir o navegador automaticamente (%v). Abra o link acima manualmente.\n", err)
 		}
@@ -1021,6 +1106,47 @@ func openWithXDG(target string) error {
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
+}
+
+func newTrayUILauncher(socketPath string, fallback func(string) error) func(string) error {
+	return newTrayUILauncherWithExec(os.Executable, startDetachedUI, socketPath, fallback)
+}
+
+func newTrayUILauncherWithExec(
+	execPathFn func() (string, error),
+	startFn func(exe string, args []string) error,
+	socketPath string,
+	fallback func(string) error,
+) func(string) error {
+	if fallback == nil {
+		fallback = openWithXDG
+	}
+	return func(targetURL string) error {
+		if execPathFn != nil && startFn != nil {
+			if exe, err := execPathFn(); err == nil && exe != "" {
+				args := []string{"ui"}
+				if socketPath != "" {
+					args = append(args, "--socket", socketPath)
+				}
+				if err := startFn(exe, args); err == nil {
+					return nil
+				}
+			}
+		}
+		return fallback(targetURL)
+	}
+}
+
+func startDetachedUI(exe string, args []string) error {
+	cmd := exec.Command(exe, args...)
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return err
 	}

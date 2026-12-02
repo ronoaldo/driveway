@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/ronoaldo/driveway/internal/auth"
 	"github.com/ronoaldo/driveway/internal/config"
 	"github.com/ronoaldo/driveway/internal/daemon"
+	"github.com/ronoaldo/driveway/internal/desktopui"
 	"github.com/ronoaldo/driveway/internal/ipc"
 	"github.com/ronoaldo/driveway/internal/model"
 	"github.com/ronoaldo/driveway/internal/testutil/fakedrive"
@@ -444,4 +447,216 @@ func TestCLIMultiAccountFlagsAndStatus(t *testing.T) {
 	if ctrl.lastSyncAccount != "bob-example-com" || ctrl.lastPauseAccount != "bob-example-com" || ctrl.lastResAccount != "bob-example-com" || ctrl.lastRemovedAcct != "bob-example-com" || ctrl.lastFolderAcct != "bob-example-com" {
 		t.Fatalf("unexpected controller account captures: %+v", ctrl)
 	}
+}
+
+func TestParseDaemonOptions_FlagsAndEnvPrecedence(t *testing.T) {
+	newApp := func() *cliApp {
+		var out, errBuf bytes.Buffer
+		return &cliApp{stdout: &out, stderr: &errBuf}
+	}
+
+	t.Run("defaults when neither env nor flags are set", func(t *testing.T) {
+		app := newApp()
+		opts, err := app.parseDaemonOptions("", nil, func(string) string { return "" })
+		if err != nil {
+			t.Fatalf("parseDaemonOptions failed: %v", err)
+		}
+		if opts.DriveBaseURL != "" || opts.DriveUploadURL != "" ||
+			opts.WebUIAddr != "" || opts.WebUIToken != "" ||
+			opts.OAuthCallbackAddr != "" || opts.OAuthRedirectHost != "" ||
+			opts.Debounce != 0 {
+			t.Fatalf("expected zero QA options by default, got %+v", opts)
+		}
+	})
+
+	t.Run("env vars populate options", func(t *testing.T) {
+		env := map[string]string{
+			"DRIVEWAY_DRIVE_BASE_URL":      "http://emu:9000/drive/v3",
+			"DRIVEWAY_DRIVE_UPLOAD_URL":    "http://emu:9000/upload/drive/v3",
+			"DRIVEWAY_WEBUI_ADDR":          "0.0.0.0:8787",
+			"DRIVEWAY_WEBUI_TOKEN":         "env-token",
+			"DRIVEWAY_OAUTH_CALLBACK_ADDR": "0.0.0.0:8788",
+			"DRIVEWAY_OAUTH_REDIRECT_HOST": "localhost",
+			"DRIVEWAY_DEBOUNCE_MS":         "250",
+		}
+		app := newApp()
+		opts, err := app.parseDaemonOptions("/tmp/global.sock", nil, func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("parseDaemonOptions failed: %v", err)
+		}
+		if opts.Paths.SocketFile != "/tmp/global.sock" ||
+			opts.DriveBaseURL != "http://emu:9000/drive/v3" ||
+			opts.DriveUploadURL != "http://emu:9000/upload/drive/v3" ||
+			opts.WebUIAddr != "0.0.0.0:8787" ||
+			opts.WebUIToken != "env-token" ||
+			opts.OAuthCallbackAddr != "0.0.0.0:8788" ||
+			opts.OAuthRedirectHost != "localhost" ||
+			opts.Debounce != 250*time.Millisecond {
+			t.Fatalf("unexpected opts from env: %+v", opts)
+		}
+	})
+
+	t.Run("flags override env vars", func(t *testing.T) {
+		env := map[string]string{
+			"DRIVEWAY_DRIVE_BASE_URL":      "http://env-emu/drive/v3",
+			"DRIVEWAY_DRIVE_UPLOAD_URL":    "http://env-emu/upload/drive/v3",
+			"DRIVEWAY_WEBUI_ADDR":          "0.0.0.0:8787",
+			"DRIVEWAY_WEBUI_TOKEN":         "env-token",
+			"DRIVEWAY_OAUTH_CALLBACK_ADDR": "0.0.0.0:8788",
+			"DRIVEWAY_OAUTH_REDIRECT_HOST": "env-host",
+			"DRIVEWAY_DEBOUNCE_MS":         "250",
+		}
+		cfgDir := filepath.Join(t.TempDir(), "cfg")
+		args := []string{
+			"--config-dir", cfgDir,
+			"--socket", "/tmp/override.sock",
+			"--drive-base-url", "http://flag-emu/drive/v3",
+			"--drive-upload-url", "http://flag-emu/upload/drive/v3",
+			"--webui-addr", "127.0.0.1:9999",
+			"--webui-token", "flag-token",
+			"--oauth-callback-addr", "127.0.0.1:9998",
+			"--oauth-redirect-host", "flag-host",
+			"--debounce-ms", "75",
+		}
+		app := newApp()
+		opts, err := app.parseDaemonOptions("/tmp/global.sock", args, func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("parseDaemonOptions failed: %v", err)
+		}
+		if opts.Paths.ConfigDir != cfgDir ||
+			opts.Paths.SocketFile != "/tmp/override.sock" ||
+			opts.DriveBaseURL != "http://flag-emu/drive/v3" ||
+			opts.DriveUploadURL != "http://flag-emu/upload/drive/v3" ||
+			opts.WebUIAddr != "127.0.0.1:9999" ||
+			opts.WebUIToken != "flag-token" ||
+			opts.OAuthCallbackAddr != "127.0.0.1:9998" ||
+			opts.OAuthRedirectHost != "flag-host" ||
+			opts.Debounce != 75*time.Millisecond {
+			t.Fatalf("unexpected opts from flag override: %+v", opts)
+		}
+	})
+
+	t.Run("invalid DRIVEWAY_DEBOUNCE_MS errors unless flag overrides", func(t *testing.T) {
+		env := func(k string) string {
+			if k == "DRIVEWAY_DEBOUNCE_MS" {
+				return "not-an-int"
+			}
+			return ""
+		}
+		app := newApp()
+		if _, err := app.parseDaemonOptions("", nil, env); err == nil {
+			t.Fatal("expected error for invalid DRIVEWAY_DEBOUNCE_MS")
+		}
+		opts, err := app.parseDaemonOptions("", []string{"--debounce-ms", "120"}, env)
+		if err != nil {
+			t.Fatalf("expected flag override to succeed, got %v", err)
+		}
+		if opts.Debounce != 120*time.Millisecond {
+			t.Fatalf("Debounce = %v, want 120ms", opts.Debounce)
+		}
+	})
+}
+
+func TestCmdUIBrowserFlag(t *testing.T) {
+	d, fake, cancel, errCh := setupRunningDaemonForCLI(t, true)
+	defer fake.Close()
+	defer func() {
+		cancel()
+		select {
+		case <-errCh:
+		case <-time.After(5 * time.Second):
+			t.Errorf("daemon did not stop")
+		}
+	}()
+
+	var gotURL string
+	var gotOpts desktopui.Options
+	app := &cliApp{
+		openUI: func(_ context.Context, targetURL string, opts desktopui.Options) error {
+			gotURL = targetURL
+			gotOpts = opts
+			return nil
+		},
+	}
+	sock := d.SocketPath()
+
+	code, _, errOut := runCLI(app, "ui", "--socket", sock)
+	if code != 0 {
+		t.Fatalf("ui failed: code=%d err=%q", code, errOut)
+	}
+	if gotURL != d.WebUIURL() {
+		t.Fatalf("gotURL = %q, want %q", gotURL, d.WebUIURL())
+	}
+	if gotOpts.ForceBrowser {
+		t.Fatal("expected ForceBrowser=false by default")
+	}
+
+	gotURL = ""
+	code, _, errOut = runCLI(app, "ui", "--browser", "--socket", sock)
+	if code != 0 {
+		t.Fatalf("ui --browser failed: code=%d err=%q", code, errOut)
+	}
+	if gotURL != d.WebUIURL() {
+		t.Fatalf("gotURL = %q, want %q", gotURL, d.WebUIURL())
+	}
+	if !gotOpts.ForceBrowser {
+		t.Fatal("expected ForceBrowser=true with --browser")
+	}
+}
+
+func TestTrayUILauncher(t *testing.T) {
+	t.Run("launches self binary with ui --socket", func(t *testing.T) {
+		var launchedExe string
+		var launchedArgs []string
+		fallbackCalled := false
+
+		launcher := newTrayUILauncherWithExec(
+			func() (string, error) { return "/usr/bin/driveway", nil },
+			func(exe string, args []string) error {
+				launchedExe = exe
+				launchedArgs = append([]string(nil), args...)
+				return nil
+			},
+			"/run/user/1000/driveway.sock",
+			func(string) error {
+				fallbackCalled = true
+				return nil
+			},
+		)
+
+		if err := launcher("http://127.0.0.1:43210/auth?token=abc"); err != nil {
+			t.Fatalf("launcher returned error: %v", err)
+		}
+		if fallbackCalled {
+			t.Fatal("fallback should not be called when self-launch succeeds")
+		}
+		if launchedExe != "/usr/bin/driveway" {
+			t.Fatalf("launchedExe = %q, want /usr/bin/driveway", launchedExe)
+		}
+		wantArgs := []string{"ui", "--socket", "/run/user/1000/driveway.sock"}
+		if !reflect.DeepEqual(launchedArgs, wantArgs) {
+			t.Fatalf("launchedArgs = %v, want %v", launchedArgs, wantArgs)
+		}
+	})
+
+	t.Run("falls back to xdg-open when self-launch fails", func(t *testing.T) {
+		var fallbackURL string
+		launcher := newTrayUILauncherWithExec(
+			func() (string, error) { return "/usr/bin/driveway", nil },
+			func(string, []string) error { return errors.New("spawn failed") },
+			"/run/user/1000/driveway.sock",
+			func(u string) error {
+				fallbackURL = u
+				return nil
+			},
+		)
+
+		const target = "http://127.0.0.1:43210/auth?token=abc"
+		if err := launcher(target); err != nil {
+			t.Fatalf("launcher returned error: %v", err)
+		}
+		if fallbackURL != target {
+			t.Fatalf("fallbackURL = %q, want %q", fallbackURL, target)
+		}
+	})
 }

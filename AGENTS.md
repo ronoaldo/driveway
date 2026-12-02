@@ -1,0 +1,122 @@
+# AGENTS.md — Guia para Agentes no Repositório `driveway`
+
+Este documento orienta agentes de código que trabalham no repositório `github.com/ronoaldo/driveway`.
+
+## Visão geral do projeto
+
+`driveway` é um sincronizador bidirecional de Google Drive para Linux escrito em Go puro (`CGO_ENABLED=0`).
+
+### Estrutura do repositório
+
+- `cmd/driveway/` — CLI, daemon de sincronização e comando da bandeja do sistema.
+- `cmd/drive-emulator/` — servidor HTTP standalone que emula o subconjunto da Google Drive API v3 e OAuth 2.0 usado pelo `driveway`, para desenvolvimento e QA.
+- `internal/auth/` — fluxo OAuth 2.0 PKCE, refresh de tokens e persistência de credenciais.
+- `internal/config/` — resolução de caminhos XDG, carregamento/validação de `config.json` e `.drivewayignore`.
+- `internal/daemon/` — coordenação multi-account, motores de sincronização, IPC e Web UI.
+- `internal/desktopui/` — janela nativa Linux (GTK3 + WebKit2GTK carregados dinamicamente via `purego`, instância única via socket Unix e fallback automático para o navegador padrão).
+- `internal/drive/` — cliente HTTP da Google Drive API v3 (REST, uploads multipart/resumable, export Workspace, retry/backoff).
+- `internal/fsutil/` — operações atômicas, lixeira XDG, watcher `inotify` e ícone de pasta.
+- `internal/ipc/` — servidor/cliente sobre Unix Domain Socket e stream SSE de eventos.
+- `internal/model/` — tipos compartilhados de configuração e estado.
+- `internal/store/` — persistência local de estado em SQLite (`modernc.org/sqlite`).
+- `internal/syncer/` — motor de reconciliação bidirecional, sincronização seletiva e resolução de conflitos.
+- `internal/testutil/fakedrive/` — núcleo do emulador Drive API v3 (memória ou SQLite + blobs), OAuth2 e endpoints `/_admin/*`.
+- `internal/tray/` — ícone nativo D-Bus (`StatusNotifierItem` / `DBusMenu`) e notificações desktop.
+- `internal/webui/` — painel web local (`static/index.html`, `static/styles.css`, ES Modules em `static/js/`) e proxy autenticado para a API IPC.
+- `e2e/` — testes end-to-end (`e2e_test.go`) e suíte de QA com build tag `qa` (`qa_emulator_test.go`).
+- `scripts/` — scripts auxiliares (`setup.sh`, `qa-bootstrap.sh`, `qa-local.sh`).
+- `compose.yaml`, `Containerfile.emulator`, `Containerfile.driveway` — stack de QA para Podman/Docker Compose.
+
+---
+
+## Convenções de engenharia
+
+- **Go puro e dependências mínimas:** manter `CGO_ENABLED=0`. Priorizar a biblioteca padrão do Go; não adicionar dependências externas sem alinhamento explícito.
+- **Consulta de APIs Go:** preferir `go doc --all <pacote>` para consultar símbolos da stdlib ou dependências já presentes em `vendor/`.
+- **Web UI (HTML/CSS/JS):** arquitetura em **ES Modules vanilla** (`internal/webui/static/js/`) servida diretamente via `//go:embed all:static` e `/js/{path...}`, sem Node, npm ou etapa de build. Layout com sidebar de 4 seções (`Visão Geral`, `Pastas`, `Atividade`, `Configurações`) e tema claro/escuro automático com override manual. Manter regras de estilo em `internal/webui/static/styles.css`, com **zero estilos inline** (`style=`) no HTML/JS e sem `innerHTML`.
+- **Janela nativa (`internal/desktopui`):** carrega GTK3 (`libgtk-3.so.0`, `libgobject-2.0.so.0`) e WebKit2GTK (`libwebkit2gtk-4.1.so.0`, com fallback para `libwebkit2gtk-4.0.so.37`) dinamicamente via `github.com/ebitengine/purego` mantendo `CGO_ENABLED=0`. Optou-se por `purego` em vez de Wails para preservar `CGO_ENABLED=0`, binário único estático e fallback gracioso em runtime sem linkagem rígida de `.so`. Garante instância única via socket Unix (`$XDG_RUNTIME_DIR/driveway-ui.sock`, fallback `/tmp/driveway-ui-<uid>.sock`) trazendo a janela existente à frente (`gtk_window_present`), redireciona links externos e fluxos OAuth para o navegador do sistema (`xdg-open`) via `IsLocalWebUIURL`, e faz fallback automático para o navegador padrão quando headless, sem bibliotecas nativas ou quando `driveway ui --browser` é usado.
+- **Segurança padrão:** flags/variáveis de QA (como bind em `0.0.0.0` ou token fixo de sessão na Web UI) só devem ter efeito quando explicitamente configuradas; o padrão do `driveway` deve continuar restrito a `127.0.0.1` com token aleatório.
+- **Git:** nunca executar `git commit` ou `git push` sem solicitação explícita do usuário.
+- **Verificação obrigatória:** toda alteração de código deve passar por `go vet` e `go test -race` antes de ser considerada concluída.
+
+---
+
+## Comandos de build e testes
+
+```bash
+# Análise estática
+make vet
+
+# Testes unitários dos pacotes internos (com -race)
+make test
+
+# Testes E2E padrão
+make test-e2e
+
+# Suíte de QA/integração completa (tag qa, inclui persistência, duplicatas, conflitos, multi-account e falhas)
+make qa-test
+
+# Compilar binários (bin/driveway e bin/drive-emulator)
+make build build-emulator
+```
+
+---
+
+## Ambiente de QA autônomo (Backend e Web UI)
+
+### 1. Modo local nativo (recomendado para iteração de UI no navegador)
+
+Suba o emulador e o daemon localmente sem containers:
+
+```bash
+make qa-local
+# Se a porta 8080 já estiver ocupada no host:
+EMULATOR_ADDR=127.0.0.1:18080 DRIVEWAY_WEBUI_ADDR=127.0.0.1:18085 DRIVEWAY_OAUTH_CALLBACK_ADDR=127.0.0.1:18086 ./scripts/qa-local.sh
+```
+
+- **Web UI pronta para browser:** `http://127.0.0.1:8085/auth?token=qa-local-token` (ou na porta definida em `DRIVEWAY_WEBUI_ADDR`).
+- **Pasta sincronizada no host:** `./qa/sync` (permite criar, editar e remover arquivos diretamente para validar o comportamento na UI e no emulador).
+- **Estado persistido:** `./qa/data/emulator` e `./qa/data/driveway` (ignorados no `.gitignore`).
+
+### 2. Modo container (Podman / Docker Compose)
+
+```bash
+make qa-up     # sobe drive-emulator (:8080) + driveway (:8085 Web UI, :8086 callback OAuth)
+make qa-down   # encerra os containers
+make qa-reset  # encerra e limpa ./qa/data e ./qa/sync
+```
+
+### 3. Executar a suíte QA contra uma stack já em execução
+
+Por padrão, `make qa-test` sobe emulador e daemon em diretórios temporários (ideal para CI). Para apontar os testes para uma stack `qa-local` ou `qa-up` já ativa:
+
+```bash
+QA_EMULATOR_URL=http://127.0.0.1:8080 \
+QA_SYNC_DIR="$(pwd)/qa/sync" \
+QA_WEBUI_URL=http://127.0.0.1:8085 \
+QA_WEBUI_TOKEN=qa-local-token \
+  go test -v -count=1 -tags=qa ./e2e/...
+```
+
+### 4. Referência rápida da API de controle do emulador (`/_admin`)
+
+Os endpoints `/_admin/*` não exigem Bearer token OAuth e servem para preparar cenários e inspecionar o estado remoto:
+
+- `GET /_admin/health` — verifica saúde e lista contas registradas.
+- `GET /_admin/state?account=<email>` — retorna arquivos, versões, contagem de changes, `startPageToken` e regras de falha ativas.
+- `POST /_admin/accounts` — registra conta e tokens de QA (`email`, `access_token`, `refresh_token`).
+- `POST /_admin/reset` — reinicia o estado de uma conta (`{"account":"..."}`) ou de todas (`{"all":true}`).
+- `POST /_admin/files` — cria arquivo, pasta, pasta compartilhada, atalho ou documento Workspace (aceita nomes duplicados no mesmo `parentId`).
+- `PATCH /_admin/files/{id}?account=<email>` — simula edição remota de conteúdo/export, renomeação, movimentação ou lixeira (`trashed`).
+- `DELETE /_admin/files/{id}?account=<email>` — remove permanentemente e grava evento `removed` em `changes`.
+- `POST /_admin/seed` — carrega manifesto JSON ou importa diretório local.
+- `POST /_admin/faults` / `DELETE /_admin/faults` — injeta ou limpa erros HTTP temporários (`429` com `Retry-After`, `5xx`) por `method` e `pathPrefix`.
+
+### 5. Variáveis de ambiente de QA do `driveway daemon`
+
+Flags correspondentes também existem em `driveway daemon --help` (flags têm precedência sobre env vars):
+
+- `DRIVEWAY_DRIVE_BASE_URL` / `DRIVEWAY_DRIVE_UPLOAD_URL` — sobrescrevem os endpoints da Google Drive API.
+- `DRIVEWAY_WEBUI_ADDR` / `DRIVEWAY_WEBUI_TOKEN` — definem endereço de escuta e token fixo da Web UI.
+- `DRIVEWAY_OAUTH_CALLBACK_ADDR` / `DRIVEWAY_OAUTH_REDIRECT_HOST` — configuram o listener e o host do callback OAuth local.
+- `DRIVEWAY_DEBOUNCE_MS` — ajusta o debounce do watcher de filesystem para ciclos rápidos de teste.

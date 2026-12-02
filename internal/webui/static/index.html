@@ -6,61 +6,110 @@
   <title>driveway</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%231D99F3' d='M14.2 3.1a3.6 3.6 0 0 1 3.6 0l8.4 4.85a3.6 3.6 0 0 1 1.8 3.12v9.86a3.6 3.6 0 0 1-1.8 3.12l-8.4 4.85a3.6 3.6 0 0 1-3.6 0l-8.4-4.85A3.6 3.6 0 0 1 4 20.93v-9.86a3.6 3.6 0 0 1 1.8-3.12L14.2 3.1Z'/%3E%3Cpath fill='none' stroke='%23FFFFFF' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round' d='M12.5 21V11m0 0-3 3m3-3 3 3M19.5 11v10m0 0-3-3m3 3 3-3'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/styles.css">
-  <script src="/app.js" defer></script>
+  <script type="module" src="/js/main.js"></script>
 </head>
 <body>
-  <div class="app-shell">
-    <header class="app-header">
-      <div class="header-brand">
+  <div class="app-layout">
+    <aside class="sidebar" aria-label="Menu lateral">
+      <div class="sidebar-brand">
         <span class="brand-mark" aria-hidden="true">
           <svg class="brand-logo" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
             <path class="brand-logo-hex" d="M14.2 3.1a3.6 3.6 0 0 1 3.6 0l8.4 4.85a3.6 3.6 0 0 1 1.8 3.12v9.86a3.6 3.6 0 0 1-1.8 3.12l-8.4 4.85a3.6 3.6 0 0 1-3.6 0l-8.4-4.85A3.6 3.6 0 0 1 4 20.93v-9.86a3.6 3.6 0 0 1 1.8-3.12L14.2 3.1Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
             <path class="brand-logo-arrows" d="M12.5 21V11m0 0-3 3m3-3 3 3M19.5 11v10m0 0-3-3m3 3 3-3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </span>
-        <div>
+        <div class="brand-copy">
           <h1 class="brand-title">driveway</h1>
-          <p class="brand-subtitle" id="header-account">Conectando ao serviço local…</p>
+          <p class="brand-subtitle">Google Drive</p>
         </div>
       </div>
 
-      <div class="header-account-picker">
-        <label for="account-selector" class="visually-hidden">Selecionar conta</label>
-        <select id="account-selector" class="select-input header-account-select" aria-label="Selecionar conta">
-          <option value="">Nenhuma conta</option>
-        </select>
+      <nav class="sidebar-nav" aria-label="Seções do painel">
+        <button type="button" id="nav-overview" class="nav-btn active" data-view="overview" aria-current="page">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1v-9.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+          </svg>
+          <span class="nav-label">Visão Geral</span>
+        </button>
+
+        <button type="button" id="nav-folders" class="nav-btn" data-view="folders">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2h8.5A1.5 1.5 0 0 1 21 8.5v9A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5v-11Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+          </svg>
+          <span class="nav-label">Pastas</span>
+        </button>
+
+        <button type="button" id="nav-activity" class="nav-btn" data-view="activity">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M4 12h3.5l2.5-6 4 12 2.5-6H20" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span class="nav-label">Atividade</span>
+        </button>
+
+        <button type="button" id="nav-settings" class="nav-btn" data-view="settings">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.8"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+          </svg>
+          <span class="nav-label">Configurações</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-status-row">
+          <span id="sse-indicator" class="sse-pill sse-connecting" title="Conexão em tempo real com o daemon">Ao vivo</span>
+        </div>
+        <button type="button" id="btn-theme-toggle" class="theme-toggle-btn" title="Alternar tema claro/escuro">
+          <svg class="theme-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="1.8"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+          <span id="theme-label">Tema: Sistema</span>
+        </button>
       </div>
-
-      <div class="header-status">
-        <span id="header-badge" class="badge badge-unauth">Desconectado</span>
-        <span id="sse-indicator" class="sse-pill sse-connecting" title="Conexão em tempo real com o daemon">Ao vivo</span>
-      </div>
-    </header>
-
-    <nav class="tab-bar" role="tablist" aria-label="Seções do painel">
-      <button type="button" class="tab-btn active" role="tab" id="tab-status" aria-selected="true" aria-controls="panel-status" data-tab="status">
-        Status e Atividade
-      </button>
-      <button type="button" class="tab-btn" role="tab" id="tab-activity" aria-selected="false" aria-controls="panel-activity" data-tab="activity">
-        Atividade e Auditoria
-      </button>
-      <button type="button" class="tab-btn" role="tab" id="tab-account" aria-selected="false" aria-controls="panel-account" data-tab="account">
-        Contas e Pasta Local
-      </button>
-      <button type="button" class="tab-btn" role="tab" id="tab-folders" aria-selected="false" aria-controls="panel-folders" data-tab="folders">
-        Pastas (Sync Seletivo)
-      </button>
-      <button type="button" class="tab-btn" role="tab" id="tab-prefs" aria-selected="false" aria-controls="panel-prefs" data-tab="prefs">
-        Preferências
-      </button>
-    </nav>
-
-    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+    </aside>
 
     <main class="app-main">
-      <!-- Aba 1: Status e Atividade -->
-      <section id="panel-status" class="tab-panel" role="tabpanel" aria-labelledby="tab-status">
-        <article class="card">
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <!-- View 1: Visão Geral -->
+      <section id="view-overview" class="view-panel" aria-labelledby="nav-overview">
+        <article id="onboarding-card" class="card onboarding-card hidden">
+          <div class="card-header">
+            <div>
+              <h2>Configuração Inicial</h2>
+              <p class="muted">Complete os passos abaixo para começar a sincronizar seu Google Drive.</p>
+            </div>
+          </div>
+
+          <div class="onboarding-steps">
+            <div id="step-creds" class="onboarding-step">
+              <div class="step-info">
+                <strong>1. Credenciais do Client</strong>
+                <p class="muted">Importe o arquivo <code>credentials.json</code> do Google Cloud.</p>
+              </div>
+              <button type="button" id="btn-onboard-creds" class="btn btn-secondary">Configurar credenciais</button>
+            </div>
+
+            <div id="step-account" class="onboarding-step">
+              <div class="step-info">
+                <strong>2. Conta Google</strong>
+                <p class="muted">Conecte sua conta Google para autorizar a sincronização.</p>
+              </div>
+              <button type="button" id="btn-onboard-account" class="btn btn-primary">+ Conectar conta Google</button>
+            </div>
+
+            <div id="step-folder" class="onboarding-step">
+              <div class="step-info">
+                <strong>3. Pasta Local</strong>
+                <p class="muted">Defina a pasta no computador onde seus arquivos serão mantidos.</p>
+              </div>
+              <button type="button" id="btn-onboard-folder" class="btn btn-secondary">Escolher pasta</button>
+            </div>
+          </div>
+        </article>
+
+        <article id="status-hero-card" class="card status-hero-card">
           <div class="card-header">
             <div>
               <h2>Estado da Sincronização</h2>
@@ -86,7 +135,7 @@
             </div>
           </div>
 
-          <div class="progress-block">
+          <div id="progress-block" class="progress-block hidden">
             <div class="progress-header">
               <span id="status-current-file" class="muted">Nenhuma transferência em andamento</span>
               <span id="status-progress-text" class="mono muted">0 / 0</span>
@@ -101,23 +150,23 @@
           </div>
         </article>
 
-        <article id="status-accounts-card" class="card hidden">
+        <article id="overview-accounts-card" class="card hidden">
           <div class="card-header">
             <div>
               <h2>Contas Conectadas</h2>
-              <p class="muted">Resumo de status e ações rápidas para cada conta configurada.</p>
+              <p class="muted">Resumo de status e ações rápidas por conta.</p>
             </div>
           </div>
-          <div id="status-accounts-list" class="account-summary-list"></div>
+          <div id="overview-accounts-list" class="account-summary-list"></div>
         </article>
 
         <article class="card">
           <div class="card-header">
             <div>
               <h2>Atividade Recente</h2>
-              <p class="muted">Últimos eventos recebidos em tempo real pelo serviço local.</p>
+              <p class="muted">Últimos eventos registrados em tempo real.</p>
             </div>
-            <button type="button" id="btn-view-full-activity" class="btn btn-secondary">Ver histórico completo →</button>
+            <button type="button" id="btn-view-full-activity" class="btn btn-secondary btn-sm">Ver histórico completo →</button>
           </div>
 
           <div class="table-wrap">
@@ -130,7 +179,7 @@
                   <th>Detalhes</th>
                 </tr>
               </thead>
-              <tbody id="activity-body">
+              <tbody id="overview-activity-body">
                 <tr>
                   <td colspan="4" class="empty-cell">Nenhuma atividade registrada até o momento.</td>
                 </tr>
@@ -140,13 +189,95 @@
         </article>
       </section>
 
-      <!-- Aba 2: Atividade e Auditoria -->
-      <section id="panel-activity" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-activity">
+      <!-- View 2: Pastas -->
+      <section id="view-folders" class="view-panel hidden" aria-labelledby="nav-folders">
+        <article class="card">
+          <div class="card-header">
+            <div>
+              <h2>Pastas e Sincronização Seletiva</h2>
+              <p class="muted">Escolha quais pastas do Google Drive serão sincronizadas localmente.</p>
+            </div>
+            <button type="button" id="btn-reload-folders" class="btn btn-secondary">Recarregar Lista</button>
+          </div>
+
+          <div id="folders-account-pills" class="account-pills hidden" role="tablist" aria-label="Selecionar conta"></div>
+
+          <div id="folders-empty-state" class="empty-state hidden">
+            <p class="muted">Nenhuma conta Google conectada. Conecte uma conta em <strong>Configurações</strong> para gerenciar suas pastas.</p>
+          </div>
+
+          <div id="folders-workspace" class="folders-workspace">
+            <div class="folder-mode-group" role="radiogroup" aria-label="Modo de sincronização">
+              <label class="mode-option" for="folders-mode-all">
+                <input type="radio" name="folders-sync-mode" id="folders-mode-all" value="all">
+                <span class="mode-option-copy">
+                  <strong>Sincronizar todo o Meu Drive</strong>
+                  <small class="muted">Inclui arquivos na raiz e todas as subpastas automaticamente.</small>
+                </span>
+              </label>
+
+              <label class="mode-option" for="folders-mode-selective">
+                <input type="radio" name="folders-sync-mode" id="folders-mode-selective" value="selective">
+                <span class="mode-option-copy">
+                  <strong>Escolher pastas específicas</strong>
+                  <small class="muted">Sincronize apenas as pastas selecionadas na árvore abaixo.</small>
+                </span>
+              </label>
+            </div>
+
+            <div class="folder-root-controls">
+              <label class="switch-row" for="sync-root-files-toggle">
+                <input type="checkbox" id="sync-root-files-toggle" class="checkbox-input">
+                <span>Sincronizar arquivos na raiz do Meu Drive</span>
+              </label>
+            </div>
+
+            <div class="folders-toolbar">
+              <div class="subtab-bar" role="tablist" aria-label="Origem das pastas">
+                <button type="button" class="subtab-btn active" role="tab" id="subtab-mydrive" aria-selected="true" aria-controls="folder-panel-mydrive" data-folder-tab="mydrive">
+                  Meu Drive
+                </button>
+                <button type="button" class="subtab-btn" role="tab" id="subtab-shared" aria-selected="false" aria-controls="folder-panel-shared" data-folder-tab="shared">
+                  Compartilhados comigo
+                </button>
+              </div>
+
+              <div class="folder-search-wrap">
+                <label for="folder-search-input" class="visually-hidden">Filtrar pastas</label>
+                <input type="search" id="folder-search-input" class="text-input" placeholder="Filtrar pastas pelo nome…" autocomplete="off">
+              </div>
+            </div>
+
+            <div id="folder-panel-mydrive" class="folder-subpanel" role="tabpanel" aria-labelledby="subtab-mydrive">
+              <div id="mydrive-tree" class="folder-tree">
+                <p class="muted">Carregando pastas do Meu Drive…</p>
+              </div>
+            </div>
+
+            <div id="folder-panel-shared" class="folder-subpanel hidden" role="tabpanel" aria-labelledby="subtab-shared">
+              <div id="shared-tree" class="folder-tree">
+                <p class="muted">Nenhuma pasta compartilhada carregada.</p>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <div id="folders-dirty-bar" class="dirty-bar hidden" role="region" aria-label="Alterações pendentes de pastas">
+          <span id="folders-dirty-summary" class="dirty-bar-text">Alterações não aplicadas</span>
+          <div class="btn-row">
+            <button type="button" id="btn-discard-folders" class="btn btn-secondary">Descartar</button>
+            <button type="button" id="btn-apply-folders" class="btn btn-primary">Aplicar Seleção</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 3: Atividade -->
+      <section id="view-activity" class="view-panel hidden" aria-labelledby="nav-activity">
         <article class="card">
           <div class="card-header">
             <div>
               <h2>Atividade e Auditoria</h2>
-              <p class="muted">Histórico completo de sincronizações, movimentações e eventos registrados localmente.</p>
+              <p class="muted">Histórico completo de sincronizações, movimentações e eventos locais.</p>
             </div>
             <button type="button" id="btn-refresh-activity" class="btn btn-secondary">Atualizar</button>
           </div>
@@ -171,15 +302,18 @@
               </select>
             </div>
 
+            <div id="activity-filter-account-group" class="form-group hidden">
+              <label for="activity-filter-account" class="field-label">Conta</label>
+              <select id="activity-filter-account" class="select-input">
+                <option value="">Todas as contas</option>
+              </select>
+            </div>
+
             <div class="form-group activity-filter-query-group">
               <label for="activity-filter-query" class="field-label">Busca</label>
               <input type="search" id="activity-filter-query" class="text-input" placeholder="Filtrar por arquivo, pasta ou detalhe…" autocomplete="off">
             </div>
           </div>
-
-          <p id="audit-path-hint" class="audit-path-hint hidden">
-            Arquivo de auditoria: <code id="audit-log-path"></code>
-          </p>
 
           <div class="table-wrap">
             <table class="activity-table">
@@ -203,39 +337,27 @@
             <span id="audit-activity-count" class="muted"></span>
             <button type="button" id="btn-activity-more" class="btn btn-secondary hidden">Carregar mais</button>
           </div>
+
+          <details id="audit-tech-details" class="tech-details">
+            <summary>Detalhes técnicos</summary>
+            <p class="audit-path-hint">
+              Arquivo de auditoria: <code id="audit-log-path">—</code>
+            </p>
+          </details>
         </article>
       </section>
 
-      <!-- Aba 3: Contas e Pasta Local -->
-      <section id="panel-account" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-account">
-        <article id="card-client-config" class="card">
+      <!-- View 4: Configurações -->
+      <section id="view-settings" class="view-panel hidden" aria-labelledby="nav-settings">
+        <article class="card">
           <div class="card-header">
             <div>
-              <h2>1. Configuração do Client Driveway (<code>credentials.json</code>)</h2>
-              <p class="muted">Importe as credenciais OAuth do Google Cloud para autorizar o aplicativo.</p>
-            </div>
-            <span id="credentials-status-badge" class="badge badge-paused">Não configurado</span>
-          </div>
-
-          <div class="form-group">
-            <label for="credentials-file" class="field-label">Arquivo de credenciais OAuth (<code>credentials.json</code>)</label>
-            <div class="inline-controls">
-              <input type="file" id="credentials-file" class="file-input" accept=".json,application/json">
-              <button type="button" id="btn-upload-creds" class="btn btn-secondary">Importar credentials.json</button>
-            </div>
-            <p class="field-hint" id="credentials-path-hint">Nenhum arquivo de credenciais importado.</p>
-          </div>
-        </article>
-
-        <article id="card-google-accounts" class="card">
-          <div class="card-header">
-            <div>
-              <h2>2. Contas Google</h2>
+              <h2>Contas Google</h2>
               <p class="muted">Conecte uma ou mais contas Google para sincronizar seus arquivos do Drive.</p>
             </div>
           </div>
 
-          <div id="accounts-list" class="accounts-list">
+          <div id="settings-accounts-list" class="accounts-list">
             <div class="account-box">
               <span class="muted">Nenhuma conta conectada.</span>
             </div>
@@ -251,10 +373,10 @@
           </div>
         </article>
 
-        <article id="card-local-root" class="card">
+        <article class="card">
           <div class="card-header">
             <div>
-              <h2>3. Pasta Local de Sincronização</h2>
+              <h2>Pasta Local de Sincronização</h2>
               <p class="muted">Escolha a pasta no seu computador onde os arquivos do Drive serão mantidos.</p>
             </div>
           </div>
@@ -264,77 +386,11 @@
             <div class="inline-controls">
               <input type="text" id="local-root-input" class="text-input mono" placeholder="~/Driveway" autocomplete="off">
               <button type="button" id="btn-browse-local" class="btn btn-secondary">Escolher Pasta…</button>
-              <button type="button" id="btn-save-local-root" class="btn btn-primary">Salvar Pasta Local</button>
             </div>
             <p class="field-hint">Os arquivos são organizados automaticamente por conta em <code>&lt;pasta&gt;/&lt;email&gt;/Drive</code> e <code>&lt;pasta&gt;/&lt;email&gt;/Shared</code>.</p>
           </div>
         </article>
-      </section>
 
-      <!-- Aba 4: Pastas (Sync Seletivo) -->
-      <section id="panel-folders" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-folders">
-        <article class="card">
-          <div class="card-header">
-            <div>
-              <h2>Sincronização Seletiva de Pastas</h2>
-              <p class="muted" id="folders-account-subtitle">Selecione uma conta no topo para configurar as pastas sincronizadas.</p>
-            </div>
-            <div class="btn-row">
-              <button type="button" id="btn-reload-folders" class="btn btn-secondary">Recarregar Lista</button>
-              <button type="button" id="btn-apply-folders" class="btn btn-primary">Aplicar Seleção</button>
-            </div>
-          </div>
-
-          <div id="folders-account-required-note" class="alert alert-info hidden" role="note">
-            Selecione uma conta específica no seletor do topo da página para carregar e configurar as pastas sincronizadas.
-          </div>
-
-          <div id="selection-summary" class="selection-summary">
-            <span id="selection-summary-text">Nenhuma pasta selecionada</span>
-            <span id="selection-dirty-badge" class="selection-dirty-badge hidden">Alterações não aplicadas — clique em "Aplicar Seleção"</span>
-          </div>
-
-          <div class="subtab-bar" role="tablist" aria-label="Origem das pastas">
-            <button type="button" class="subtab-btn active" role="tab" id="subtab-mydrive" aria-selected="true" aria-controls="folder-panel-mydrive" data-folder-tab="mydrive">
-              Meu Drive
-            </button>
-            <button type="button" class="subtab-btn" role="tab" id="subtab-shared" aria-selected="false" aria-controls="folder-panel-shared" data-folder-tab="shared">
-              Compartilhados comigo
-            </button>
-          </div>
-
-          <div id="folder-panel-mydrive" class="folder-subpanel" role="tabpanel" aria-labelledby="subtab-mydrive">
-            <div class="folder-root-controls">
-              <label class="switch-row" for="sync-root-files-toggle">
-                <input type="checkbox" id="sync-root-files-toggle" class="checkbox-input">
-                <span>Sincronizar arquivos na raiz do Meu Drive (sem subpastas)</span>
-              </label>
-
-              <label class="switch-row" for="sync-all-toggle">
-                <input type="checkbox" id="sync-all-toggle" class="checkbox-input">
-                <span>Sincronizar todo o Meu Drive (incluir todas as subpastas)</span>
-              </label>
-            </div>
-
-            <div id="sync-all-note" class="alert alert-info hidden">
-              Todo o conteúdo de <strong>Meu Drive</strong> (arquivos na raiz e todas as subpastas) será sincronizado automaticamente. Você ainda pode marcar pastas na sub-aba <strong>Compartilhados comigo</strong>.
-            </div>
-
-            <div id="mydrive-tree" class="folder-tree">
-              <p class="muted">Clique em "Recarregar Lista" ou abra esta aba após conectar sua conta.</p>
-            </div>
-          </div>
-
-          <div id="folder-panel-shared" class="folder-subpanel hidden" role="tabpanel" aria-labelledby="subtab-shared">
-            <div id="shared-tree" class="folder-tree">
-              <p class="muted">Nenhuma pasta compartilhada carregada.</p>
-            </div>
-          </div>
-        </article>
-      </section>
-
-      <!-- Aba 5: Preferências -->
-      <section id="panel-prefs" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-prefs">
         <article class="card">
           <div class="card-header">
             <div>
@@ -343,7 +399,7 @@
             </div>
           </div>
 
-          <form id="prefs-form" class="prefs-form">
+          <div class="prefs-form">
             <div class="form-group">
               <label for="pref-workspace-mode" class="field-label">Arquivos Google Workspace (Docs, Planilhas, Apresentações)</label>
               <select id="pref-workspace-mode" class="select-input">
@@ -381,34 +437,59 @@
 
             <div class="form-group">
               <label for="pref-ignore-patterns" class="field-label">Padrões extras para ignorar (um por linha)</label>
-              <textarea id="pref-ignore-patterns" class="textarea-input mono" rows="5" placeholder="*.tmp&#10;node_modules/&#10;.DS_Store"></textarea>
+              <textarea id="pref-ignore-patterns" class="textarea-input mono" rows="4" placeholder="*.tmp&#10;node_modules/&#10;.DS_Store"></textarea>
               <p class="field-hint">Arquivos ou pastas que coincidam com esses padrões (ou com as regras do arquivo <code>.drivewayignore</code> na pasta local) não serão sincronizados.</p>
             </div>
+          </div>
+        </article>
 
+        <article class="card">
+          <div class="card-header">
+            <div>
+              <h2>Sistema e Notificações</h2>
+              <p class="muted">Estas opções são aplicadas imediatamente.</p>
+            </div>
+          </div>
+
+          <div class="prefs-form">
             <label class="switch-row" for="pref-desktop-notify">
               <input type="checkbox" id="pref-desktop-notify" class="checkbox-input">
               <span>Exibir notificações na área de trabalho</span>
             </label>
 
-            <div class="btn-row">
-              <button type="submit" id="btn-save-prefs" class="btn btn-primary">Salvar Preferências</button>
-            </div>
-          </form>
+            <label class="switch-row" for="autostart-toggle">
+              <input type="checkbox" id="autostart-toggle" class="checkbox-input">
+              <span>Iniciar automaticamente com o sistema</span>
+            </label>
+          </div>
         </article>
 
-        <article id="card-autostart" class="card">
-          <div class="card-header">
-            <div>
-              <h2>Inicialização do Sistema</h2>
-              <p class="muted">Configure o início automático ao fazer login na sessão gráfica.</p>
+        <details id="settings-advanced-details" class="card details-card">
+          <summary class="details-summary">
+            <span>Avançado — Configuração do Client Driveway (<code>credentials.json</code>)</span>
+            <span id="credentials-status-badge" class="badge badge-paused">Não configurado</span>
+          </summary>
+
+          <div class="details-body">
+            <p class="muted">Importe as credenciais OAuth do Google Cloud para autorizar o aplicativo.</p>
+            <div class="form-group">
+              <label for="credentials-file" class="field-label">Arquivo de credenciais OAuth (<code>credentials.json</code>)</label>
+              <div class="inline-controls">
+                <input type="file" id="credentials-file" class="file-input" accept=".json,application/json">
+                <button type="button" id="btn-upload-creds" class="btn btn-secondary">Importar credentials.json</button>
+              </div>
+              <p class="field-hint" id="credentials-path-hint">Nenhum arquivo de credenciais importado.</p>
             </div>
           </div>
+        </details>
 
-          <label class="switch-row" for="autostart-toggle">
-            <input type="checkbox" id="autostart-toggle" class="checkbox-input">
-            <span>Iniciar automaticamente com o sistema</span>
-          </label>
-        </article>
+        <div id="settings-dirty-bar" class="dirty-bar hidden" role="region" aria-label="Alterações pendentes de configurações">
+          <span class="dirty-bar-text">Você tem alterações não salvas</span>
+          <div class="btn-row">
+            <button type="button" id="btn-discard-settings" class="btn btn-secondary">Descartar</button>
+            <button type="button" id="btn-save-settings" class="btn btn-primary">Salvar Preferências</button>
+          </div>
+        </div>
       </section>
     </main>
   </div>
@@ -422,7 +503,7 @@
       </div>
       <div class="picker-toolbar">
         <button type="button" id="btn-picker-up" class="btn btn-secondary">Subir nível</button>
-        <code id="picker-current-path" class="picker-path">~</code>
+        <nav id="picker-breadcrumbs" class="picker-breadcrumbs" aria-label="Caminho atual"></nav>
       </div>
       <div id="picker-list" class="picker-list" role="listbox" aria-label="Subpastas disponíveis"></div>
       <div class="modal-footer">

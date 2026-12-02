@@ -41,6 +41,10 @@ type Options struct {
 	ExecPath                  string
 	DriveBaseURL              string
 	DriveUploadURL            string
+	WebUIAddr                 string
+	WebUIToken                string
+	OAuthCallbackAddr         string
+	OAuthRedirectHost         string
 	HTTPClient                *http.Client
 	TrashDataHome             string
 	Debounce                  time.Duration
@@ -176,7 +180,10 @@ func New(opts Options) (*Daemon, error) {
 
 	d.ipcSrv = ipc.NewServer(paths.SocketFile, d, hub)
 
-	webSrv, err := webui.NewServer(d, hub)
+	webSrv, err := webui.NewServerWithOptions(d, hub, webui.Options{
+		ListenAddr:   opts.WebUIAddr,
+		SessionToken: opts.WebUIToken,
+	})
 	if err != nil {
 		_ = d.closeStore()
 		return nil, fmt.Errorf("daemon: criar servidor web ui: %w", err)
@@ -604,7 +611,7 @@ func (d *Daemon) StartAuth(_ context.Context) (string, error) {
 	creds := d.creds
 	d.mu.RUnlock()
 
-	tempAuthMgr := auth.NewManager(creds, "", d.opts.HTTPClient)
+	tempAuthMgr := d.newAuthManager(creds, "")
 	authURL, waitFn, err := tempAuthMgr.StartAuthFlow(authCtx)
 	if err != nil {
 		authCancel()
@@ -663,7 +670,7 @@ func (d *Daemon) completeAuthFlow(ctx context.Context, tempAuthMgr *auth.Manager
 	existingRT, exists := d.accounts[accountID]
 	d.mu.Unlock()
 
-	newAuthMgr := auth.NewManager(creds, tokenPath, d.opts.HTTPClient)
+	newAuthMgr := d.newAuthManager(creds, tokenPath)
 	driveClient := d.newDriveClient(newAuthMgr)
 
 	if exists {
@@ -1147,7 +1154,7 @@ func (d *Daemon) initAccountRuntime(acctCfg model.AccountConfig, creds *auth.Cre
 		_ = st.Close()
 		return nil, fmt.Errorf("criar diretório de token da conta %s: %w", id, err)
 	}
-	authMgr := auth.NewManager(creds, tokenPath, d.opts.HTTPClient)
+	authMgr := d.newAuthManager(creds, tokenPath)
 
 	d.mu.RLock()
 	baseCfg := cloneConfig(d.cfg)
@@ -1230,7 +1237,7 @@ func (d *Daemon) attachExistingAuth(ctx context.Context) {
 }
 
 func (d *Daemon) migrateLegacyAccount(ctx context.Context, creds *auth.Credentials, hasCreds bool) {
-	legacyAuthMgr := auth.NewManager(creds, d.paths.TokenFile, d.opts.HTTPClient)
+	legacyAuthMgr := d.newAuthManager(creds, d.paths.TokenFile)
 	if !legacyAuthMgr.HasToken() {
 		return
 	}
@@ -1410,6 +1417,14 @@ func (d *Daemon) attachAccountRuntimeAuth(ctx context.Context, rt *accountRuntim
 		_ = config.Save(d.paths.ConfigFile, cfgCopy)
 	}
 	rt.engine.SetDriveClient(client, email)
+}
+
+func (d *Daemon) newAuthManager(creds *auth.Credentials, tokenPath string) *auth.Manager {
+	mgr := auth.NewManager(creds, tokenPath, d.opts.HTTPClient)
+	if d.opts.OAuthCallbackAddr != "" || d.opts.OAuthRedirectHost != "" {
+		mgr.SetCallbackConfig(d.opts.OAuthCallbackAddr, d.opts.OAuthRedirectHost)
+	}
+	return mgr
 }
 
 func (d *Daemon) newDriveClient(tp drive.TokenProvider) *drive.HTTPClient {

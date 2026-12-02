@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -28,16 +29,23 @@ const (
 	shutdownTimeout   = 5 * time.Second
 )
 
-//go:embed static/*
+//go:embed all:static
 var staticFS embed.FS
+
+// Options configures the local Web UI server.
+type Options struct {
+	ListenAddr   string // defaults to "127.0.0.1:0"
+	SessionToken string // if empty, generates random 32-byte hex token
+}
 
 // Server serves the local-only authenticated Web UI and proxies IPC routes under /api/v1/.
 type Server struct {
-	ctrl    ipc.Controller
-	hub     *ipc.Broadcaster
-	ipcSrv  *ipc.Server
-	token   string
-	handler http.Handler
+	ctrl       ipc.Controller
+	hub        *ipc.Broadcaster
+	ipcSrv     *ipc.Server
+	listenAddr string
+	token      string
+	handler    http.Handler
 
 	// OpenFolderFn opens the local sync directory in the desktop file manager.
 	// Defaults to launching xdg-open; tests may override this before handling requests.
@@ -57,6 +65,11 @@ type Server struct {
 
 // NewServer creates a new Web UI Server backed by ctrl and hub with a random 32-byte hex session token.
 func NewServer(ctrl ipc.Controller, hub *ipc.Broadcaster) (*Server, error) {
+	return NewServerWithOptions(ctrl, hub, Options{})
+}
+
+// NewServerWithOptions creates a new Web UI Server configured with opts.
+func NewServerWithOptions(ctrl ipc.Controller, hub *ipc.Broadcaster, opts Options) (*Server, error) {
 	if ctrl == nil {
 		return nil, errors.New("webui: nil controller")
 	}
@@ -64,15 +77,25 @@ func NewServer(ctrl ipc.Controller, hub *ipc.Broadcaster) (*Server, error) {
 		hub = ipc.NewBroadcaster()
 	}
 
-	token, err := generateSessionToken()
-	if err != nil {
-		return nil, fmt.Errorf("webui: generate session token: %w", err)
+	listenAddr := strings.TrimSpace(opts.ListenAddr)
+	if listenAddr == "" {
+		listenAddr = "127.0.0.1:0"
+	}
+
+	token := strings.TrimSpace(opts.SessionToken)
+	if token == "" {
+		var err error
+		token, err = generateSessionToken()
+		if err != nil {
+			return nil, fmt.Errorf("webui: generate session token: %w", err)
+		}
 	}
 
 	s := &Server{
 		ctrl:         ctrl,
 		hub:          hub,
 		ipcSrv:       ipc.NewServer("", ctrl, hub),
+		listenAddr:   listenAddr,
 		token:        token,
 		OpenFolderFn: defaultOpenFolder,
 		closeCh:      make(chan struct{}),
@@ -81,8 +104,8 @@ func NewServer(ctrl ipc.Controller, hub *ipc.Broadcaster) (*Server, error) {
 	return s, nil
 }
 
-// Start listens strictly on 127.0.0.1:0, begins serving HTTP requests in the background,
-// and returns the authenticated URL (http://127.0.0.1:<port>/auth?token=<token>).
+// Start binds the configured TCP address (defaulting to 127.0.0.1:0), begins serving HTTP
+// requests in the background, and returns the authenticated entry URL.
 // Canceling ctx triggers a graceful shutdown.
 func (s *Server) Start(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
@@ -99,15 +122,23 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 		return "", errors.New("webui: server already started")
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	listenAddr := s.listenAddr
+	if listenAddr == "" {
+		listenAddr = "127.0.0.1:0"
+	}
+	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		s.mu.Unlock()
-		return "", fmt.Errorf("webui: listen 127.0.0.1:0: %w", err)
+		return "", fmt.Errorf("webui: listen %s: %w", listenAddr, err)
 	}
 
 	addr := ln.Addr().String()
-	_, port, _ := net.SplitHostPort(addr)
-	baseURL := "http://" + addr
+	host, port, splitErr := net.SplitHostPort(addr)
+	advertiseHost := host
+	if splitErr != nil || advertiseHost == "" || advertiseHost == "0.0.0.0" || advertiseHost == "::" {
+		advertiseHost = "127.0.0.1"
+	}
+	baseURL := "http://" + net.JoinHostPort(advertiseHost, port)
 	authURL := baseURL + "/auth?token=" + s.token
 
 	httpSrv := &http.Server{
@@ -211,7 +242,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /auth", s.handleAuth)
 	mux.HandleFunc("GET /{$}", s.handleIndex)
 	mux.HandleFunc("GET /styles.css", s.handleStaticAsset("static/styles.css", "text/css; charset=utf-8"))
-	mux.HandleFunc("GET /app.js", s.handleStaticAsset("static/app.js", "application/javascript; charset=utf-8"))
+	mux.HandleFunc("GET /js/{path...}", s.handleStaticJS)
 
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("GET /api/local-dirs", s.handleBrowseLocalDirs)
@@ -220,7 +251,13 @@ func (s *Server) buildHandler() http.Handler {
 
 	mux.Handle("/api/", s.requireAPIAuth(apiMux))
 
-	return withSecurityHeaders(mux)
+	return withSecurityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/js/") && (strings.Contains(r.URL.Path, "..") || strings.Contains(r.URL.RawPath, "..")) {
+			http.NotFound(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
 }
 
 func withSecurityHeaders(next http.Handler) http.Handler {
@@ -279,6 +316,31 @@ func (s *Server) handleStaticAsset(assetPath, contentType string) http.HandlerFu
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(data)
 	}
+}
+
+func (s *Server) handleStaticJS(w http.ResponseWriter, r *http.Request) {
+	subPath := r.PathValue("path")
+	if subPath == "" || strings.Contains(subPath, "..") || strings.Contains(subPath, "\\") || strings.Contains(r.URL.Path, "..") {
+		http.NotFound(w, r)
+		return
+	}
+
+	cleaned := path.Clean("static/js/" + subPath)
+	if !strings.HasPrefix(cleaned, "static/js/") {
+		http.NotFound(w, r)
+		return
+	}
+
+	data, err := staticFS.ReadFile(cleaned)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func (s *Server) requireAPIAuth(next http.Handler) http.Handler {

@@ -2,15 +2,20 @@ package fakedrive
 
 import (
 	"crypto/md5"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"io"
 	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +29,14 @@ const (
 	defaultEmail     = "esposa@example.com"
 	defaultPageSize  = 100
 )
+
+// Options configures a fake Drive handler or server.
+type Options struct {
+	DataDir          string // empty = in-memory only; non-empty = SQLite + blobs on disk
+	PublicURL        string // optional base URL for resumable upload Location header (fallback: request scheme+Host or httpServer.URL)
+	DefaultAccount   string // default "esposa@example.com" when empty
+	AutoApproveOAuth bool   // if true, GET /oauth/authorize immediately redirects with code
+}
 
 // StoredFile represents a file, folder, shortcut, or Google Workspace document stored in the fake Drive server.
 type StoredFile struct {
@@ -63,32 +76,29 @@ type uploadSession struct {
 	removeParents string
 }
 
-// Server is a thread-safe, in-memory Google Drive API v3 and OAuth2 mock server.
-type Server struct {
-	mu             sync.RWMutex
-	httpServer     *httptest.Server
-	accountEmail   string
-	requiredBearer string
-	files          map[string]*StoredFile
-	fileOrder      []string
-	changes        []changeRecord
-	sessions       map[string]*uploadSession
-	patchCounts    map[string]int
-	nextID         int64
-	nextSession    int64
-	nextTokenSeq   int64
+type authCodeEntry struct {
+	account string
 }
 
-// NewServer creates and starts a new in-memory fake Google Drive API v3 server.
-func NewServer() *Server {
-	now := time.Now().UTC().Truncate(time.Millisecond)
-	s := &Server{
-		accountEmail: defaultEmail,
-		files:        make(map[string]*StoredFile),
-		sessions:     make(map[string]*uploadSession),
-		patchCounts:  make(map[string]int),
-	}
+type accountState struct {
+	email       string
+	files       map[string]*StoredFile
+	fileOrder   []string
+	changes     []changeRecord
+	sessions    map[string]*uploadSession
+	patchCounts map[string]int
+	nextID      int64
+	nextSession int64
+}
 
+func newAccountState(email string) (*accountState, *StoredFile) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	acc := &accountState{
+		email:       normalizeEmail(email),
+		files:       make(map[string]*StoredFile),
+		sessions:    make(map[string]*uploadSession),
+		patchCounts: make(map[string]int),
+	}
 	root := &StoredFile{
 		ID:           "root",
 		Name:         "Meu Drive",
@@ -97,28 +107,226 @@ func NewServer() *Server {
 		Version:      1,
 		WebViewLink:  "https://drive.google.com/drive/my-drive",
 	}
-	s.files[root.ID] = root
-	s.fileOrder = append(s.fileOrder, root.ID)
+	acc.files[root.ID] = root
+	acc.fileOrder = append(acc.fileOrder, root.ID)
+	return acc, root
+}
 
-	s.httpServer = httptest.NewServer(http.HandlerFunc(s.serveHTTP))
+// Server is a thread-safe Google Drive API v3 and OAuth2 mock server.
+type Server struct {
+	mu               sync.RWMutex
+	httpServer       *httptest.Server
+	publicURL        string
+	defaultAccount   string
+	autoApproveOAuth bool
+	requiredBearer   string
+	accounts         map[string]*accountState
+	accessTokens     map[string]string
+	refreshTokens    map[string]string
+	authCodes        map[string]authCodeEntry
+	faults           []*faultRule
+	storage          *diskStorage
+	nextTokenSeq     int64
+}
+
+// NewHandler creates a fake Google Drive API v3 handler without starting an httptest.Server.
+func NewHandler(opts Options) (*Server, error) {
+	defEmail := normalizeEmail(opts.DefaultAccount)
+	if defEmail == "" {
+		defEmail = defaultEmail
+	}
+
+	s := &Server{
+		publicURL:        strings.TrimRight(strings.TrimSpace(opts.PublicURL), "/"),
+		defaultAccount:   defEmail,
+		autoApproveOAuth: opts.AutoApproveOAuth,
+		accounts:         make(map[string]*accountState),
+		accessTokens:     make(map[string]string),
+		refreshTokens:    make(map[string]string),
+		authCodes:        make(map[string]authCodeEntry),
+	}
+
+	if opts.DataDir != "" {
+		st, err := newDiskStorage(opts.DataDir)
+		if err != nil {
+			return nil, err
+		}
+		loaded, err := st.loadAll()
+		if err != nil {
+			_ = st.close()
+			return nil, err
+		}
+		s.storage = st
+		s.accounts = loaded.accounts
+		s.accessTokens = loaded.accessTokens
+		s.refreshTokens = loaded.refreshTokens
+
+		// Ensure every loaded account has a root folder.
+		for _, acc := range s.accounts {
+			if _, ok := acc.files["root"]; !ok {
+				_, root := newAccountState(acc.email)
+				acc.files["root"] = root
+				acc.fileOrder = append([]string{"root"}, acc.fileOrder...)
+				if err := s.storage.saveFileAndChange(acc, root, 0, nil); err != nil {
+					_ = st.close()
+					return nil, err
+				}
+			}
+		}
+	}
+
+	if _, ok := s.accounts[s.defaultAccount]; !ok {
+		acc, root := newAccountState(s.defaultAccount)
+		s.accounts[s.defaultAccount] = acc
+		if s.storage != nil {
+			if err := s.storage.saveFileAndChange(acc, root, 0, nil); err != nil {
+				_ = s.storage.close()
+				return nil, err
+			}
+		}
+	}
+
+	return s, nil
+}
+
+// NewServer creates and starts a new in-memory fake Google Drive API v3 server.
+func NewServer() *Server {
+	s, err := NewHandler(Options{})
+	if err != nil {
+		panic(fmt.Sprintf("fakedrive: NewHandler: %v", err))
+	}
+	s.httpServer = httptest.NewServer(s.Handler())
 	return s
 }
 
-// Close shuts down the underlying httptest.Server.
+// Close shuts down the underlying httptest.Server (if started) and closes SQLite storage (if enabled).
 func (s *Server) Close() {
-	s.httpServer.Close()
+	if s.httpServer != nil {
+		s.httpServer.Close()
+	}
+	s.mu.Lock()
+	st := s.storage
+	s.storage = nil
+	s.mu.Unlock()
+	if st != nil {
+		_ = st.close()
+	}
 }
 
-// URL returns the base URL of the mock server (e.g. "http://127.0.0.1:12345").
+// URL returns the base URL of the mock server (e.g. "http://127.0.0.1:12345"), or PublicURL if headless.
 func (s *Server) URL() string {
-	return s.httpServer.URL
+	if s.httpServer != nil {
+		return s.httpServer.URL
+	}
+	return s.publicURL
 }
 
-// SetAccountEmail sets the email returned by GET /drive/v3/about.
+// ServeHTTP implements http.Handler.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.serveHTTP(w, r)
+}
+
+// Handler returns the Server as an http.Handler.
+func (s *Server) Handler() http.Handler {
+	return s
+}
+
+func (s *Server) baseURLForRequest(r *http.Request) string {
+	if s.publicURL != "" {
+		return s.publicURL
+	}
+	if r != nil && r.Host != "" {
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		return scheme + "://" + r.Host
+	}
+	if s.httpServer != nil {
+		return s.httpServer.URL
+	}
+	return ""
+}
+
+// SetAccountEmail sets the email of the default account returned by GET /drive/v3/about.
 func (s *Server) SetAccountEmail(email string) {
+	norm := normalizeEmail(email)
+	if norm == "" {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.accountEmail = email
+
+	oldEmail := s.defaultAccount
+	if norm == oldEmail {
+		return
+	}
+
+	if existing, ok := s.accounts[norm]; ok {
+		existing.email = norm
+		s.defaultAccount = norm
+		return
+	}
+
+	acc, ok := s.accounts[oldEmail]
+	if !ok {
+		acc, _ = newAccountState(norm)
+		s.accounts[norm] = acc
+		s.defaultAccount = norm
+		if s.storage != nil {
+			_ = s.storage.saveFileAndChange(acc, acc.files["root"], 0, nil)
+		}
+		return
+	}
+
+	delete(s.accounts, oldEmail)
+	acc.email = norm
+	s.accounts[norm] = acc
+	s.defaultAccount = norm
+
+	for tok, em := range s.accessTokens {
+		if em == oldEmail {
+			s.accessTokens[tok] = norm
+		}
+	}
+	for tok, em := range s.refreshTokens {
+		if em == oldEmail {
+			s.refreshTokens[tok] = norm
+		}
+	}
+	for code, entry := range s.authCodes {
+		if entry.account == oldEmail {
+			entry.account = norm
+			s.authCodes[code] = entry
+		}
+	}
+	if s.storage != nil {
+		_ = s.storage.renameAccount(oldEmail, norm)
+	}
+}
+
+// EnsureAccount ensures an account exists (with a root folder) and optionally registers access/refresh tokens.
+func (s *Server) EnsureAccount(email, accessToken, refreshToken string) {
+	norm := normalizeEmail(email)
+	if norm == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.ensureAccountLocked(norm)
+	if accessToken != "" {
+		s.accessTokens[accessToken] = norm
+		if s.storage != nil {
+			_ = s.storage.saveToken(accessToken, "access", norm)
+		}
+	}
+	if refreshToken != "" {
+		s.refreshTokens[refreshToken] = norm
+		if s.storage != nil {
+			_ = s.storage.saveToken(refreshToken, "refresh", norm)
+		}
+	}
 }
 
 // SetRequiredBearer configures optional Bearer token enforcement for all Drive/upload endpoints.
@@ -129,16 +337,17 @@ func (s *Server) SetRequiredBearer(token string) {
 	s.requiredBearer = token
 }
 
-// AddFolder seeds a folder under parentID (or without parents if parentID is empty).
+// AddFolder seeds a folder under parentID (or without parents if parentID is empty) in the default account.
 func (s *Server) AddFolder(name, parentID string) *StoredFile {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	acc := s.defaultAccountStateLocked()
 	var parents []string
 	if parentID != "" {
 		parents = []string{parentID}
 	}
-	f := s.createFileLocked(&StoredFile{
+	f := s.createFileLocked(acc, &StoredFile{
 		Name:     name,
 		MimeType: mimeFolder,
 		Parents:  parents,
@@ -146,12 +355,13 @@ func (s *Server) AddFolder(name, parentID string) *StoredFile {
 	return cloneFile(f)
 }
 
-// AddSharedFolder seeds a shared folder (Shared=true, no My Drive parent).
+// AddSharedFolder seeds a shared folder (Shared=true, no My Drive parent) in the default account.
 func (s *Server) AddSharedFolder(name string) *StoredFile {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	f := s.createFileLocked(&StoredFile{
+	acc := s.defaultAccountStateLocked()
+	f := s.createFileLocked(acc, &StoredFile{
 		Name:     name,
 		MimeType: mimeFolder,
 		Shared:   true,
@@ -159,16 +369,17 @@ func (s *Server) AddSharedFolder(name string) *StoredFile {
 	return cloneFile(f)
 }
 
-// AddShortcut seeds a Google Drive shortcut pointing to targetID.
+// AddShortcut seeds a Google Drive shortcut pointing to targetID in the default account.
 func (s *Server) AddShortcut(name, parentID, targetID, targetMime string) *StoredFile {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	acc := s.defaultAccountStateLocked()
 	var parents []string
 	if parentID != "" {
 		parents = []string{parentID}
 	}
-	f := s.createFileLocked(&StoredFile{
+	f := s.createFileLocked(acc, &StoredFile{
 		Name:               name,
 		MimeType:           mimeShortcut,
 		Parents:            parents,
@@ -178,11 +389,12 @@ func (s *Server) AddShortcut(name, parentID, targetID, targetMime string) *Store
 	return cloneFile(f)
 }
 
-// AddFile seeds a binary/regular file under parentID.
+// AddFile seeds a binary/regular file under parentID in the default account.
 func (s *Server) AddFile(name, parentID, mimeType string, content []byte) *StoredFile {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	acc := s.defaultAccountStateLocked()
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
 	}
@@ -191,7 +403,7 @@ func (s *Server) AddFile(name, parentID, mimeType string, content []byte) *Store
 		parents = []string{parentID}
 	}
 	data := cloneBytes(content)
-	f := s.createFileLocked(&StoredFile{
+	f := s.createFileLocked(acc, &StoredFile{
 		Name:     name,
 		MimeType: mimeType,
 		Parents:  parents,
@@ -200,16 +412,17 @@ func (s *Server) AddFile(name, parentID, mimeType string, content []byte) *Store
 	return cloneFile(f)
 }
 
-// AddWorkspaceFile seeds a native Google Workspace file with pre-populated export formats.
+// AddWorkspaceFile seeds a native Google Workspace file with pre-populated export formats in the default account.
 func (s *Server) AddWorkspaceFile(name, parentID, workspaceMime string, exports map[string][]byte) *StoredFile {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	acc := s.defaultAccountStateLocked()
 	var parents []string
 	if parentID != "" {
 		parents = []string{parentID}
 	}
-	f := s.createFileLocked(&StoredFile{
+	f := s.createFileLocked(acc, &StoredFile{
 		Name:     name,
 		MimeType: workspaceMime,
 		Parents:  parents,
@@ -218,12 +431,13 @@ func (s *Server) AddWorkspaceFile(name, parentID, workspaceMime string, exports 
 	return cloneFile(f)
 }
 
-// UpdateFileRemote simulates a remote binary content edit on an existing file.
+// UpdateFileRemote simulates a remote binary content edit on an existing file in the default account.
 func (s *Server) UpdateFileRemote(id string, content []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	f, ok := s.files[id]
+	acc := s.defaultAccountStateLocked()
+	f, ok := acc.files[id]
 	if !ok {
 		return
 	}
@@ -235,15 +449,19 @@ func (s *Server) UpdateFileRemote(id string, content []byte) {
 	}
 	f.Version++
 	f.ModifiedTime = nextModTime(f.ModifiedTime)
-	s.recordChangeLocked(f.ID, f.ModifiedTime, false)
+	chg := s.recordChangeLocked(acc, f.ID, f.ModifiedTime, false)
+	if s.storage != nil {
+		_ = s.storage.saveFileAndChange(acc, f, acc.nextID, &chg)
+	}
 }
 
-// UpdateWorkspaceRemote simulates a remote edit on a Google Workspace document for exportMime.
+// UpdateWorkspaceRemote simulates a remote edit on a Google Workspace document for exportMime in the default account.
 func (s *Server) UpdateWorkspaceRemote(id string, exportMime string, content []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	f, ok := s.files[id]
+	acc := s.defaultAccountStateLocked()
+	f, ok := acc.files[id]
 	if !ok {
 		return
 	}
@@ -255,63 +473,110 @@ func (s *Server) UpdateWorkspaceRemote(id string, exportMime string, content []b
 	f.Content = cloneBytes(data)
 	f.Version++
 	f.ModifiedTime = nextModTime(f.ModifiedTime)
-	s.recordChangeLocked(f.ID, f.ModifiedTime, false)
+	chg := s.recordChangeLocked(acc, f.ID, f.ModifiedTime, false)
+	if s.storage != nil {
+		_ = s.storage.saveFileAndChange(acc, f, acc.nextID, &chg)
+	}
 }
 
-// TrashFileRemote marks a file as trashed and records a remote change.
+// TrashFileRemote marks a file as trashed and records a remote change in the default account.
 func (s *Server) TrashFileRemote(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	f, ok := s.files[id]
+	acc := s.defaultAccountStateLocked()
+	f, ok := acc.files[id]
 	if !ok {
 		return
 	}
 	f.Trashed = true
 	f.Version++
 	f.ModifiedTime = nextModTime(f.ModifiedTime)
-	s.recordChangeLocked(f.ID, f.ModifiedTime, false)
+	chg := s.recordChangeLocked(acc, f.ID, f.ModifiedTime, false)
+	if s.storage != nil {
+		_ = s.storage.saveFileAndChange(acc, f, acc.nextID, &chg)
+	}
 }
 
-// GetStoredFile returns a deep copy of the stored file with the given ID.
+// GetStoredFile returns a deep copy of the stored file with the given ID in the default account.
 func (s *Server) GetStoredFile(id string) (*StoredFile, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	f, ok := s.files[id]
+	acc := s.accounts[s.defaultAccount]
+	if acc == nil {
+		return nil, false
+	}
+	f, ok := acc.files[id]
 	if !ok {
 		return nil, false
 	}
 	return cloneFile(f), true
 }
 
-// ListAllStoredFiles returns deep copies of all stored files in deterministic creation order.
+// ListAllStoredFiles returns deep copies of all stored files in deterministic creation order in the default account.
 func (s *Server) ListAllStoredFiles() []*StoredFile {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	out := make([]*StoredFile, 0, len(s.fileOrder))
-	for _, id := range s.fileOrder {
-		if f, ok := s.files[id]; ok {
+	acc := s.accounts[s.defaultAccount]
+	if acc == nil {
+		return nil
+	}
+	out := make([]*StoredFile, 0, len(acc.fileOrder))
+	for _, id := range acc.fileOrder {
+		if f, ok := acc.files[id]; ok {
 			out = append(out, cloneFile(f))
 		}
 	}
 	return out
 }
 
-// PatchCount returns the number of HTTP PATCH/update operations committed against file id.
+// PatchCount returns the number of HTTP PATCH/update operations committed against file id in the default account.
 func (s *Server) PatchCount(id string) int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.patchCounts[id]
+	acc := s.accounts[s.defaultAccount]
+	if acc == nil {
+		return 0
+	}
+	return acc.patchCounts[id]
 }
 
 // --- Internal state helpers (caller must hold s.mu.Lock) ---
 
-func (s *Server) createFileLocked(f *StoredFile) *StoredFile {
-	s.nextID++
+func (s *Server) defaultAccountStateLocked() *accountState {
+	return s.ensureAccountLocked(s.defaultAccount)
+}
+
+func (s *Server) ensureAccountLocked(email string) *accountState {
+	norm := normalizeEmail(email)
+	if norm == "" {
+		norm = s.defaultAccount
+	}
+	if acc, ok := s.accounts[norm]; ok {
+		if _, hasRoot := acc.files["root"]; !hasRoot {
+			_, root := newAccountState(norm)
+			acc.files["root"] = root
+			acc.fileOrder = append([]string{"root"}, acc.fileOrder...)
+			if s.storage != nil {
+				_ = s.storage.saveFileAndChange(acc, root, 0, nil)
+			}
+		}
+		return acc
+	}
+	acc, root := newAccountState(norm)
+	s.accounts[norm] = acc
+	if s.storage != nil {
+		_ = s.storage.saveFileAndChange(acc, root, 0, nil)
+	}
+	return acc
+}
+
+func (s *Server) createFileLocked(acc *accountState, f *StoredFile) *StoredFile {
+	acc.nextID++
 	if f.ID == "" {
-		f.ID = fmt.Sprintf("file-%d", s.nextID)
+		f.ID = fmt.Sprintf("file-%d", acc.nextID)
 	}
 	if f.ModifiedTime.IsZero() {
 		f.ModifiedTime = time.Now().UTC().Truncate(time.Millisecond)
@@ -330,18 +595,23 @@ func (s *Server) createFileLocked(f *StoredFile) *StoredFile {
 		f.Size = 0
 	}
 
-	s.files[f.ID] = f
-	s.fileOrder = append(s.fileOrder, f.ID)
-	s.recordChangeLocked(f.ID, f.ModifiedTime, false)
+	acc.files[f.ID] = f
+	acc.fileOrder = append(acc.fileOrder, f.ID)
+	chg := s.recordChangeLocked(acc, f.ID, f.ModifiedTime, false)
+	if s.storage != nil {
+		_ = s.storage.saveFileAndChange(acc, f, acc.nextID, &chg)
+	}
 	return f
 }
 
-func (s *Server) recordChangeLocked(fileID string, at time.Time, removed bool) {
-	s.changes = append(s.changes, changeRecord{
+func (s *Server) recordChangeLocked(acc *accountState, fileID string, at time.Time, removed bool) changeRecord {
+	rec := changeRecord{
 		fileID:  fileID,
 		time:    at,
 		removed: removed,
-	})
+	}
+	acc.changes = append(acc.changes, rec)
+	return rec
 }
 
 func (s *Server) applyContentUpdateLocked(f *StoredFile, data []byte, contentMime string) {
@@ -405,10 +675,41 @@ func (s *Server) applyMetadataUpdateLocked(f *StoredFile, req *fileMetadataReque
 	return nil
 }
 
+func (s *Server) nextTokenLocked(prefix string) string {
+	s.nextTokenSeq++
+	return fmt.Sprintf("%s-%d-%s", prefix, s.nextTokenSeq, randomHex(4))
+}
+
+func (s *Server) issueAccessTokenLocked(accountEmail string) string {
+	if s.requiredBearer != "" && accountEmail == s.defaultAccount {
+		return s.requiredBearer
+	}
+	tok := s.nextTokenLocked("fake-access-token")
+	s.accessTokens[tok] = accountEmail
+	if s.storage != nil {
+		_ = s.storage.saveToken(tok, "access", accountEmail)
+	}
+	return tok
+}
+
 // --- HTTP Routing & Handlers ---
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
+
+	if strings.HasPrefix(path, "/_admin/") || path == "/_admin" {
+		s.serveAdmin(w, r)
+		return
+	}
+
+	if path == "/oauth/authorize" {
+		if r.Method != http.MethodGet {
+			writeAPIError(w, http.StatusMethodNotAllowed, "methodNotAllowed", "GET required")
+			return
+		}
+		s.handleOAuthAuthorize(w, r)
+		return
+	}
 
 	if path == "/oauth/token" {
 		if r.Method != http.MethodPost {
@@ -419,8 +720,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.checkAuth(r) {
+	accountEmail, ok := s.authenticateRequest(r)
+	if !ok {
 		writeAPIError(w, http.StatusUnauthorized, "authError", "Invalid Credentials")
+		return
+	}
+
+	if s.checkAndApplyFault(w, r) {
 		return
 	}
 
@@ -430,28 +736,28 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusMethodNotAllowed, "methodNotAllowed", "GET required")
 			return
 		}
-		s.handleAbout(w, r)
+		s.handleAbout(w, r, accountEmail)
 
 	case path == "/drive/v3/changes/startPageToken":
 		if r.Method != http.MethodGet {
 			writeAPIError(w, http.StatusMethodNotAllowed, "methodNotAllowed", "GET required")
 			return
 		}
-		s.handleChangesStartPageToken(w, r)
+		s.handleChangesStartPageToken(w, r, accountEmail)
 
 	case path == "/drive/v3/changes":
 		if r.Method != http.MethodGet {
 			writeAPIError(w, http.StatusMethodNotAllowed, "methodNotAllowed", "GET required")
 			return
 		}
-		s.handleChangesList(w, r)
+		s.handleChangesList(w, r, accountEmail)
 
 	case path == "/drive/v3/files":
 		switch r.Method {
 		case http.MethodGet:
-			s.handleFilesList(w, r)
+			s.handleFilesList(w, r, accountEmail)
 		case http.MethodPost:
-			s.handleFilesCreateMetadata(w, r)
+			s.handleFilesCreateMetadata(w, r, accountEmail)
 		default:
 			writeAPIError(w, http.StatusMethodNotAllowed, "methodNotAllowed", "GET or POST required")
 		}
@@ -468,7 +774,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				writeAPIError(w, http.StatusMethodNotAllowed, "methodNotAllowed", "GET required")
 				return
 			}
-			s.handleFileExport(w, r, id)
+			s.handleFileExport(w, r, accountEmail, id)
 			return
 		}
 		if rest == "" || strings.Contains(rest, "/") {
@@ -477,11 +783,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch r.Method {
 		case http.MethodGet:
-			s.handleFileGet(w, r, rest)
+			s.handleFileGet(w, r, accountEmail, rest)
 		case http.MethodPatch:
-			s.handleFilePatchMetadata(w, r, rest)
+			s.handleFilePatchMetadata(w, r, accountEmail, rest)
 		case http.MethodDelete:
-			s.handleFileDelete(w, r, rest)
+			s.handleFileDelete(w, r, accountEmail, rest)
 		default:
 			writeAPIError(w, http.StatusMethodNotAllowed, "methodNotAllowed", "unsupported method")
 		}
@@ -491,7 +797,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusMethodNotAllowed, "methodNotAllowed", "POST required")
 			return
 		}
-		s.handleUploadCreate(w, r)
+		s.handleUploadCreate(w, r, accountEmail)
 
 	case strings.HasPrefix(path, "/upload/drive/v3/files/"):
 		id := strings.TrimPrefix(path, "/upload/drive/v3/files/")
@@ -503,7 +809,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusMethodNotAllowed, "methodNotAllowed", "PATCH required")
 			return
 		}
-		s.handleUploadUpdate(w, r, id)
+		s.handleUploadUpdate(w, r, accountEmail, id)
 
 	case strings.HasPrefix(path, "/upload/session/"):
 		sid := strings.TrimPrefix(path, "/upload/session/")
@@ -515,22 +821,150 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusMethodNotAllowed, "methodNotAllowed", "PUT required")
 			return
 		}
-		s.handleUploadSessionPut(w, r, sid)
+		s.handleUploadSessionPut(w, r, accountEmail, sid)
 
 	default:
 		writeAPIError(w, http.StatusNotFound, "notFound", fmt.Sprintf("Endpoint not found: %s", path))
 	}
 }
 
-func (s *Server) checkAuth(r *http.Request) bool {
-	s.mu.RLock()
-	required := s.requiredBearer
-	s.mu.RUnlock()
+func (s *Server) authenticateRequest(r *http.Request) (string, bool) {
+	tok := extractBearerToken(r)
 
-	if required == "" {
-		return true
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if tok != "" {
+		if email, ok := s.accessTokens[tok]; ok {
+			return email, true
+		}
+		if s.requiredBearer != "" {
+			if tok == s.requiredBearer {
+				return s.defaultAccount, true
+			}
+			return "", false
+		}
+		return s.defaultAccount, true
 	}
-	return r.Header.Get("Authorization") == "Bearer "+required
+
+	if s.requiredBearer != "" {
+		return "", false
+	}
+	return s.defaultAccount, true
+}
+
+func extractBearerToken(r *http.Request) string {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	return ""
+}
+
+type oauthAccountChoice struct {
+	Email string
+	Href  string
+}
+
+var oauthChooserTmpl = template.Must(template.New("oauthChooser").Parse(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fake Drive - Choose Account</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; background: #f5f6f8; color: #1f2937; margin: 0; padding: 2rem; }
+  .card { max-width: 420px; margin: 2rem auto; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 10px; padding: 1.5rem; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06); }
+  h1 { font-size: 1.15rem; margin: 0 0 0.5rem 0; }
+  p { font-size: 0.9rem; color: #4b5563; margin: 0 0 1rem 0; }
+  .accounts { display: flex; flex-direction: column; gap: 0.5rem; }
+  .account-link { display: block; padding: 0.75rem 1rem; border: 1px solid #d1d5db; border-radius: 8px; text-decoration: none; color: #111827; font-weight: 500; background: #f9fafb; }
+  .account-link:hover { background: #eef2ff; border-color: #6366f1; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Sign in to Fake Drive</h1>
+    <p>Choose an account to authorize access:</p>
+    <div class="accounts">
+      {{range .Accounts}}
+      <a class="account-link" href="{{.Href}}">{{.Email}}</a>
+      {{end}}
+    </div>
+  </div>
+</body>
+</html>
+`))
+
+func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	redirectURI := strings.TrimSpace(q.Get("redirect_uri"))
+	if redirectURI == "" {
+		writeAPIError(w, http.StatusBadRequest, "invalid", "Missing required parameter: redirect_uri")
+		return
+	}
+	parsedRedirect, err := url.Parse(redirectURI)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid", fmt.Sprintf("Invalid redirect_uri: %v", err))
+		return
+	}
+
+	state := q.Get("state")
+	account := normalizeEmail(q.Get("account"))
+	approve := q.Get("approve") == "1"
+
+	if s.autoApproveOAuth || account != "" || approve {
+		targetAccount := account
+		if targetAccount == "" {
+			targetAccount = s.defaultAccount
+		}
+
+		s.mu.Lock()
+		acc := s.ensureAccountLocked(targetAccount)
+		code := s.nextTokenLocked("fake-auth-code")
+		s.authCodes[code] = authCodeEntry{account: acc.email}
+		s.mu.Unlock()
+
+		rq := parsedRedirect.Query()
+		rq.Set("code", code)
+		if state != "" {
+			rq.Set("state", state)
+		}
+		parsedRedirect.RawQuery = rq.Encode()
+		http.Redirect(w, r, parsedRedirect.String(), http.StatusFound)
+		return
+	}
+
+	s.mu.RLock()
+	emails := make([]string, 0, len(s.accounts))
+	for em := range s.accounts {
+		emails = append(emails, em)
+	}
+	s.mu.RUnlock()
+	sort.Strings(emails)
+
+	choices := make([]oauthAccountChoice, 0, len(emails))
+	for _, em := range emails {
+		params := url.Values{}
+		params.Set("redirect_uri", redirectURI)
+		if state != "" {
+			params.Set("state", state)
+		}
+		params.Set("account", em)
+		params.Set("approve", "1")
+		choices = append(choices, oauthAccountChoice{
+			Email: em,
+			Href:  "/oauth/authorize?" + params.Encode(),
+		})
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_ = oauthChooserTmpl.Execute(w, struct {
+		Accounts []oauthAccountChoice
+	}{
+		Accounts: choices,
+	})
 }
 
 func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
@@ -565,17 +999,6 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 		refreshToken = r.FormValue("refresh_token")
 	}
 
-	s.mu.Lock()
-	s.nextTokenSeq++
-	seq := s.nextTokenSeq
-	required := s.requiredBearer
-	s.mu.Unlock()
-
-	accessToken := fmt.Sprintf("fake-access-token-%d", seq)
-	if required != "" {
-		accessToken = required
-	}
-
 	switch grantType {
 	case "authorization_code":
 		if code == "" {
@@ -585,9 +1008,24 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		s.mu.Lock()
+		targetEmail := s.defaultAccount
+		if entry, ok := s.authCodes[code]; ok {
+			targetEmail = entry.account
+			delete(s.authCodes, code)
+		}
+		acc := s.ensureAccountLocked(targetEmail)
+		accessToken := s.issueAccessTokenLocked(acc.email)
+		newRefreshToken := s.nextTokenLocked("fake-refresh-token")
+		s.refreshTokens[newRefreshToken] = acc.email
+		if s.storage != nil {
+			_ = s.storage.saveToken(newRefreshToken, "refresh", acc.email)
+		}
+		s.mu.Unlock()
+
 		writeJSON(w, http.StatusOK, map[string]any{
 			"access_token":  accessToken,
-			"refresh_token": fmt.Sprintf("fake-refresh-token-%d", seq),
+			"refresh_token": newRefreshToken,
 			"token_type":    "Bearer",
 			"expires_in":    3600,
 			"scope":         "https://www.googleapis.com/auth/drive",
@@ -600,6 +1038,15 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		s.mu.Lock()
+		targetEmail := s.defaultAccount
+		if em, ok := s.refreshTokens[refreshToken]; ok {
+			targetEmail = em
+		}
+		acc := s.ensureAccountLocked(targetEmail)
+		accessToken := s.issueAccessTokenLocked(acc.email)
+		s.mu.Unlock()
+
 		writeJSON(w, http.StatusOK, map[string]any{
 			"access_token":  accessToken,
 			"refresh_token": refreshToken,
@@ -615,9 +1062,13 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleAbout(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleAbout(w http.ResponseWriter, _ *http.Request, accountEmail string) {
 	s.mu.RLock()
-	email := s.accountEmail
+	acc := s.accounts[accountEmail]
+	email := accountEmail
+	if acc != nil {
+		email = acc.email
+	}
 	s.mu.RUnlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -630,7 +1081,7 @@ func (s *Server) handleAbout(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) handleFilesList(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleFilesList(w http.ResponseWriter, r *http.Request, accountEmail string) {
 	q := r.URL.Query()
 	matcher, err := compileQuery(q.Get("q"))
 	if err != nil {
@@ -659,17 +1110,20 @@ func (s *Server) handleFilesList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.RLock()
+	acc := s.accounts[accountEmail]
 	matched := make([]driveFileJSON, 0)
-	for _, id := range s.fileOrder {
-		if id == "root" {
-			continue
-		}
-		f, ok := s.files[id]
-		if !ok {
-			continue
-		}
-		if matcher(f) {
-			matched = append(matched, toDriveFileJSON(f))
+	if acc != nil {
+		for _, id := range acc.fileOrder {
+			if id == "root" {
+				continue
+			}
+			f, ok := acc.files[id]
+			if !ok {
+				continue
+			}
+			if matcher(f) {
+				matched = append(matched, toDriveFileJSON(f))
+			}
 		}
 	}
 	s.mu.RUnlock()
@@ -694,9 +1148,14 @@ func (s *Server) handleFilesList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleFileGet(w http.ResponseWriter, r *http.Request, id string) {
+func (s *Server) handleFileGet(w http.ResponseWriter, r *http.Request, accountEmail, id string) {
 	s.mu.RLock()
-	f, ok := s.files[id]
+	acc := s.accounts[accountEmail]
+	var f *StoredFile
+	var ok bool
+	if acc != nil {
+		f, ok = acc.files[id]
+	}
 	if !ok {
 		s.mu.RUnlock()
 		writeAPIError(w, http.StatusNotFound, "notFound", fmt.Sprintf("File not found: %s", id))
@@ -720,7 +1179,7 @@ func (s *Server) handleFileGet(w http.ResponseWriter, r *http.Request, id string
 	writeJSON(w, http.StatusOK, toDriveFileJSON(snapshot))
 }
 
-func (s *Server) handleFileExport(w http.ResponseWriter, r *http.Request, id string) {
+func (s *Server) handleFileExport(w http.ResponseWriter, r *http.Request, accountEmail, id string) {
 	exportMime := r.URL.Query().Get("mimeType")
 	if exportMime == "" {
 		writeAPIError(w, http.StatusBadRequest, "required", "Missing required parameter: mimeType")
@@ -728,7 +1187,12 @@ func (s *Server) handleFileExport(w http.ResponseWriter, r *http.Request, id str
 	}
 
 	s.mu.RLock()
-	f, ok := s.files[id]
+	acc := s.accounts[accountEmail]
+	var f *StoredFile
+	var ok bool
+	if acc != nil {
+		f, ok = acc.files[id]
+	}
 	if !ok {
 		s.mu.RUnlock()
 		writeAPIError(w, http.StatusNotFound, "notFound", fmt.Sprintf("File not found: %s", id))
@@ -759,14 +1223,14 @@ func (s *Server) handleFileExport(w http.ResponseWriter, r *http.Request, id str
 	_, _ = w.Write(payload)
 }
 
-func (s *Server) handleFilesCreateMetadata(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleFilesCreateMetadata(w http.ResponseWriter, r *http.Request, accountEmail string) {
 	var req fileMetadataRequest
 	if err := decodeOptionalJSON(r.Body, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid", fmt.Sprintf("Invalid metadata JSON: %v", err))
 		return
 	}
 
-	f, err := s.createFromMetadataAndContent(&req, nil, "")
+	f, err := s.createFromMetadataAndContent(accountEmail, &req, nil, "")
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid", err.Error())
 		return
@@ -774,7 +1238,7 @@ func (s *Server) handleFilesCreateMetadata(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, toDriveFileJSON(f))
 }
 
-func (s *Server) handleFilePatchMetadata(w http.ResponseWriter, r *http.Request, id string) {
+func (s *Server) handleFilePatchMetadata(w http.ResponseWriter, r *http.Request, accountEmail, id string) {
 	var req fileMetadataRequest
 	if err := decodeOptionalJSON(r.Body, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid", fmt.Sprintf("Invalid metadata JSON: %v", err))
@@ -786,7 +1250,8 @@ func (s *Server) handleFilePatchMetadata(w http.ResponseWriter, r *http.Request,
 	removeParents := q.Get("removeParents")
 
 	s.mu.Lock()
-	f, ok := s.files[id]
+	acc := s.ensureAccountLocked(accountEmail)
+	f, ok := acc.files[id]
 	if !ok {
 		s.mu.Unlock()
 		writeAPIError(w, http.StatusNotFound, "notFound", fmt.Sprintf("File not found: %s", id))
@@ -797,29 +1262,42 @@ func (s *Server) handleFilePatchMetadata(w http.ResponseWriter, r *http.Request,
 		writeAPIError(w, http.StatusBadRequest, "invalid", err.Error())
 		return
 	}
-	s.patchCounts[id]++
-	s.recordChangeLocked(f.ID, f.ModifiedTime, false)
+	acc.patchCounts[id]++
+	chg := s.recordChangeLocked(acc, f.ID, f.ModifiedTime, false)
+	if s.storage != nil {
+		_ = s.storage.saveFileAndChange(acc, f, acc.nextID, &chg)
+	}
 	snapshot := cloneFile(f)
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, toDriveFileJSON(snapshot))
 }
 
-func (s *Server) handleFileDelete(w http.ResponseWriter, _ *http.Request, id string) {
+func (s *Server) handleFileDelete(w http.ResponseWriter, _ *http.Request, accountEmail, id string) {
 	s.mu.Lock()
-	if _, ok := s.files[id]; !ok {
+	acc := s.accounts[accountEmail]
+	if acc == nil {
 		s.mu.Unlock()
 		writeAPIError(w, http.StatusNotFound, "notFound", fmt.Sprintf("File not found: %s", id))
 		return
 	}
-	delete(s.files, id)
-	s.recordChangeLocked(id, time.Now().UTC().Truncate(time.Millisecond), true)
+	if _, ok := acc.files[id]; !ok {
+		s.mu.Unlock()
+		writeAPIError(w, http.StatusNotFound, "notFound", fmt.Sprintf("File not found: %s", id))
+		return
+	}
+	delete(acc.files, id)
+	acc.fileOrder = slices.DeleteFunc(acc.fileOrder, func(sID string) bool { return sID == id })
+	chg := s.recordChangeLocked(acc, id, time.Now().UTC().Truncate(time.Millisecond), true)
+	if s.storage != nil {
+		_ = s.storage.deleteFileAndChange(acc.email, id, &chg)
+	}
 	s.mu.Unlock()
 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handleUploadCreate(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleUploadCreate(w http.ResponseWriter, r *http.Request, accountEmail string) {
 	uploadType := r.URL.Query().Get("uploadType")
 	switch uploadType {
 	case "multipart":
@@ -828,7 +1306,7 @@ func (s *Server) handleUploadCreate(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusBadRequest, "invalid", err.Error())
 			return
 		}
-		f, err := s.createFromMetadataAndContent(req, data, partMime)
+		f, err := s.createFromMetadataAndContent(accountEmail, req, data, partMime)
 		if err != nil {
 			writeAPIError(w, http.StatusBadRequest, "invalid", err.Error())
 			return
@@ -846,7 +1324,7 @@ func (s *Server) handleUploadCreate(w http.ResponseWriter, r *http.Request) {
 			Name:     "Untitled",
 			MimeType: contentMime,
 		}
-		f, err := s.createFromMetadataAndContent(req, data, contentMime)
+		f, err := s.createFromMetadataAndContent(accountEmail, req, data, contentMime)
 		if err != nil {
 			writeAPIError(w, http.StatusBadRequest, "invalid", err.Error())
 			return
@@ -869,18 +1347,22 @@ func (s *Server) handleUploadCreate(w http.ResponseWriter, r *http.Request) {
 			totalSize = n
 		}
 		s.mu.Lock()
-		s.nextSession++
-		sid := fmt.Sprintf("sess-%d", s.nextSession)
-		s.sessions[sid] = &uploadSession{
+		acc := s.ensureAccountLocked(accountEmail)
+		acc.nextSession++
+		sid := fmt.Sprintf("sess-%s-%d", accountSlug(acc.email), acc.nextSession)
+		acc.sessions[sid] = &uploadSession{
 			id:          sid,
 			isUpdate:    false,
 			metadata:    req,
 			contentType: normalizeMime(r.Header.Get("X-Upload-Content-Type")),
 			totalSize:   totalSize,
 		}
+		if s.storage != nil {
+			_ = s.storage.saveAccount(acc)
+		}
 		s.mu.Unlock()
 
-		w.Header().Set("Location", s.httpServer.URL+"/upload/session/"+sid)
+		w.Header().Set("Location", s.baseURLForRequest(r)+"/upload/session/"+sid)
 		w.WriteHeader(http.StatusOK)
 
 	default:
@@ -888,9 +1370,13 @@ func (s *Server) handleUploadCreate(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleUploadUpdate(w http.ResponseWriter, r *http.Request, id string) {
+func (s *Server) handleUploadUpdate(w http.ResponseWriter, r *http.Request, accountEmail, id string) {
 	s.mu.RLock()
-	_, exists := s.files[id]
+	acc := s.accounts[accountEmail]
+	var exists bool
+	if acc != nil {
+		_, exists = acc.files[id]
+	}
 	s.mu.RUnlock()
 	if !exists {
 		writeAPIError(w, http.StatusNotFound, "notFound", fmt.Sprintf("File not found: %s", id))
@@ -913,7 +1399,7 @@ func (s *Server) handleUploadUpdate(w http.ResponseWriter, r *http.Request, id s
 		if contentMime == "" && req != nil {
 			contentMime = req.MimeType
 		}
-		snapshot, status, err := s.commitUpdate(id, req, data, contentMime, addParents, removeParents)
+		snapshot, status, err := s.commitUpdate(accountEmail, id, req, data, contentMime, addParents, removeParents)
 		if err != nil {
 			writeAPIError(w, status, "invalid", err.Error())
 			return
@@ -927,7 +1413,7 @@ func (s *Server) handleUploadUpdate(w http.ResponseWriter, r *http.Request, id s
 			return
 		}
 		contentMime := normalizeMime(r.Header.Get("Content-Type"))
-		snapshot, status, err := s.commitUpdate(id, nil, data, contentMime, addParents, removeParents)
+		snapshot, status, err := s.commitUpdate(accountEmail, id, nil, data, contentMime, addParents, removeParents)
 		if err != nil {
 			writeAPIError(w, status, "invalid", err.Error())
 			return
@@ -950,9 +1436,10 @@ func (s *Server) handleUploadUpdate(w http.ResponseWriter, r *http.Request, id s
 			totalSize = n
 		}
 		s.mu.Lock()
-		s.nextSession++
-		sid := fmt.Sprintf("sess-%d", s.nextSession)
-		s.sessions[sid] = &uploadSession{
+		acc := s.ensureAccountLocked(accountEmail)
+		acc.nextSession++
+		sid := fmt.Sprintf("sess-%s-%d", accountSlug(acc.email), acc.nextSession)
+		acc.sessions[sid] = &uploadSession{
 			id:            sid,
 			isUpdate:      true,
 			targetFileID:  id,
@@ -962,9 +1449,12 @@ func (s *Server) handleUploadUpdate(w http.ResponseWriter, r *http.Request, id s
 			addParents:    addParents,
 			removeParents: removeParents,
 		}
+		if s.storage != nil {
+			_ = s.storage.saveAccount(acc)
+		}
 		s.mu.Unlock()
 
-		w.Header().Set("Location", s.httpServer.URL+"/upload/session/"+sid)
+		w.Header().Set("Location", s.baseURLForRequest(r)+"/upload/session/"+sid)
 		w.WriteHeader(http.StatusOK)
 
 	default:
@@ -972,7 +1462,7 @@ func (s *Server) handleUploadUpdate(w http.ResponseWriter, r *http.Request, id s
 	}
 }
 
-func (s *Server) handleUploadSessionPut(w http.ResponseWriter, r *http.Request, sid string) {
+func (s *Server) handleUploadSessionPut(w http.ResponseWriter, r *http.Request, accountEmail, sid string) {
 	chunk, err := io.ReadAll(r.Body)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid", fmt.Sprintf("Failed to read upload body: %v", err))
@@ -983,12 +1473,29 @@ func (s *Server) handleUploadSessionPut(w http.ResponseWriter, r *http.Request, 
 	contentRangeHeader := strings.TrimSpace(r.Header.Get("Content-Range"))
 
 	s.mu.Lock()
-	sess, ok := s.sessions[sid]
+	acc := s.accounts[accountEmail]
+	var sess *uploadSession
+	var ok bool
+	if acc != nil {
+		sess, ok = acc.sessions[sid]
+	}
+	// If PUT to session URI didn't carry a Bearer token, resolve session owner if unique.
+	if !ok && extractBearerToken(r) == "" {
+		for _, candidate := range s.accounts {
+			if cs, found := candidate.sessions[sid]; found {
+				acc = candidate
+				sess = cs
+				ok = true
+				break
+			}
+		}
+	}
 	if !ok {
 		s.mu.Unlock()
 		writeAPIError(w, http.StatusNotFound, "notFound", fmt.Sprintf("Upload session not found: %s", sid))
 		return
 	}
+	resolvedEmail := acc.email
 
 	if sess.contentType == "" && reqContentType != "" {
 		sess.contentType = reqContentType
@@ -1058,7 +1565,7 @@ func (s *Server) handleUploadSessionPut(w http.ResponseWriter, r *http.Request, 
 	}
 
 	// Upload complete: finalize session and commit file creation or update.
-	delete(s.sessions, sid)
+	delete(acc.sessions, sid)
 	data := sess.buf
 	meta := sess.metadata
 	contentMime := sess.contentType
@@ -1072,7 +1579,7 @@ func (s *Server) handleUploadSessionPut(w http.ResponseWriter, r *http.Request, 
 		if contentMime == "" {
 			contentMime = meta.MimeType
 		}
-		snapshot, status, err := s.commitUpdate(targetID, &meta, data, contentMime, addParents, removeParents)
+		snapshot, status, err := s.commitUpdate(resolvedEmail, targetID, &meta, data, contentMime, addParents, removeParents)
 		if err != nil {
 			writeAPIError(w, status, "invalid", err.Error())
 			return
@@ -1081,7 +1588,7 @@ func (s *Server) handleUploadSessionPut(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	f, err := s.createFromMetadataAndContent(&meta, data, contentMime)
+	f, err := s.createFromMetadataAndContent(resolvedEmail, &meta, data, contentMime)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid", err.Error())
 		return
@@ -1089,7 +1596,7 @@ func (s *Server) handleUploadSessionPut(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, http.StatusOK, toDriveFileJSON(f))
 }
 
-func (s *Server) createFromMetadataAndContent(req *fileMetadataRequest, data []byte, contentMime string) (*StoredFile, error) {
+func (s *Server) createFromMetadataAndContent(accountEmail string, req *fileMetadataRequest, data []byte, contentMime string) (*StoredFile, error) {
 	if req == nil {
 		req = &fileMetadataRequest{}
 	}
@@ -1137,17 +1644,22 @@ func (s *Server) createFromMetadataAndContent(req *fileMetadataRequest, data []b
 	}
 
 	s.mu.Lock()
-	created := s.createFileLocked(f)
+	acc := s.ensureAccountLocked(accountEmail)
+	created := s.createFileLocked(acc, f)
 	snapshot := cloneFile(created)
 	s.mu.Unlock()
 	return snapshot, nil
 }
 
-func (s *Server) commitUpdate(id string, req *fileMetadataRequest, data []byte, contentMime, addParents, removeParents string) (*StoredFile, int, error) {
+func (s *Server) commitUpdate(accountEmail, id string, req *fileMetadataRequest, data []byte, contentMime, addParents, removeParents string) (*StoredFile, int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	f, ok := s.files[id]
+	acc := s.accounts[accountEmail]
+	if acc == nil {
+		return nil, http.StatusNotFound, fmt.Errorf("File not found: %s", id)
+	}
+	f, ok := acc.files[id]
 	if !ok {
 		return nil, http.StatusNotFound, fmt.Errorf("File not found: %s", id)
 	}
@@ -1155,14 +1667,22 @@ func (s *Server) commitUpdate(id string, req *fileMetadataRequest, data []byte, 
 	if err := s.applyMetadataUpdateLocked(f, req, addParents, removeParents); err != nil {
 		return nil, http.StatusBadRequest, err
 	}
-	s.patchCounts[id]++
-	s.recordChangeLocked(f.ID, f.ModifiedTime, false)
+	acc.patchCounts[id]++
+	chg := s.recordChangeLocked(acc, f.ID, f.ModifiedTime, false)
+	if s.storage != nil {
+		_ = s.storage.saveFileAndChange(acc, f, acc.nextID, &chg)
+	}
 	return cloneFile(f), http.StatusOK, nil
 }
 
-func (s *Server) handleChangesStartPageToken(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleChangesStartPageToken(w http.ResponseWriter, _ *http.Request, accountEmail string) {
 	s.mu.RLock()
-	token := strconv.Itoa(len(s.changes) + 1)
+	acc := s.accounts[accountEmail]
+	n := 0
+	if acc != nil {
+		n = len(acc.changes)
+	}
+	token := strconv.Itoa(n + 1)
 	s.mu.RUnlock()
 
 	writeJSON(w, http.StatusOK, map[string]string{
@@ -1171,7 +1691,7 @@ func (s *Server) handleChangesStartPageToken(w http.ResponseWriter, _ *http.Requ
 	})
 }
 
-func (s *Server) handleChangesList(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleChangesList(w http.ResponseWriter, r *http.Request, accountEmail string) {
 	q := r.URL.Query()
 	pt := q.Get("pageToken")
 	if pt == "" {
@@ -1195,7 +1715,12 @@ func (s *Server) handleChangesList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.RLock()
-	totalChanges := len(s.changes)
+	acc := s.accounts[accountEmail]
+	var changes []changeRecord
+	if acc != nil {
+		changes = acc.changes
+	}
+	totalChanges := len(changes)
 	startIdx := tokenNum - 1
 	if startIdx > totalChanges {
 		startIdx = totalChanges
@@ -1203,7 +1728,7 @@ func (s *Server) handleChangesList(w http.ResponseWriter, r *http.Request) {
 	endIdx := min(startIdx+pageSize, totalChanges)
 
 	out := make([]driveChangeJSON, 0, endIdx-startIdx)
-	for _, rec := range s.changes[startIdx:endIdx] {
+	for _, rec := range changes[startIdx:endIdx] {
 		item := driveChangeJSON{
 			Kind:       "drive#change",
 			Type:       "file",
@@ -1212,8 +1737,8 @@ func (s *Server) handleChangesList(w http.ResponseWriter, r *http.Request) {
 			Removed:    rec.removed,
 			FileID:     rec.fileID,
 		}
-		if !rec.removed {
-			if f, ok := s.files[rec.fileID]; ok {
+		if !rec.removed && acc != nil {
+			if f, ok := acc.files[rec.fileID]; ok {
 				fj := toDriveFileJSON(f)
 				item.File = &fj
 			} else {
@@ -1454,6 +1979,18 @@ func nextModTime(prev time.Time) time.Time {
 		return prev.Add(time.Millisecond)
 	}
 	return now
+}
+
+func normalizeEmail(email string) string {
+	return strings.ToLower(strings.TrimSpace(email))
+}
+
+func randomHex(numBytes int) string {
+	b := make([]byte, numBytes)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
 }
 
 func isGoogleAppsMime(m string) bool {

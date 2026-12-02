@@ -1,0 +1,25 @@
+FROM golang:1.24-bookworm AS builder
+
+WORKDIR /src
+COPY . .
+
+RUN if [ -d vendor ]; then \
+      CGO_ENABLED=0 go build -mod=vendor -trimpath -ldflags="-s -w" -o /out/driveway ./cmd/driveway; \
+    else \
+      CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/driveway ./cmd/driveway; \
+    fi
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /out/driveway /usr/local/bin/driveway
+COPY scripts/qa-bootstrap.sh /usr/local/bin/qa-bootstrap.sh
+RUN chmod +x /usr/local/bin/qa-bootstrap.sh
+
+EXPOSE 8085 8086
+VOLUME ["/sync", "/data"]
+
+ENTRYPOINT ["/usr/local/bin/qa-bootstrap.sh"]

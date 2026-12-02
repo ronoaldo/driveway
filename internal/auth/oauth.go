@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -223,12 +224,14 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 
 // Manager coordinates OAuth 2.0 PKCE authentication, token persistence, and thread-safe token refresh.
 type Manager struct {
-	mu         sync.Mutex
-	creds      *Credentials
-	tokenPath  string
-	token      *Token
-	httpClient *http.Client
-	now        func() time.Time
+	mu           sync.Mutex
+	creds        *Credentials
+	tokenPath    string
+	token        *Token
+	httpClient   *http.Client
+	now          func() time.Time
+	callbackAddr string
+	redirectHost string
 }
 
 // NewManager creates an OAuth token manager. If tokenPath already contains a valid token file, it is loaded.
@@ -263,6 +266,15 @@ func (m *Manager) SetCredentials(creds *Credentials) {
 	}
 	cp := *creds
 	m.creds = &cp
+}
+
+// SetCallbackConfig sets the OAuth callback listener address and advertised redirect host
+// in a thread-safe manner. Empty values default to "127.0.0.1:0" and "127.0.0.1".
+func (m *Manager) SetCallbackConfig(listenAddr, redirectHost string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.callbackAddr = strings.TrimSpace(listenAddr)
+	m.redirectHost = strings.TrimSpace(redirectHost)
 }
 
 // HasToken reports whether the manager currently holds an access or refresh token.
@@ -346,7 +358,7 @@ type callbackResult struct {
 	err   error
 }
 
-// StartAuthFlow launches a local loopback OAuth 2.0 PKCE callback listener on 127.0.0.1:0
+// StartAuthFlow launches a local OAuth 2.0 PKCE callback listener (defaulting to 127.0.0.1:0)
 // and returns the authorization URL along with a wait function that completes the code exchange.
 func (m *Manager) StartAuthFlow(ctx context.Context) (string, func(context.Context) (*Token, error), error) {
 	if err := ctx.Err(); err != nil {
@@ -359,10 +371,18 @@ func (m *Manager) StartAuthFlow(ctx context.Context) (string, func(context.Conte
 	if hasCreds {
 		creds = *m.creds
 	}
+	callbackAddr := m.callbackAddr
+	redirectHost := m.redirectHost
 	m.mu.Unlock()
 
 	if !hasCreds {
 		return "", nil, ErrNoCredentials
+	}
+	if callbackAddr == "" {
+		callbackAddr = "127.0.0.1:0"
+	}
+	if redirectHost == "" {
+		redirectHost = "127.0.0.1"
 	}
 
 	verifier, err := randomBase64URL(32)
@@ -376,9 +396,9 @@ func (m *Manager) StartAuthFlow(ctx context.Context) (string, func(context.Conte
 		return "", nil, fmt.Errorf("auth: generate OAuth state: %w", err)
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", callbackAddr)
 	if err != nil {
-		return "", nil, fmt.Errorf("auth: listen loopback callback: %w", err)
+		return "", nil, fmt.Errorf("auth: listen loopback callback (%s): %w", callbackAddr, err)
 	}
 
 	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
@@ -386,7 +406,7 @@ func (m *Manager) StartAuthFlow(ctx context.Context) (string, func(context.Conte
 		_ = ln.Close()
 		return "", nil, errors.New("auth: unexpected non-TCP listener address")
 	}
-	redirectURI := fmt.Sprintf("http://127.0.0.1:%d/callback", tcpAddr.Port)
+	redirectURI := fmt.Sprintf("http://%s/callback", net.JoinHostPort(redirectHost, strconv.Itoa(tcpAddr.Port)))
 
 	authURL, err := buildAuthURL(creds, redirectURI, state, challenge)
 	if err != nil {

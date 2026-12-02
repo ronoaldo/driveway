@@ -1,0 +1,51 @@
+services:
+  drive-emulator:
+    build:
+      context: .
+      dockerfile: Containerfile.emulator
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./qa/data/emulator:/data
+    environment:
+      EMULATOR_ADDR: ":8080"
+      EMULATOR_DATA_DIR: "/data"
+      EMULATOR_PUBLIC_URL: "http://drive-emulator:8080"
+      EMULATOR_DEFAULT_ACCOUNT: "qa@example.com"
+      EMULATOR_AUTO_APPROVE_OAUTH: "true"
+    healthcheck:
+      test: ["CMD", "curl", "--noproxy", "*", "-sf", "http://127.0.0.1:8080/_admin/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 2s
+
+  driveway:
+    build:
+      context: .
+      dockerfile: Containerfile.driveway
+    depends_on:
+      drive-emulator:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8085:8085"
+      - "127.0.0.1:8086:8086"
+    volumes:
+      - ./qa/sync:/sync
+      - ./qa/data/driveway:/data
+    environment:
+      EMULATOR_URL: "http://drive-emulator:8080"
+      EMULATOR_PUBLIC_URL: "http://127.0.0.1:8080"
+      QA_ACCOUNTS: "qa@example.com"
+      QA_PREAUTH: "true"
+      QA_SYNC_DIR: "/sync"
+      XDG_CONFIG_HOME: "/data/config"
+      XDG_DATA_HOME: "/data/share"
+      XDG_RUNTIME_DIR: "/data/run"
+      DRIVEWAY_DRIVE_BASE_URL: "http://drive-emulator:8080/drive/v3"
+      DRIVEWAY_DRIVE_UPLOAD_URL: "http://drive-emulator:8080/upload/drive/v3"
+      DRIVEWAY_WEBUI_ADDR: "0.0.0.0:8085"
+      DRIVEWAY_WEBUI_TOKEN: "qa-local-token"
+      DRIVEWAY_OAUTH_CALLBACK_ADDR: "0.0.0.0:8086"
+      DRIVEWAY_OAUTH_REDIRECT_HOST: "127.0.0.1"
+      DRIVEWAY_DEBOUNCE_MS: "250"

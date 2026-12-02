@@ -1155,7 +1155,7 @@ func TestE2E5_DaemonIPCWebUICLIAndSSE(t *testing.T) {
 		t.Fatalf("expected redirect to /, landed on %q", landingResp.Request.URL.Path)
 	}
 	html := string(htmlBytes)
-	for _, wantText := range []string{"<title>driveway</title>", "driveway", "Estado da Sincronização", "Pastas (Sync Seletivo)"} {
+	for _, wantText := range []string{"<title>driveway</title>", "driveway", "Estado da Sincronização", "Pastas e Sincronização Seletiva"} {
 		if !strings.Contains(html, wantText) {
 			t.Fatalf("expected PT-BR UI text %q in Web UI HTML", wantText)
 		}

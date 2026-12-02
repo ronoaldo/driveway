@@ -13,6 +13,10 @@ token.json
 *.db-shm
 *.sock
 
+# Local QA runtime & sync directories
+qa/data/
+qa/sync/
+
 # OS / editor noise
 .DS_Store
 *.swp

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -490,4 +491,103 @@ func TestAccessToken_CacheAutoRefreshConcurrencyAndLogout(t *testing.T) {
 	if _, err := os.Stat(tokPath); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("expected token file deleted after Logout, stat err=%v", err)
 	}
+}
+
+func TestStartAuthFlow_CustomCallbackConfig(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		gotRedirectURI string
+	)
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Errorf("ParseForm failed: %v", err)
+		}
+		mu.Lock()
+		gotRedirectURI = r.Form.Get("redirect_uri")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "ya29.custom-cb",
+			"refresh_token": "1//custom-cb",
+			"token_type":    "Bearer",
+			"expires_in":    3600,
+		})
+	}))
+	defer tokenSrv.Close()
+
+	creds := &Credentials{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		AuthURI:      defaultAuthURI,
+		TokenURI:     tokenSrv.URL,
+	}
+
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("probe listen: %v", err)
+	}
+	customAddr := probe.Addr().String()
+	_, customPort, _ := net.SplitHostPort(customAddr)
+	_ = probe.Close()
+
+	mgr := NewManager(creds, "", tokenSrv.Client())
+	mgr.SetCallbackConfig(customAddr, "qa.example.local")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	authURL, waitFn, err := mgr.StartAuthFlow(ctx)
+	if err != nil {
+		t.Fatalf("StartAuthFlow failed: %v", err)
+	}
+
+	parsedAuth, err := url.Parse(authURL)
+	if err != nil {
+		t.Fatalf("parse authURL: %v", err)
+	}
+	q := parsedAuth.Query()
+	wantRedirectURI := "http://qa.example.local:" + customPort + "/callback"
+	if got := q.Get("redirect_uri"); got != wantRedirectURI {
+		t.Fatalf("redirect_uri = %q, want %q", got, wantRedirectURI)
+	}
+
+	// Hit the actual bound listener address (customAddr) to simulate container port forwarding.
+	cbURL := "http://" + customAddr + "/callback?code=cb-code&state=" + url.QueryEscape(q.Get("state"))
+	resp, err := http.Get(cbURL)
+	if err != nil {
+		t.Fatalf("GET callback failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("callback status = %d, want 200", resp.StatusCode)
+	}
+
+	tok, err := waitFn(ctx)
+	if err != nil {
+		t.Fatalf("waitFn failed: %v", err)
+	}
+	if tok.AccessToken != "ya29.custom-cb" {
+		t.Fatalf("AccessToken = %q, want ya29.custom-cb", tok.AccessToken)
+	}
+
+	mu.Lock()
+	exchangedRedirect := gotRedirectURI
+	mu.Unlock()
+	if exchangedRedirect != wantRedirectURI {
+		t.Fatalf("token exchange redirect_uri = %q, want %q", exchangedRedirect, wantRedirectURI)
+	}
+
+	// Empty SetCallbackConfig resets to 127.0.0.1 defaults.
+	mgr.SetCallbackConfig("", "")
+	authURL2, waitFn2, err := mgr.StartAuthFlow(ctx)
+	if err != nil {
+		t.Fatalf("StartAuthFlow default reset failed: %v", err)
+	}
+	parsed2, _ := url.Parse(authURL2)
+	if got := parsed2.Query().Get("redirect_uri"); !strings.HasPrefix(got, "http://127.0.0.1:") {
+		t.Fatalf("expected default 127.0.0.1 redirect_uri after reset, got %q", got)
+	}
+	waitCtx, waitCancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer waitCancel()
+	_, _ = waitFn2(waitCtx)
 }

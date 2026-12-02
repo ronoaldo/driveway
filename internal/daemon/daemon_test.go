@@ -3,6 +3,7 @@ package daemon_test
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -907,5 +908,88 @@ func TestDaemonMultiAccountWorkflow(t *testing.T) {
 	}
 	if _, err := os.Stat(aliceFile); err != nil {
 		t.Fatalf("expected alice local file preserved: %v", err)
+	}
+}
+
+func TestDaemonQAOptionsWiring(t *testing.T) {
+	paths := tempPaths(t)
+	cfg := config.DefaultConfig()
+	cfg.LocalRoot = filepath.Join(t.TempDir(), "Drive")
+	if err := config.Save(paths.ConfigFile, cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	probeWeb, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("probe web listen: %v", err)
+	}
+	webAddr := probeWeb.Addr().String()
+	_ = probeWeb.Close()
+
+	probeCB, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("probe callback listen: %v", err)
+	}
+	cbAddr := probeCB.Addr().String()
+	_, cbPort, _ := net.SplitHostPort(cbAddr)
+	_ = probeCB.Close()
+
+	const customToken = "qa-daemon-fixed-token"
+	d, cancel, errCh := startTestDaemon(t, daemon.Options{
+		Paths:                     paths,
+		WebUIAddr:                 webAddr,
+		WebUIToken:                customToken,
+		OAuthCallbackAddr:         cbAddr,
+		OAuthRedirectHost:         "localhost",
+		DisableAutostartSystemctl: true,
+	})
+	defer func() {
+		cancel()
+		waitDaemonStop(t, errCh)
+	}()
+
+	if d.WebUIToken() != customToken {
+		t.Fatalf("WebUIToken() = %q, want %q", d.WebUIToken(), customToken)
+	}
+	wantWebURL := "http://" + webAddr + "/auth?token=" + customToken
+	if d.WebUIURL() != wantWebURL {
+		t.Fatalf("WebUIURL() = %q, want %q", d.WebUIURL(), wantWebURL)
+	}
+
+	httpClient := &http.Client{
+		Timeout: 3 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := httpClient.Get(d.WebUIURL())
+	if err != nil {
+		t.Fatalf("GET WebUIURL failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("GET WebUIURL status = %d, want 303", resp.StatusCode)
+	}
+
+	client := ipc.NewClient(d.SocketPath())
+	defer client.Close()
+	ctx, ctxCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer ctxCancel()
+
+	rawCreds := []byte(`{"installed":{"client_id":"cid","client_secret":"csec","auth_uri":"http://127.0.0.1:1/auth","token_uri":"http://127.0.0.1:1/token"}}`)
+	if err := client.SaveCredentials(ctx, rawCreds); err != nil {
+		t.Fatalf("SaveCredentials failed: %v", err)
+	}
+	authURL, err := client.StartAuth(ctx)
+	if err != nil {
+		t.Fatalf("StartAuth failed: %v", err)
+	}
+	parsedAuth, err := url.Parse(authURL)
+	if err != nil {
+		t.Fatalf("parse authURL %q: %v", authURL, err)
+	}
+	wantRedirect := "http://localhost:" + cbPort + "/callback"
+	if got := parsedAuth.Query().Get("redirect_uri"); got != wantRedirect {
+		t.Fatalf("StartAuth redirect_uri = %q, want %q", got, wantRedirect)
 	}
 }

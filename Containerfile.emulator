@@ -1,0 +1,23 @@
+FROM golang:1.24-bookworm AS builder
+
+WORKDIR /src
+COPY . .
+
+RUN if [ -d vendor ]; then \
+      CGO_ENABLED=0 go build -mod=vendor -trimpath -ldflags="-s -w" -o /out/drive-emulator ./cmd/drive-emulator; \
+    else \
+      CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/drive-emulator ./cmd/drive-emulator; \
+    fi
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /out/drive-emulator /usr/local/bin/drive-emulator
+
+EXPOSE 8080
+VOLUME ["/data"]
+
+ENTRYPOINT ["/usr/local/bin/drive-emulator"]

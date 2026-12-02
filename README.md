@@ -2,7 +2,7 @@
 
 > A lightweight, pure-Go bidirectional Google Drive sync daemon for Linux — built for data safety, selective folders, and native OpenDocument workflows.
 
-Sincronizador bidirecional de Google Drive para Linux escrito em **Go puro** (`CGO_ENABLED=0`), leve, nativo para desktops como **Debian + KDE Plasma** e sem dependências de GTK, Qt, Electron ou CGO.
+Sincronizador bidirecional de Google Drive para Linux escrito em **Go puro** (`CGO_ENABLED=0`), leve, nativo para desktops como **Debian + KDE Plasma** e sem dependências de Electron ou CGO.
 
 Repositório oficial: [https://github.com/ronoaldo/driveway](https://github.com/ronoaldo/driveway)
 
@@ -17,7 +17,7 @@ Repositório oficial: [https://github.com/ronoaldo/driveway](https://github.com/
   - Modo somente download, bidirecional, atalhos `.desktop`/web ou ignorar.
 - **Proteção contra perda de dados e conflitos:** detecção automática de edições simultâneas preservando cópias de conflito, gravações atômicas (`.driveway.tmp.*`) e validação por hash MD5/modtime.
 - **Ícone nativo na bandeja do sistema (System Tray):** implementado em Go puro sobre **D-Bus** (`StatusNotifierItem` + `DBusMenu`), com suporte nativo no KDE Plasma, GNOME (AppIndicator), XFCE, LXQt, MATE e Cinnamon.
-- **Interface Web local (`driveway ui`):** painel moderno servido localmente via HTTP para configurar OAuth, escolher pastas, acompanhar status em tempo real, pausar/retomar e inspecionar eventos.
+- **Janela nativa Linux + Interface Web (`driveway ui`):** abre uma janela nativa leve (GTK3 + WebKitGTK carregados dinamicamente em runtime via `purego`, sem CGO) com instância única e redirecionamento de links externos/OAuth para o navegador do sistema. Conta com fallback automático para o navegador padrão quando headless ou sem bibliotecas gráficas (ou explicitamente com `driveway ui --browser`). A interface simplificada traz sidebar de 4 seções (*Visão Geral*, *Pastas*, *Atividade* e *Configurações*), onboarding guiado para novas contas e alternância entre tema claro e escuro.
 - **Daemon `systemd --user` + CLI completa:** controle tudo pelo terminal, bandeja ou interface web através de um socket Unix local.
 - **Privacidade total:** usa seu próprio `credentials.json` OAuth 2.0 diretamente contra a API oficial do Google Drive, sem servidores intermediários.
 
@@ -41,7 +41,7 @@ O **driveway** adota uma identidade visual minimalista inspirada no **KDE Breeze
 
 O `driveway` é distribuído como um **único binário estático em Go puro (`CGO_ENABLED=0`)**, com dependências mínimas e vendored:
 
-- **Zero GTK / Zero Qt / Zero CGO:** compila de forma portátil para `linux/amd64` e `linux/arm64` sem bibliotecas C externas.
+- **Zero CGO / Zero linkagem C estática:** compila de forma portátil para `linux/amd64` e `linux/arm64` sem bibliotecas C linkadas em tempo de compilação; na interface gráfica (`driveway ui`), GTK3/WebKitGTK são carregados dinamicamente via `github.com/ebitengine/purego` quando disponíveis no sistema, com fallback automático para o navegador padrão.
 - **Estado persistente em SQLite puro Go:** utiliza `modernc.org/sqlite` (sem CGO) para rastrear árvore de arquivos, tokens de mudança (*Changes API*) e histórico de sincronização.
 - **Integração de desktop via D-Bus puro Go:** utiliza `github.com/godbus/dbus/v5` para o ícone na bandeja (`org.kde.StatusNotifierItem` / `com.canonical.dbusmenu`) e notificações desktop (`org.freedesktop.Notifications`).
 - **Comunicação IPC via Unix Domain Socket:** o `daemon` roda em segundo plano (gerenciado por `systemd --user`), enquanto os comandos da CLI, o processo `tray` e a interface `ui` conversam com ele pelo socket `$XDG_RUNTIME_DIR/driveway.sock`.
@@ -138,7 +138,7 @@ driveway ui
 | :--- | :--- |
 | `driveway daemon` | Executa o daemon de sincronização em segundo plano (usado pelo `systemd --user`). |
 | `driveway tray` | Inicia o indicador nativo na bandeja do sistema (D-Bus StatusNotifierItem). |
-| `driveway ui` | Inicia e abre a interface web local de gerenciamento no navegador. |
+| `driveway ui` | Abre a interface de gerenciamento em janela nativa Linux (com fallback automático para navegador, ou `--browser` para forçar o navegador). |
 | `driveway status` | Exibe o estado atual do daemon, conta autenticada, última sincronização e erros. |
 | `driveway sync` | Dispara imediatamente um ciclo de sincronização no daemon. |
 | `driveway pause` | Pausa temporariamente a sincronização automática. |
@@ -179,7 +179,28 @@ make test
 
 # Testes End-to-End (E2E)
 make test-e2e
+
+# Suíte de QA/integração contra o emulador local da Google Drive API
+make qa-test
 ```
+
+### Ambiente de QA local e via Podman/Docker Compose
+
+Para desenvolvimento e testes sem usar uma conta real do Google Drive, o repositório inclui um emulador local da Google Drive API (`cmd/drive-emulator`) que pode ser executado diretamente no host ou em containers:
+
+```bash
+# Execução local nativa (emulador em :8080, Web UI em :8085 e pasta sincronizada em ./qa/sync)
+make qa-local
+
+# Execução em containers (Podman Compose / Docker Compose)
+make qa-up
+make qa-down
+
+# Limpar dados de estado e arquivos sincronizados do ambiente de QA (./qa/data e ./qa/sync)
+make qa-reset
+```
+
+Por padrão, o ambiente de QA sobe pré-autenticado e expõe a pasta sincronizada em `./qa/sync` e a interface web em `http://127.0.0.1:8085/auth?token=qa-local-token`. Se a porta `8080` já estiver ocupada no host, personalize via variáveis de ambiente (`EMULATOR_ADDR`, `DRIVEWAY_WEBUI_ADDR`, `DRIVEWAY_OAUTH_CALLBACK_ADDR`).
 
 ### Gerar pacote `.deb` e tarballs localmente (GoReleaser)
 
