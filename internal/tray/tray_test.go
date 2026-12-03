@@ -77,14 +77,14 @@ func TestRenderStateIconAndPixmaps(t *testing.T) {
 		}
 
 		// Verify ARGB32 byte order by sampling:
-		// 1) A known interior base hexagon pixel (x=22, y=10 -> nx≈-0.06, ny≈-0.56) in #1D99F3.
+		// 1) A known interior base hexagon pixel (x=22, y=10) in the brand blue-cyan gradient.
 		// 2) The corner status badge center pixel (x=37, y=37 -> nx≈+0.56, ny≈+0.56) in StateBadgeColor(state).
 		hexPx, hexPy := 22, 10
 		hexOff := (hexPy*48 + hexPx) * 4
 		gotHexA, gotHexR, gotHexG, gotHexB := pm48.Data[hexOff], pm48.Data[hexOff+1], pm48.Data[hexOff+2], pm48.Data[hexOff+3]
-		if gotHexA != 0xff || gotHexR != ColorBrandBlue.R || gotHexG != ColorBrandBlue.G || gotHexB != ColorBrandBlue.B {
-			t.Fatalf("state %q base hexagon pixel ARGB = [%#02x %#02x %#02x %#02x], want [0xff %#02x %#02x %#02x]",
-				state, gotHexA, gotHexR, gotHexG, gotHexB, ColorBrandBlue.R, ColorBrandBlue.G, ColorBrandBlue.B)
+		if gotHexA != 0xff || gotHexR > 0x25 || gotHexG < 0x90 || gotHexB < 0xd0 {
+			t.Fatalf("state %q base hexagon pixel ARGB = [%#02x %#02x %#02x %#02x], want opaque brand blue-cyan",
+				state, gotHexA, gotHexR, gotHexG, gotHexB)
 		}
 
 		badgePx, badgePy := 37, 37

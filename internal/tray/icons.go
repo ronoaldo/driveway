@@ -1,10 +1,14 @@
 package tray
 
 import (
+	"bytes"
 	"image"
 	"image/color"
+	"image/png"
 	"math"
+	"sync"
 
+	"github.com/ronoaldo/driveway/internal/assets"
 	"github.com/ronoaldo/driveway/internal/model"
 )
 
@@ -24,7 +28,6 @@ var (
 	ColorStateError = color.NRGBA{R: 0xE7, G: 0x4C, B: 0x3C, A: 0xFF}
 
 	colorBadgeBorder = color.NRGBA{R: 0x16, G: 0x20, B: 0x2A, A: 0xFF}
-	colorPureWhite   = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}
 )
 
 // IconPixmap represents a D-Bus StatusNotifierItem pixmap matching signature (iiay).
@@ -64,13 +67,42 @@ func WarningBadgeColor() color.NRGBA {
 	return ColorStateWarning
 }
 
+var (
+	baseLogoOnce sync.Once
+	baseLogoImg  *image.NRGBA
+)
+
+func loadBaseLogo() *image.NRGBA {
+	baseLogoOnce.Do(func() {
+		decoded, err := png.Decode(bytes.NewReader(assets.DrivewayLogo128PNG))
+		if err != nil {
+			return
+		}
+		if nrgba, ok := decoded.(*image.NRGBA); ok {
+			baseLogoImg = nrgba
+			return
+		}
+		b := decoded.Bounds()
+		dst := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				dst.Set(x-b.Min.X, y-b.Min.Y, decoded.At(x, y))
+			}
+		}
+		baseLogoImg = dst
+	})
+	return baseLogoImg
+}
+
 // RenderStateIcon renders a 4x4 supersampled anti-aliased driveway status icon of size x size pixels
+// using the canonical project logo from internal/assets with a bottom-right status badge,
 // encoded as big-endian ARGB32 per the org.kde.StatusNotifierItem specification.
 func RenderStateIcon(state model.SyncState, size int) IconPixmap {
 	if size <= 0 {
 		return IconPixmap{}
 	}
 
+	base := loadBaseLogo()
 	img := image.NewNRGBA(image.Rect(0, 0, size, size))
 
 	const samples = 4
@@ -82,12 +114,13 @@ func RenderStateIcon(state model.SyncState, size int) IconPixmap {
 			var accR, accG, accB, accA float64
 
 			for sy := 0; sy < samples; sy++ {
-				ny := ((float64(py)+(float64(sy)+0.5)*invSamples)/float64(size))*2.0 - 1.0
+				fy := (float64(py) + (float64(sy)+0.5)*invSamples) / float64(size)
+				ny := fy*2.0 - 1.0
 				for sx := 0; sx < samples; sx++ {
-					nx := ((float64(px)+(float64(sx)+0.5)*invSamples)/float64(size))*2.0 - 1.0
+					fx := (float64(px) + (float64(sx)+0.5)*invSamples) / float64(size)
+					nx := fx*2.0 - 1.0
 
-					r, g, b, a := sampleStateIcon(state, nx, ny)
-					// Accumulate premultiplied for accurate subpixel anti-aliasing.
+					r, g, b, a := sampleStateIcon(base, state, fx, fy, nx, ny)
 					accR += r * a
 					accG += g * a
 					accB += b * a
@@ -111,7 +144,7 @@ func RenderStateIcon(state model.SyncState, size int) IconPixmap {
 	return nrgbaToARGB32(img)
 }
 
-func sampleStateIcon(state model.SyncState, x, y float64) (r, g, b, a float64) {
+func sampleStateIcon(base *image.NRGBA, state model.SyncState, fx, fy, nx, ny float64) (r, g, b, a float64) {
 	// 1. Corner status indicator badge (bottom-right) takes visual priority.
 	const (
 		badgeCX     = 0.54
@@ -121,7 +154,7 @@ func sampleStateIcon(state model.SyncState, x, y float64) (r, g, b, a float64) {
 		badgeRingR  = 0.275
 		badgeCoreR  = 0.205
 	)
-	badgeDist := math.Hypot(x-badgeCX, y-badgeCY)
+	badgeDist := math.Hypot(nx-badgeCX, ny-badgeCY)
 	if badgeDist <= badgeOuterR {
 		c := colorBadgeBorder
 		switch state {
@@ -145,112 +178,61 @@ func sampleStateIcon(state model.SyncState, x, y float64) (r, g, b, a float64) {
 		return rgbaFloat(c)
 	}
 
-	// 2. Base icon shape: soft rounded hexagon in #1D99F3 with subtle #00ADD8 rim accent.
-	const (
-		hexCX      = -0.05
-		hexCY      = -0.03
-		hexRadius  = 0.72
-		hexCornerR = 0.14
-		hexRimW    = 0.065
-	)
-	hexSDF := roundedHexagonSDF(x-hexCX, y-hexCY, hexRadius, hexCornerR)
-	if hexSDF > 0 {
+	// 2. Sample canonical project logo from internal/assets.
+	return sampleBilinear(base, fx, fy)
+}
+
+func sampleBilinear(img *image.NRGBA, fx, fy float64) (r, g, b, a float64) {
+	if img == nil {
+		return 0, 0, 0, 0
+	}
+	bounds := img.Bounds()
+	w := bounds.Dx()
+	h := bounds.Dy()
+	if w <= 0 || h <= 0 {
 		return 0, 0, 0, 0
 	}
 
-	// 3. Two subtle, crisp white bidirectional sync arrows inside the hexagon.
-	if inBidirectionalArrows(x, y) {
-		return rgbaFloat(colorPureWhite)
+	gx := fx*float64(w) - 0.5
+	gy := fy*float64(h) - 0.5
+
+	x0 := int(math.Floor(gx))
+	y0 := int(math.Floor(gy))
+	tx := gx - float64(x0)
+	ty := gy - float64(y0)
+
+	at := func(x, y int) (float64, float64, float64, float64) {
+		if x < 0 || x >= w || y < 0 || y >= h {
+			return 0, 0, 0, 0
+		}
+		c := img.NRGBAAt(bounds.Min.X+x, bounds.Min.Y+y)
+		return rgbaFloat(c)
 	}
 
-	if hexSDF > -hexRimW {
-		return rgbaFloat(ColorBrandCyan)
+	r00, g00, b00, a00 := at(x0, y0)
+	r10, g10, b10, a10 := at(x0+1, y0)
+	r01, g01, b01, a01 := at(x0, y0+1)
+	r11, g11, b11, a11 := at(x0+1, y0+1)
+
+	w00 := (1 - tx) * (1 - ty)
+	w10 := tx * (1 - ty)
+	w01 := (1 - tx) * ty
+	w11 := tx * ty
+
+	// Premultiply before interpolating to avoid dark fringes on transparent edges.
+	pa := a00*w00 + a10*w10 + a01*w01 + a11*w11
+	if pa <= 0 {
+		return 0, 0, 0, 0
 	}
-	return rgbaFloat(ColorBrandBlue)
+	pr := r00*a00*w00 + r10*a10*w10 + r01*a01*w01 + r11*a11*w11
+	pg := g00*a00*w00 + g10*a10*w10 + g01*a01*w01 + g11*a11*w11
+	pb := b00*a00*w00 + b10*a10*w10 + b01*a01*w01 + b11*a11*w11
+
+	return pr / pa, pg / pa, pb / pa, pa
 }
 
-// inBidirectionalArrows draws two clean parallel vertical arrows (↑ on left, ↓ on right)
-// centered inside the base hexagon, sized to remain crisp at 22x22px.
-func inBidirectionalArrows(x, y float64) bool {
-	const shaftRadius = 0.060
-
-	// Left upward arrow (↑) around x = -0.22.
-	if distSegment(x, y, -0.22, 0.23, -0.22, -0.18) <= shaftRadius {
-		return true
-	}
-	if pointInTriangle(x, y, -0.22, -0.35, -0.38, -0.11, -0.06, -0.11) {
-		return true
-	}
-
-	// Right downward arrow (↓) around x = +0.12.
-	if distSegment(x, y, 0.12, -0.27, 0.12, 0.14) <= shaftRadius {
-		return true
-	}
-	if pointInTriangle(x, y, 0.12, 0.31, -0.04, 0.07, 0.28, 0.07) {
-		return true
-	}
-
-	return false
-}
-
-// roundedHexagonSDF returns the signed distance to a pointy-top regular hexagon
-// with the given inradius and corner rounding radius. Negative values are inside.
-func roundedHexagonSDF(x, y, inradius, cornerR float64) float64 {
-	const (
-		kx = -0.8660254037844386 // -sqrt(3)/2
-		ky = 0.5
-		kz = 0.5773502691896258 // 1/sqrt(3)
-	)
-	r := inradius - cornerR
-	px := math.Abs(x)
-	py := math.Abs(y)
-
-	d := 2.0 * math.Min(kx*px+ky*py, 0.0)
-	px -= d * kx
-	py -= d * ky
-
-	limit := kz * r
-	if px < -limit {
-		px = -limit
-	} else if px > limit {
-		px = limit
-	}
-	py -= r
-
-	return math.Hypot(px, py)*math.Copysign(1.0, py) - cornerR
-}
-
-func rgbaFloat(c color.NRGBA) (r, g, b, a float64) {
+func rgbaFloat(c color.NRGBA) (float64, float64, float64, float64) {
 	return float64(c.R) / 255.0, float64(c.G) / 255.0, float64(c.B) / 255.0, float64(c.A) / 255.0
-}
-
-func distSegment(px, py, ax, ay, bx, by float64) float64 {
-	dx, dy := bx-ax, by-ay
-	lenSq := dx*dx + dy*dy
-	if lenSq == 0 {
-		return math.Hypot(px-ax, py-ay)
-	}
-	t := ((px-ax)*dx + (py-ay)*dy) / lenSq
-	if t < 0 {
-		t = 0
-	} else if t > 1 {
-		t = 1
-	}
-	cx, cy := ax+t*dx, ay+t*dy
-	return math.Hypot(px-cx, py-cy)
-}
-
-func pointInTriangle(px, py, ax, ay, bx, by, cx, cy float64) bool {
-	d1 := cross2D(px, py, ax, ay, bx, by)
-	d2 := cross2D(px, py, bx, by, cx, cy)
-	d3 := cross2D(px, py, cx, cy, ax, ay)
-	hasNeg := (d1 < 0) || (d2 < 0) || (d3 < 0)
-	hasPos := (d1 > 0) || (d2 > 0) || (d3 > 0)
-	return !(hasNeg && hasPos)
-}
-
-func cross2D(px, py, ax, ay, bx, by float64) float64 {
-	return (px-bx)*(ay-by) - (ax-bx)*(py-by)
 }
 
 func clampByte(v float64) uint8 {
@@ -265,27 +247,20 @@ func clampByte(v float64) uint8 {
 
 func nrgbaToARGB32(img *image.NRGBA) IconPixmap {
 	b := img.Bounds()
-	w, h := b.Dx(), b.Dy()
+	w := b.Dx()
+	h := b.Dy()
 	data := make([]byte, w*h*4)
-
-	dst := 0
+	off := 0
 	for y := b.Min.Y; y < b.Max.Y; y++ {
 		for x := b.Min.X; x < b.Max.X; x++ {
-			off := img.PixOffset(x, y)
-			r := img.Pix[off]
-			g := img.Pix[off+1]
-			bl := img.Pix[off+2]
-			a := img.Pix[off+3]
-
-			// Network byte order (big-endian) ARGB32: A, R, G, B.
-			data[dst] = a
-			data[dst+1] = r
-			data[dst+2] = g
-			data[dst+3] = bl
-			dst += 4
+			c := img.NRGBAAt(x, y)
+			data[off] = c.A
+			data[off+1] = c.R
+			data[off+2] = c.G
+			data[off+3] = c.B
+			off += 4
 		}
 	}
-
 	return IconPixmap{
 		Width:  int32(w),
 		Height: int32(h),

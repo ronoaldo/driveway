@@ -12,3 +12,8 @@ var DrivewayLogoSVG string
 //
 //go:embed driveway.svg
 var DrivewayLogoBytes []byte
+
+// DrivewayLogo128PNG is the 128x128 PNG rendering of driveway.svg.
+//
+//go:embed driveway-128.png
+var DrivewayLogo128PNG []byte
