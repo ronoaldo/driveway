@@ -26,4 +26,8 @@ func TestDrivewayLogoMatchesPackagingSVG(t *testing.T) {
 	if !bytes.Equal(pkgBytes, DrivewayLogoBytes) {
 		t.Fatalf("internal/assets/driveway.svg drifted from packaging/linux/driveway.svg")
 	}
+
+	if !strings.Contains(DrivewayErrorSVG, "<svg") || !strings.Contains(DrivewayErrorSVG, "#DA4453") {
+		t.Fatalf("DrivewayErrorSVG missing expected SVG error badge markers")
+	}
 }

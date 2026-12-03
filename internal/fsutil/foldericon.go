@@ -11,9 +11,42 @@ import (
 )
 
 const (
-	folderIconFilename = "driveway-folder.svg"
-	directoryEntryName = ".directory"
+	folderIconFilename        = "driveway-folder.svg"
+	shortcutErrorIconFilename = "driveway-error.svg"
+	directoryEntryName        = ".directory"
 )
+
+func resolveDataDir(dataDir string) (string, error) {
+	if trimmed := strings.TrimSpace(dataDir); trimmed != "" {
+		return trimmed, nil
+	}
+	dataHome := os.Getenv("XDG_DATA_HOME")
+	if dataHome == "" || !filepath.IsAbs(dataHome) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("fsutil: resolve home for icon: %w", err)
+		}
+		dataHome = filepath.Join(home, ".local", "share")
+	}
+	return filepath.Join(dataHome, "driveway"), nil
+}
+
+// EnsureShortcutErrorIcon installs the driveway error-badged SVG icon in dataDir
+// and returns its absolute file path.
+func EnsureShortcutErrorIcon(dataDir string) (string, error) {
+	resolved, err := resolveDataDir(dataDir)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(resolved, 0o700); err != nil {
+		return "", fmt.Errorf("fsutil: create data dir %q: %w", resolved, err)
+	}
+	iconPath := filepath.Join(resolved, shortcutErrorIconFilename)
+	if _, _, err := WriteFileAtomic(iconPath, strings.NewReader(assets.DrivewayErrorSVG), 0o644); err != nil {
+		return "", fmt.Errorf("fsutil: write shortcut error icon %q: %w", iconPath, err)
+	}
+	return iconPath, nil
+}
 
 // EnsureFolderIcon installs the driveway folder overlay icon SVG in dataDir and
 // writes a FreeDesktop/KDE `.directory` file inside localRoot referencing it.
@@ -27,17 +60,11 @@ func EnsureFolderIcon(localRoot, dataDir string) error {
 		return fmt.Errorf("fsutil: create local root %q: %w", localRoot, err)
 	}
 
-	if strings.TrimSpace(dataDir) == "" {
-		dataHome := os.Getenv("XDG_DATA_HOME")
-		if dataHome == "" || !filepath.IsAbs(dataHome) {
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return fmt.Errorf("fsutil: resolve home for folder icon: %w", err)
-			}
-			dataHome = filepath.Join(home, ".local", "share")
-		}
-		dataDir = filepath.Join(dataHome, "driveway")
+	resolved, err := resolveDataDir(dataDir)
+	if err != nil {
+		return err
 	}
+	dataDir = resolved
 
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return fmt.Errorf("fsutil: create data dir %q: %w", dataDir, err)

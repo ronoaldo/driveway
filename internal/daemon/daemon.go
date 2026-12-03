@@ -1178,6 +1178,7 @@ func (d *Daemon) newAccountEngine(accountID, email string, cfg model.Config, st 
 	return syncer.NewEngine(syncer.Options{
 		Config:        cfg,
 		Store:         st,
+		DataDir:       d.paths.DataDir,
 		TrashDataHome: d.opts.TrashDataHome,
 		Debounce:      d.opts.Debounce,
 		Now:           d.opts.Now,

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1039,6 +1040,102 @@ func TestExportSizeLimitFallsBackToExportLinks(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(localRoot, email, "Drive", "Deck.odp")); err != nil || string(data) != "odp-via-export-links" {
 		t.Fatalf("expected Deck.odp from exportLinks, err=%v data=%q", err, string(data))
+	}
+}
+
+func TestPermanentExportFailureFallsBackToErrorDesktopShortcut(t *testing.T) {
+	srv := fakedrive.NewServer()
+	defer srv.Close()
+	const email = "fallback@example.com"
+	srv.SetAccountEmail(email)
+
+	srv.AddWorkspaceFile("Deck", "root", drive.SlideMime, map[string][]byte{
+		"application/vnd.oasis.opendocument.presentation":                           []byte("unused"),
+		"application/vnd.openxmlformats-officedocument.presentationml.presentation": []byte("pptx-ok"),
+	})
+
+	baseClient := drive.NewHTTPClient(nil,
+		drive.WithBaseURL(srv.URL()+"/drive/v3"),
+		drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+		drive.WithRetryBaseDelay(time.Millisecond),
+	)
+	client := &mockExportControlClient{
+		Client: baseClient,
+		exportErr: &drive.APIError{
+			StatusCode: http.StatusBadRequest,
+			Reason:     "badRequest",
+			Message:    "Bad Request",
+		},
+		exportLinkErr: &drive.APIError{
+			StatusCode: http.StatusBadRequest,
+			Reason:     "badRequest",
+			Message:    "Bad Request",
+		},
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	localRoot := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	cfg := model.Config{
+		LocalRoot:           localRoot,
+		PollIntervalSec:     30,
+		FullScanIntervalMin: 15,
+		WorkspaceMode:       model.WorkspaceDownloadOnly,
+		ExportFormat:        model.FormatODF,
+		SyncAllMyDrive:      true,
+		SyncRootFiles:       true,
+	}
+	eng := syncer.NewEngine(syncer.Options{
+		Config:        cfg,
+		Drive:         client,
+		Store:         st,
+		DataDir:       dataDir,
+		TrashDataHome: t.TempDir(),
+	})
+	eng.SetDriveClient(client, email)
+
+	if err := eng.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce 1 failed: %v", err)
+	}
+
+	desktopPath := filepath.Join(localRoot, email, "Drive", "Deck.desktop")
+	desktopBytes, err := os.ReadFile(desktopPath)
+	if err != nil {
+		t.Fatalf("expected fallback Deck.desktop: %v", err)
+	}
+	wantIcon := filepath.Join(dataDir, "driveway-error.svg")
+	if !strings.Contains(string(desktopBytes), "Icon="+wantIcon+"\n") {
+		t.Fatalf("expected error icon in Deck.desktop, got:\n%s", string(desktopBytes))
+	}
+	if _, err := os.Stat(wantIcon); err != nil {
+		t.Fatalf("expected %s to exist: %v", wantIcon, err)
+	}
+
+	callsAfterFirst := client.exportCalls.Load()
+	if err := eng.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce 2 failed: %v", err)
+	}
+	if got := client.exportCalls.Load(); got != callsAfterFirst {
+		t.Fatalf("expected no retry of failing export while remote unchanged: got %d calls, want %d", got, callsAfterFirst)
+	}
+
+	// Switching to OOXML (.pptx) should re-attempt export and replace Deck.desktop with Deck.pptx.
+	client.exportErr = nil
+	cfg.ExportFormat = model.FormatOOXML
+	eng.UpdateConfig(cfg)
+	if err := eng.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce 3 (OOXML) failed: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(localRoot, email, "Drive", "Deck.pptx")); err != nil || string(data) != "pptx-ok" {
+		t.Fatalf("expected Deck.pptx after format switch, err=%v data=%q", err, string(data))
+	}
+	if _, err := os.Stat(desktopPath); !os.IsNotExist(err) {
+		t.Fatalf("expected Deck.desktop removed after successful pptx export, stat err=%v", err)
 	}
 }
 

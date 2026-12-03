@@ -63,18 +63,27 @@ type Change struct {
 // APIError represents an unsuccessful HTTP response from the Google Drive API.
 type APIError struct {
 	StatusCode int
+	Reason     string
 	Message    string
 	Body       string
 }
 
 func (e *APIError) Error() string {
+	reason := ""
+	if e.Reason != "" {
+		reason = " (" + e.Reason + ")"
+	}
 	if e.Message != "" {
-		return fmt.Sprintf("drive API HTTP %d: %s", e.StatusCode, e.Message)
+		return fmt.Sprintf("drive API HTTP %d%s: %s", e.StatusCode, reason, e.Message)
 	}
 	if e.Body != "" {
-		return fmt.Sprintf("drive API HTTP %d: %s", e.StatusCode, e.Body)
+		body := e.Body
+		if len(body) > 240 {
+			body = body[:240] + "..."
+		}
+		return fmt.Sprintf("drive API HTTP %d%s: %s", e.StatusCode, reason, body)
 	}
-	return fmt.Sprintf("drive API HTTP %d", e.StatusCode)
+	return fmt.Sprintf("drive API HTTP %d%s", e.StatusCode, reason)
 }
 
 // IsNotFound reports whether err represents an HTTP 404 response from the Drive API.
@@ -91,6 +100,31 @@ func IsExportSizeLimitError(err error) bool {
 	}
 	msg := strings.ToLower(apiErr.Message + " " + apiErr.Body)
 	return strings.Contains(msg, "too large to be exported") || strings.Contains(msg, "exportsizelimitexceeded")
+}
+
+// IsExportLinkRetryableError reports whether an ExportFile failure may succeed via exportLinks.
+func IsExportLinkRetryableError(err error) bool {
+	if IsExportSizeLimitError(err) {
+		return true
+	}
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest
+}
+
+// IsPermanentExportError reports whether err represents a non-transient Drive API
+// error during Workspace export (such as HTTP 400 Bad Request) where retrying
+// the same export is unlikely to succeed.
+func IsPermanentExportError(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.StatusCode {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnsupportedMediaType:
+		return true
+	default:
+		return false
+	}
 }
 
 // ExportLinkClient is an optional extension of Client that supports exporting
@@ -687,10 +721,29 @@ func parseAPIError(resp *http.Response) *APIError {
 	var envelope struct {
 		Error struct {
 			Message string `json:"message"`
+			Errors  []struct {
+				Reason string `json:"reason"`
+			} `json:"errors"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal(bodyBytes, &envelope); err == nil && envelope.Error.Message != "" {
-		apiErr.Message = envelope.Error.Message
+	if err := json.Unmarshal(bodyBytes, &envelope); err == nil {
+		if envelope.Error.Message != "" {
+			apiErr.Message = envelope.Error.Message
+		}
+		if len(envelope.Error.Errors) > 0 {
+			apiErr.Reason = strings.TrimSpace(envelope.Error.Errors[0].Reason)
+		}
+	}
+	if apiErr.Message == "" {
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		lowerBody := strings.ToLower(apiErr.Body)
+		if strings.Contains(ct, "text/html") || strings.HasPrefix(lowerBody, "<!doctype") || strings.HasPrefix(lowerBody, "<html") {
+			if st := http.StatusText(resp.StatusCode); st != "" {
+				apiErr.Message = st
+			} else {
+				apiErr.Message = "HTML error response"
+			}
+		}
 	}
 	return apiErr
 }

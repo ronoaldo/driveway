@@ -37,6 +37,7 @@ type Options struct {
 	Config        model.Config
 	Drive         drive.Client
 	Store         *store.Store
+	DataDir       string
 	TrashDataHome string
 	Debounce      time.Duration
 	Now           func() time.Time
@@ -58,6 +59,7 @@ type itemFailure struct {
 // periodic full scans, selective folder management, and 3-way reconciliation.
 type Engine struct {
 	store         *store.Store
+	dataDir       string
 	trashDataHome string
 	debounce      time.Duration
 	nowFn         func() time.Time
@@ -110,6 +112,7 @@ func NewEngine(opts Options) *Engine {
 
 	return &Engine{
 		store:            opts.Store,
+		dataDir:          opts.DataDir,
 		trashDataHome:    opts.TrashDataHome,
 		debounce:         debounce,
 		nowFn:            nowFn,
@@ -536,6 +539,7 @@ func (e *Engine) runSyncPass(ctx context.Context, client drive.Client, cfg model
 		Config:        cfg,
 		AccountEmail:  accountEmail,
 		Scopes:        scopes,
+		DataDir:       e.dataDir,
 		TrashDataHome: e.trashDataHome,
 		Changes:       changes,
 		FullScan:      fullScan,

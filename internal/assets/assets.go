@@ -17,3 +17,8 @@ var DrivewayLogoBytes []byte
 //
 //go:embed driveway-128.png
 var DrivewayLogo128PNG []byte
+
+// DrivewayErrorSVG is the driveway logo with a bottom-right error/exclamation badge.
+//
+//go:embed driveway-error.svg
+var DrivewayErrorSVG string

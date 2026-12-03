@@ -804,3 +804,54 @@ func TestClient_ExportFileViaLinkAndSizeLimitError(t *testing.T) {
 		t.Fatalf("unexpected ExportFileViaLink payload: %q", linkBuf.String())
 	}
 }
+
+func TestClient_APIErrorReasonAndExportHelpers(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"code":400,"message":"Bad Request","errors":[{"reason":"badRequest","message":"Bad Request"}]}}`))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(srv)
+	var buf bytes.Buffer
+	err := c.ExportFile(context.Background(), "slide-bad", "application/vnd.oasis.opendocument.presentation", &buf)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "400 (badRequest): Bad Request") {
+		t.Fatalf("unexpected error string: %v", err)
+	}
+	if !IsExportLinkRetryableError(err) {
+		t.Fatalf("expected IsExportLinkRetryableError(400) == true")
+	}
+	if !IsPermanentExportError(err) {
+		t.Fatalf("expected IsPermanentExportError(400) == true")
+	}
+
+	raw := string(FormatDesktopShortcutWithIcon("Deck", "https://docs.google.com/presentation/d/123/edit", "/tmp/driveway-error.svg"))
+	if !strings.Contains(raw, "Icon=/tmp/driveway-error.svg\n") {
+		t.Fatalf("expected custom Icon in .desktop shortcut, got:\n%s", raw)
+	}
+}
+
+func TestClient_HTMLAPIErrorSanitized(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`<!DOCTYPE html><html><body>Google Docs encountered an error</body></html>`))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(srv)
+	var buf bytes.Buffer
+	err := c.DownloadFile(context.Background(), "bad-html", &buf)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if strings.Contains(err.Error(), "<html") || strings.Contains(err.Error(), "<!DOCTYPE") {
+		t.Fatalf("expected HTML stripped from error string, got: %v", err)
+	}
+	if err.Error() != "drive API HTTP 500: Internal Server Error" {
+		t.Fatalf("unexpected error string: %v", err)
+	}
+}

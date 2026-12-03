@@ -174,9 +174,19 @@ func ensureExtension(name, ext string) string {
 
 // FormatDesktopShortcut produces a valid FreeDesktop Type=Link .desktop entry pointing to webViewLink.
 func FormatDesktopShortcut(name, webViewLink string) []byte {
+	return FormatDesktopShortcutWithIcon(name, webViewLink, "")
+}
+
+// FormatDesktopShortcutWithIcon produces a valid FreeDesktop Type=Link .desktop entry
+// pointing to webViewLink with a custom Icon value (defaulting to "text-html" when empty).
+func FormatDesktopShortcutWithIcon(name, webViewLink, icon string) []byte {
 	cleanName := sanitizeDesktopValue(name)
 	cleanURL := sanitizeDesktopValue(webViewLink)
-	content := fmt.Sprintf("[Desktop Entry]\nVersion=1.0\nType=Link\nName=%s\nURL=%s\nIcon=text-html\n", cleanName, cleanURL)
+	cleanIcon := sanitizeDesktopValue(icon)
+	if cleanIcon == "" {
+		cleanIcon = "text-html"
+	}
+	content := fmt.Sprintf("[Desktop Entry]\nVersion=1.0\nType=Link\nName=%s\nURL=%s\nIcon=%s\n", cleanName, cleanURL, cleanIcon)
 	return []byte(content)
 }
 

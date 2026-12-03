@@ -53,3 +53,26 @@ func TestEnsureFolderIcon(t *testing.T) {
 		t.Fatalf("custom .directory was overwritten: got %q, want %q", string(got), custom)
 	}
 }
+
+func TestEnsureShortcutErrorIcon(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+
+	iconPath, err := EnsureShortcutErrorIcon(dataDir)
+	if err != nil {
+		t.Fatalf("EnsureShortcutErrorIcon() error = %v", err)
+	}
+	wantPath := filepath.Join(dataDir, "driveway-error.svg")
+	if iconPath != wantPath {
+		t.Fatalf("EnsureShortcutErrorIcon() = %q, want %q", iconPath, wantPath)
+	}
+	svgBytes, err := os.ReadFile(iconPath)
+	if err != nil {
+		t.Fatalf("read shortcut error icon svg: %v", err)
+	}
+	if !strings.Contains(string(svgBytes), "<svg") || !strings.Contains(string(svgBytes), "#DA4453") {
+		t.Fatalf("unexpected shortcut error icon svg content")
+	}
+}

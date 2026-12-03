@@ -40,6 +40,7 @@ type reconcileParams struct {
 	Config        model.Config
 	AccountEmail  string
 	Scopes        []syncScope
+	DataDir       string
 	TrashDataHome string
 	Changes       []drive.Change
 	FullScan      bool
@@ -83,6 +84,7 @@ type reconciler struct {
 	cfg          model.Config
 	accountEmail string
 	scopes       []syncScope
+	dataDir      string
 	trashHome    string
 	nowFn        func() time.Time
 	suppressFn   func(relPath string)
@@ -170,6 +172,7 @@ func reconcileWithResult(ctx context.Context, params reconcileParams) (reconcile
 		cfg:               params.Config,
 		accountEmail:      params.AccountEmail,
 		scopes:            params.Scopes,
+		dataDir:           params.DataDir,
 		trashHome:         params.TrashDataHome,
 		nowFn:             nowFn,
 		suppressFn:        params.Suppress,
@@ -1910,7 +1913,7 @@ func (r *reconciler) reconcileLocalRenames() error {
 
 		if b.IsWorkspace {
 			if r.cfg.WorkspaceMode != model.WorkspaceBidirectional ||
-				b.ExportedFormat == "" || b.ExportedFormat == "desktop" ||
+				b.ExportedFormat == "" || isDesktopExportFormat(b.ExportedFormat) ||
 				b.LocalSize <= 0 || b.LocalMD5 == "" {
 				continue
 			}
@@ -2102,6 +2105,14 @@ func (r *reconciler) reconcileBothPresent(b *model.SyncNode, loc *localItem, rem
 		return err
 	}
 	rChanged := remoteChanged(b, &rem.File)
+	if rem.IsWorkspace && !rChanged && b.ExportedFormat == fallbackDesktopFormat(rem.ExportedFormat) {
+		rem.ExportedFormat = b.ExportedFormat
+		fallbackRel := fallbackDesktopRelPath(rem.RelPath)
+		if r.remote != nil {
+			fallbackRel = r.allocateRemotePath(parentRel(rem.RelPath), filepath.Base(fallbackRel), rem.File.ID, r.remote)
+		}
+		rem.RelPath = fallbackRel
+	}
 	formatChanged := rem.IsWorkspace && rem.ExportedFormat != b.ExportedFormat
 	remoteRenamed := rem.RelPath != b.LocalRelPath
 
@@ -2141,11 +2152,9 @@ func (r *reconciler) reconcileBothPresent(b *model.SyncNode, loc *localItem, rem
 		if err := r.pullRemoteFile(rem); err != nil {
 			return err
 		}
-		if remoteRenamed || formatChanged {
-			if rem.RelPath != b.LocalRelPath {
-				r.suppress(b.LocalRelPath)
-				_ = os.Remove(r.absPath(b.LocalRelPath))
-			}
+		if rem.RelPath != b.LocalRelPath {
+			r.suppress(b.LocalRelPath)
+			_ = os.Remove(r.absPath(b.LocalRelPath))
 		}
 		return nil
 
@@ -2166,7 +2175,7 @@ func (r *reconciler) reconcileBothPresent(b *model.SyncNode, loc *localItem, rem
 		}
 
 		// Google Workspace file edited locally while unchanged remotely.
-		if r.cfg.WorkspaceMode == model.WorkspaceShortcut || b.ExportedFormat == "desktop" {
+		if r.cfg.WorkspaceMode == model.WorkspaceShortcut || isDesktopExportFormat(b.ExportedFormat) {
 			if formatChanged {
 				if err := r.pullRemoteFile(rem); err != nil {
 					return err
@@ -2384,6 +2393,59 @@ func (r *reconciler) resolveConflict(loc *localItem, rem *remoteItem) error {
 	return nil
 }
 
+const fallbackDesktopPrefix = "desktop:"
+
+func fallbackDesktopFormat(targetFmt string) string {
+	if targetFmt == "" {
+		return "desktop"
+	}
+	return fallbackDesktopPrefix + targetFmt
+}
+
+func isDesktopExportFormat(f string) bool {
+	return f == "desktop" || strings.HasPrefix(f, fallbackDesktopPrefix)
+}
+
+func fallbackDesktopRelPath(relPath string) string {
+	ext := filepath.Ext(relPath)
+	stem := strings.TrimSuffix(relPath, ext)
+	if stem == "" {
+		return relPath + ".desktop"
+	}
+	return stem + ".desktop"
+}
+
+func (r *reconciler) resolveRemoteWebViewLink(rem *remoteItem) string {
+	if rem.File.WebViewLink != "" {
+		return rem.File.WebViewLink
+	}
+	if fresh, gErr := r.client.GetFile(r.ctx, rem.File.ID); gErr == nil && fresh != nil {
+		rem.File = *fresh
+		return fresh.WebViewLink
+	}
+	return ""
+}
+
+func (r *reconciler) writeErrorDesktopShortcut(rem *remoteItem, targetFmt string) (string, int64, error) {
+	webURL := r.resolveRemoteWebViewLink(rem)
+	icon := "dialog-warning"
+	if p, iconErr := fsutil.EnsureShortcutErrorIcon(r.dataDir); iconErr == nil && p != "" {
+		icon = p
+	}
+	fallbackRel := fallbackDesktopRelPath(rem.RelPath)
+	if r.remote != nil {
+		fallbackRel = r.allocateRemotePath(parentRel(rem.RelPath), filepath.Base(fallbackRel), rem.File.ID, r.remote)
+	}
+	if err := r.ensureLocalDir(parentRel(fallbackRel)); err != nil {
+		return "", 0, err
+	}
+	r.suppress(fallbackRel)
+	rem.RelPath = fallbackRel
+	rem.ExportedFormat = fallbackDesktopFormat(targetFmt)
+	content := drive.FormatDesktopShortcutWithIcon(rem.File.Name, webURL, icon)
+	return fsutil.WriteFileAtomic(r.absPath(fallbackRel), bytes.NewReader(content), 0o644)
+}
+
 func (r *reconciler) pullRemoteFile(rem *remoteItem) error {
 	r.reportProgress(rem.RelPath)
 
@@ -2402,14 +2464,8 @@ func (r *reconciler) pullRemoteFile(rem *remoteItem) error {
 	)
 
 	if rem.IsWorkspace {
-		if r.cfg.WorkspaceMode == model.WorkspaceShortcut || rem.ExportedFormat == "desktop" {
-			webURL := rem.File.WebViewLink
-			if webURL == "" {
-				if fresh, gErr := r.client.GetFile(r.ctx, rem.File.ID); gErr == nil && fresh != nil {
-					webURL = fresh.WebViewLink
-					rem.File = *fresh
-				}
-			}
+		if r.cfg.WorkspaceMode == model.WorkspaceShortcut || isDesktopExportFormat(rem.ExportedFormat) {
+			webURL := r.resolveRemoteWebViewLink(rem)
 			content := drive.FormatDesktopShortcut(rem.File.Name, webURL)
 			localMD5, size, err = fsutil.WriteFileAtomic(abs, bytes.NewReader(content), 0o644)
 			action = "export"
@@ -2417,13 +2473,7 @@ func (r *reconciler) pullRemoteFile(rem *remoteItem) error {
 		} else {
 			spec, ok := drive.ResolveExportSpec(rem.File.MimeType, r.cfg.ExportFormat)
 			if !ok {
-				webURL := rem.File.WebViewLink
-				if webURL == "" {
-					if fresh, gErr := r.client.GetFile(r.ctx, rem.File.ID); gErr == nil && fresh != nil {
-						webURL = fresh.WebViewLink
-						rem.File = *fresh
-					}
-				}
+				webURL := r.resolveRemoteWebViewLink(rem)
 				content := drive.FormatDesktopShortcut(rem.File.Name, webURL)
 				localMD5, size, err = fsutil.WriteFileAtomic(abs, bytes.NewReader(content), 0o644)
 				rem.ExportedFormat = "desktop"
@@ -2433,7 +2483,7 @@ func (r *reconciler) pullRemoteFile(rem *remoteItem) error {
 				localMD5, size, err = writeStreamAtomic(abs, 0o644, func(w io.Writer) error {
 					return r.client.ExportFile(r.ctx, rem.File.ID, spec.ExportMime, w)
 				})
-				if drive.IsExportSizeLimitError(err) {
+				if drive.IsExportLinkRetryableError(err) {
 					if linkClient, hasLinks := r.client.(drive.ExportLinkClient); hasLinks {
 						lMD5, lSize, lErr := writeStreamAtomic(abs, 0o644, func(w io.Writer) error {
 							return linkClient.ExportFileViaLink(r.ctx, rem.File.ID, spec.ExportMime, w)
@@ -2447,8 +2497,19 @@ func (r *reconciler) pullRemoteFile(rem *remoteItem) error {
 						}
 					}
 				}
-				action = "export"
-				detail = fmt.Sprintf("Exportado como .%s", rem.ExportedFormat)
+				if err != nil && r.ctx.Err() == nil && drive.IsPermanentExportError(err) {
+					targetFmt := rem.ExportedFormat
+					exportErr := err
+					localMD5, size, err = r.writeErrorDesktopShortcut(rem, targetFmt)
+					if err == nil {
+						abs = r.absPath(rem.RelPath)
+						action = "warning"
+						detail = fmt.Sprintf("Falha ao exportar como .%s (%v); atalho .desktop criado", targetFmt, exportErr)
+					}
+				} else {
+					action = "export"
+					detail = fmt.Sprintf("Exportado como .%s", rem.ExportedFormat)
+				}
 			}
 		}
 	} else {
