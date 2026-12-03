@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ronoaldo/driveway/internal/assets"
 	"github.com/ronoaldo/driveway/internal/fsutil"
 )
 
@@ -43,7 +44,7 @@ func ensureDesktopIcon(dataHome string, sysDataDirs []string) string {
 
 	userIconPath := filepath.Join(dataHome, filepath.FromSlash(appIconRelPath))
 	if err := os.MkdirAll(filepath.Dir(userIconPath), 0o755); err == nil {
-		if _, _, err := fsutil.WriteFileAtomic(userIconPath, strings.NewReader(fsutil.FolderIconSVG), 0o644); err != nil {
+		if _, _, err := fsutil.WriteFileAtomic(userIconPath, strings.NewReader(assets.DrivewayLogoSVG), 0o644); err != nil {
 			userIconPath = ""
 		}
 	} else {

@@ -1,4 +1,7 @@
-# driveway
+<h1>
+  <img src="internal/assets/driveway-64.png" alt="driveway" width="48" height="48" align="absmiddle">
+  driveway
+</h1>
 
 > Sincronizador bidirecional de Google Drive para Linux, leve e escrito em Go puro, pensado para segurança de dados, múltiplas contas e fluxos nativos com OpenDocument.
 
@@ -30,7 +33,7 @@ Repositório oficial: [https://github.com/ronoaldo/driveway](https://github.com/
 
 O **driveway** adota uma identidade visual minimalista inspirada no **KDE Breeze** e no **Go**:
 
-- **Logotipo:** hexágono arredondado geométrico com setas bidirecionais de sincronização (`packaging/linux/driveway.svg`).
+- **Logotipo:** hexágono arredondado geométrico com setas bidirecionais de sincronização (`internal/assets/driveway.svg`, com versões PNG em `32x32`, `64x64` e `128x128` no mesmo diretório e cópia de empacotamento em `packaging/linux/driveway.svg`).
 - **Paleta semântica oficial:**
   - Primária / Sincronizando: `#1D99F3` (acento secundário `#00ADD8`)
   - Sincronizado / Sucesso: `#27AE60`

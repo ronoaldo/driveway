@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ronoaldo/driveway/internal/assets"
 	"github.com/ronoaldo/driveway/internal/ipc"
 )
 
@@ -241,6 +242,7 @@ func (s *Server) buildHandler() http.Handler {
 
 	mux.HandleFunc("GET /auth", s.handleAuth)
 	mux.HandleFunc("GET /{$}", s.handleIndex)
+	mux.HandleFunc("GET /driveway.svg", s.handleLogoSVG)
 	mux.HandleFunc("GET /styles.css", s.handleStaticAsset("static/styles.css", "text/css; charset=utf-8"))
 	mux.HandleFunc("GET /js/{path...}", s.handleStaticJS)
 
@@ -501,6 +503,13 @@ func writeJSON(w http.ResponseWriter, statusCode int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func (s *Server) handleLogoSVG(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(assets.DrivewayLogoBytes)
+}
+
 func renderUnauthorizedHTML(w http.ResponseWriter, statusCode int) {
 	const page = `<!DOCTYPE html>
 <html lang="pt-BR">
@@ -508,6 +517,7 @@ func renderUnauthorizedHTML(w http.ResponseWriter, statusCode int) {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Sessão inválida — driveway</title>
+  <link rel="icon" type="image/svg+xml" href="/driveway.svg">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body class="unauth-body">

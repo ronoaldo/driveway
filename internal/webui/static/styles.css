@@ -211,30 +211,11 @@ code,
   min-width: 0;
 }
 
-.brand-mark {
+.brand-logo {
   width: 32px;
   height: 32px;
-  border-radius: var(--radius);
-  background: linear-gradient(135deg, var(--accent), var(--accent-secondary));
-  color: #ffffff;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.brand-logo {
-  width: 20px;
-  height: 20px;
   display: block;
-}
-
-.brand-logo-hex {
-  opacity: 0.92;
-}
-
-.brand-logo-arrows {
-  opacity: 1;
+  flex-shrink: 0;
 }
 
 .brand-copy {

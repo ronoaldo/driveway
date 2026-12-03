@@ -6,36 +6,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/ronoaldo/driveway/internal/assets"
 )
 
 const (
 	folderIconFilename = "driveway-folder.svg"
 	directoryEntryName = ".directory"
 )
-
-// FolderIconSVG is the driveway project logo (KDE Breeze + Go palette rounded
-// hexagon badge with bidirectional sync arrows) used for the local sync root.
-const FolderIconSVG = `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="driveway">
-  <defs>
-    <linearGradient id="drivewayBg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#1D99F3"/>
-      <stop offset="100%" stop-color="#00ADD8"/>
-    </linearGradient>
-  </defs>
-
-  <!-- Rounded hexagon badge in KDE Breeze + Go palette -->
-  <path d="M54 15.8Q64 10 74 15.8L100.8 31.2Q110.8 37 110.8 48.5V79.5Q110.8 91 100.8 96.8L74 112.2Q64 118 54 112.2L27.2 96.8Q17.2 91 17.2 79.5V48.5Q17.2 37 27.2 31.2Z" fill="url(#drivewayBg)"/>
-
-  <!-- Bidirectional sync arrows -->
-  <g fill="none" stroke="#FFFFFF" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M40 48H86"/>
-    <path d="M75 38L86 48L75 58"/>
-    <path d="M88 80H42"/>
-    <path d="M53 70L42 80L53 90"/>
-  </g>
-</svg>
-`
 
 // EnsureFolderIcon installs the driveway folder overlay icon SVG in dataDir and
 // writes a FreeDesktop/KDE `.directory` file inside localRoot referencing it.
@@ -66,7 +44,7 @@ func EnsureFolderIcon(localRoot, dataDir string) error {
 	}
 
 	iconPath := filepath.Join(dataDir, folderIconFilename)
-	if _, _, err := WriteFileAtomic(iconPath, strings.NewReader(FolderIconSVG), 0o644); err != nil {
+	if _, _, err := WriteFileAtomic(iconPath, strings.NewReader(assets.DrivewayLogoSVG), 0o644); err != nil {
 		return fmt.Errorf("fsutil: write folder icon %q: %w", iconPath, err)
 	}
 

@@ -1035,6 +1035,20 @@ func TestStaticAssetsPTBRAndZeroInlineStyles(t *testing.T) {
 		t.Errorf("autostart-toggle must be located inside #view-settings: settings=%d autostart=%d", settingsIdx, autostartIdx)
 	}
 
+	// GET /driveway.svg
+	reqLogo := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/driveway.svg", nil)
+	recLogo := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recLogo, reqLogo)
+	if recLogo.Code != http.StatusOK {
+		t.Fatalf("GET /driveway.svg status = %d, want 200", recLogo.Code)
+	}
+	if ct := recLogo.Header().Get("Content-Type"); !strings.Contains(ct, "image/svg+xml") {
+		t.Fatalf("GET /driveway.svg Content-Type = %q, want image/svg+xml", ct)
+	}
+	if !strings.Contains(recLogo.Body.String(), "drivewayBg") {
+		t.Fatalf("GET /driveway.svg missing expected SVG content")
+	}
+
 	// GET /styles.css
 	reqCSS := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/styles.css", nil)
 	recCSS := httptest.NewRecorder()
