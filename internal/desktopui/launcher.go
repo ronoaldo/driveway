@@ -11,8 +11,8 @@ import (
 
 const (
 	defaultTitle  = "driveway"
-	defaultWidth  = 1080
-	defaultHeight = 720
+	defaultWidth  = 900
+	defaultHeight = 800
 	minWidth      = 480
 	minHeight     = 600
 )

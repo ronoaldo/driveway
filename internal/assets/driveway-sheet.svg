@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="driveway spreadsheet">
+  <defs>
+    <linearGradient id="drivewayBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1D99F3"/>
+      <stop offset="100%" stop-color="#00ADD8"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded hexagon badge in KDE Breeze + Go palette -->
+  <path d="M54 15.8Q64 10 74 15.8L100.8 31.2Q110.8 37 110.8 48.5V79.5Q110.8 91 100.8 96.8L74 112.2Q64 118 54 112.2L27.2 96.8Q17.2 91 17.2 79.5V48.5Q17.2 37 27.2 31.2Z" fill="url(#drivewayBg)"/>
+
+  <!-- Bidirectional sync arrows -->
+  <g fill="none" stroke="#FFFFFF" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M40 48H86"/>
+    <path d="M75 38L86 48L75 58"/>
+    <path d="M88 80H42"/>
+    <path d="M53 70L42 80L53 90"/>
+  </g>
+
+  <!-- Google Sheets badge -->
+  <circle cx="98" cy="96" r="24" fill="#188038" stroke="#FFFFFF" stroke-width="5"/>
+  <g fill="none" stroke="#FFFFFF" stroke-width="3.2" stroke-linejoin="round">
+    <rect x="86" y="85" width="24" height="22" rx="2"/>
+    <path d="M86 93H110"/>
+    <path d="M86 100H110"/>
+    <path d="M95 85V107"/>
+  </g>
+</svg>

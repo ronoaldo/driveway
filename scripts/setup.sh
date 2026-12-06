@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PROJECT_ID="ronoaldo-driveway"
+PROJECT_ID="${PROJECT_ID:-driveway-sync}"
 PROJECT_NAME="Driveway Sync"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/driveway"
 CREDENTIALS_SRC=""
@@ -148,7 +148,7 @@ else
   echo "  1) Tela de consentimento (Branding + Audience):"
   echo "     ${AUTH_OVERVIEW_URL}"
   echo "     - Clique em 'Primeiros passos' / configure Nome ('driveway'), e-mail de suporte e Público 'Externo'."
-  echo "     - Em 'Público-alvo (Audience)': adicione seu e-mail (e o da sua esposa) em Test Users"
+  echo "     - Em 'Público-alvo (Audience)': adicione seu(s) e-mail(s) em Test Users"
   echo "       OU clique em 'Publicar aplicativo' (In Production) para o refresh token não expirar em 7 dias."
   echo
   echo "  2) Criar OAuth Client ID (Desktop):"

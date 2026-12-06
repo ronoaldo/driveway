@@ -2426,6 +2426,16 @@ func (r *reconciler) resolveRemoteWebViewLink(rem *remoteItem) string {
 	return ""
 }
 
+func (r *reconciler) writeWorkspaceDesktopShortcut(rem *remoteItem, abs string) (string, int64, error) {
+	webURL := r.resolveRemoteWebViewLink(rem)
+	icon := ""
+	if p, iconErr := fsutil.EnsureWorkspaceShortcutIcon(r.dataDir, rem.File.MimeType); iconErr == nil && p != "" {
+		icon = p
+	}
+	content := drive.FormatDesktopShortcutWithIcon(rem.File.Name, webURL, icon)
+	return fsutil.WriteFileAtomic(abs, bytes.NewReader(content), 0o644)
+}
+
 func (r *reconciler) writeErrorDesktopShortcut(rem *remoteItem, targetFmt string) (string, int64, error) {
 	webURL := r.resolveRemoteWebViewLink(rem)
 	icon := "dialog-warning"
@@ -2465,17 +2475,13 @@ func (r *reconciler) pullRemoteFile(rem *remoteItem) error {
 
 	if rem.IsWorkspace {
 		if r.cfg.WorkspaceMode == model.WorkspaceShortcut || isDesktopExportFormat(rem.ExportedFormat) {
-			webURL := r.resolveRemoteWebViewLink(rem)
-			content := drive.FormatDesktopShortcut(rem.File.Name, webURL)
-			localMD5, size, err = fsutil.WriteFileAtomic(abs, bytes.NewReader(content), 0o644)
+			localMD5, size, err = r.writeWorkspaceDesktopShortcut(rem, abs)
 			action = "export"
 			detail = "Atalho .desktop criado"
 		} else {
 			spec, ok := drive.ResolveExportSpec(rem.File.MimeType, r.cfg.ExportFormat)
 			if !ok {
-				webURL := r.resolveRemoteWebViewLink(rem)
-				content := drive.FormatDesktopShortcut(rem.File.Name, webURL)
-				localMD5, size, err = fsutil.WriteFileAtomic(abs, bytes.NewReader(content), 0o644)
+				localMD5, size, err = r.writeWorkspaceDesktopShortcut(rem, abs)
 				rem.ExportedFormat = "desktop"
 				action = "export"
 				detail = "Atalho .desktop criado"

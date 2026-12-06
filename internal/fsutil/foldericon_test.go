@@ -76,3 +76,41 @@ func TestEnsureShortcutErrorIcon(t *testing.T) {
 		t.Fatalf("unexpected shortcut error icon svg content")
 	}
 }
+
+func TestEnsureWorkspaceShortcutIcon(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+
+	cases := []struct {
+		mime     string
+		wantName string
+		wantHex  string
+	}{
+		{"application/vnd.google-apps.document", "driveway-doc.svg", "#2B7DE9"},
+		{"application/vnd.google-apps.spreadsheet", "driveway-sheet.svg", "#188038"},
+		{"application/vnd.google-apps.presentation", "driveway-slide.svg", "#F29900"},
+		{"application/vnd.google-apps.form", "driveway-form.svg", "#673AB7"},
+		{"application/vnd.google-apps.drawing", "driveway-drawing.svg", "#D93025"},
+		{"application/vnd.google-apps.site", "driveway-link.svg", "#37474F"},
+	}
+
+	for _, tc := range cases {
+		iconPath, err := EnsureWorkspaceShortcutIcon(dataDir, tc.mime)
+		if err != nil {
+			t.Fatalf("EnsureWorkspaceShortcutIcon(%q) error = %v", tc.mime, err)
+		}
+		wantPath := filepath.Join(dataDir, tc.wantName)
+		if iconPath != wantPath {
+			t.Fatalf("EnsureWorkspaceShortcutIcon(%q) = %q, want %q", tc.mime, iconPath, wantPath)
+		}
+		svgBytes, err := os.ReadFile(iconPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", iconPath, err)
+		}
+		if !strings.Contains(string(svgBytes), "<svg") || !strings.Contains(string(svgBytes), tc.wantHex) {
+			t.Fatalf("unexpected svg content for %q", tc.mime)
+		}
+	}
+}

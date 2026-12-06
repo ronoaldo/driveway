@@ -43,6 +43,7 @@ type testHarness struct {
 	client    drive.Client
 	store     *store.Store
 	localRoot string
+	dataDir   string
 	trashHome string
 	now       time.Time
 	engine    *syncer.Engine
@@ -67,6 +68,7 @@ func newHarness(t *testing.T, cfgMod func(*model.Config)) *testHarness {
 	t.Cleanup(func() { _ = st.Close() })
 
 	localRoot := t.TempDir()
+	dataDir := t.TempDir()
 	trashHome := t.TempDir()
 
 	cfg := model.Config{
@@ -87,6 +89,7 @@ func newHarness(t *testing.T, cfgMod func(*model.Config)) *testHarness {
 		client:    client,
 		store:     st,
 		localRoot: localRoot,
+		dataDir:   dataDir,
 		trashHome: trashHome,
 		now:       time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC),
 	}
@@ -95,6 +98,7 @@ func newHarness(t *testing.T, cfgMod func(*model.Config)) *testHarness {
 		Config:        cfg,
 		Drive:         client,
 		Store:         st,
+		DataDir:       dataDir,
 		TrashDataHome: trashHome,
 		Debounce:      50 * time.Millisecond,
 		Now:           func() time.Time { return h.now },
@@ -519,12 +523,51 @@ func TestGoogleWorkspaceModes(t *testing.T) {
 		})
 
 		doc := h.srv.AddWorkspaceFile("Ata Reuniao", "root", drive.DocMime, nil)
+		sheet := h.srv.AddWorkspaceFile("Orcamento", "root", drive.SheetMime, nil)
 		h.syncOnce()
 
-		raw := h.readLocal(myDriveRel("Ata Reuniao.desktop"))
-		gotURL := drive.ParseDesktopShortcutURL([]byte(raw))
+		rawDoc := h.readLocal(myDriveRel("Ata Reuniao.desktop"))
+		gotURL := drive.ParseDesktopShortcutURL([]byte(rawDoc))
 		if gotURL != doc.WebViewLink || gotURL == "" {
-			t.Fatalf("desktop URL = %q, want %q (raw=%q)", gotURL, doc.WebViewLink, raw)
+			t.Fatalf("desktop URL = %q, want %q (raw=%q)", gotURL, doc.WebViewLink, rawDoc)
+		}
+		if !strings.Contains(rawDoc, "driveway-doc.svg\n") {
+			t.Fatalf("expected driveway-doc.svg icon in doc shortcut, got:\n%s", rawDoc)
+		}
+
+		rawSheet := h.readLocal(myDriveRel("Orcamento.desktop"))
+		if gotSheetURL := drive.ParseDesktopShortcutURL([]byte(rawSheet)); gotSheetURL != sheet.WebViewLink {
+			t.Fatalf("sheet desktop URL = %q, want %q", gotSheetURL, sheet.WebViewLink)
+		}
+		if !strings.Contains(rawSheet, "driveway-sheet.svg\n") {
+			t.Fatalf("expected driveway-sheet.svg icon in sheet shortcut, got:\n%s", rawSheet)
+		}
+	})
+
+	t.Run("non_exportable_workspace_uses_custom_mime_icon", func(t *testing.T) {
+		h := newHarness(t, func(c *model.Config) {
+			c.WorkspaceMode = model.WorkspaceBidirectional
+			c.ExportFormat = model.FormatODF
+		})
+
+		form := h.srv.AddWorkspaceFile("Pesquisa Satisfacao", "root", "application/vnd.google-apps.form", nil)
+		site := h.srv.AddWorkspaceFile("Portal Interno", "root", "application/vnd.google-apps.site", nil)
+		h.syncOnce()
+
+		rawForm := h.readLocal(myDriveRel("Pesquisa Satisfacao.desktop"))
+		if gotURL := drive.ParseDesktopShortcutURL([]byte(rawForm)); gotURL != form.WebViewLink || gotURL == "" {
+			t.Fatalf("form desktop URL = %q, want %q", gotURL, form.WebViewLink)
+		}
+		if !strings.Contains(rawForm, "driveway-form.svg\n") {
+			t.Fatalf("expected driveway-form.svg icon in form shortcut, got:\n%s", rawForm)
+		}
+
+		rawSite := h.readLocal(myDriveRel("Portal Interno.desktop"))
+		if gotURL := drive.ParseDesktopShortcutURL([]byte(rawSite)); gotURL != site.WebViewLink || gotURL == "" {
+			t.Fatalf("site desktop URL = %q, want %q", gotURL, site.WebViewLink)
+		}
+		if !strings.Contains(rawSite, "driveway-link.svg\n") {
+			t.Fatalf("expected driveway-link.svg icon in site shortcut, got:\n%s", rawSite)
 		}
 	})
 

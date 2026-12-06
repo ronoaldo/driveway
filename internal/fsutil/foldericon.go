@@ -31,9 +31,7 @@ func resolveDataDir(dataDir string) (string, error) {
 	return filepath.Join(dataHome, "driveway"), nil
 }
 
-// EnsureShortcutErrorIcon installs the driveway error-badged SVG icon in dataDir
-// and returns its absolute file path.
-func EnsureShortcutErrorIcon(dataDir string) (string, error) {
+func ensureIconFile(dataDir, filename, svg string) (string, error) {
 	resolved, err := resolveDataDir(dataDir)
 	if err != nil {
 		return "", err
@@ -41,11 +39,25 @@ func EnsureShortcutErrorIcon(dataDir string) (string, error) {
 	if err := os.MkdirAll(resolved, 0o700); err != nil {
 		return "", fmt.Errorf("fsutil: create data dir %q: %w", resolved, err)
 	}
-	iconPath := filepath.Join(resolved, shortcutErrorIconFilename)
-	if _, _, err := WriteFileAtomic(iconPath, strings.NewReader(assets.DrivewayErrorSVG), 0o644); err != nil {
-		return "", fmt.Errorf("fsutil: write shortcut error icon %q: %w", iconPath, err)
+	iconPath := filepath.Join(resolved, filename)
+	if _, _, err := WriteFileAtomic(iconPath, strings.NewReader(svg), 0o644); err != nil {
+		return "", fmt.Errorf("fsutil: write icon %q: %w", iconPath, err)
 	}
 	return iconPath, nil
+}
+
+// EnsureShortcutErrorIcon installs the driveway error-badged SVG icon in dataDir
+// and returns its absolute file path.
+func EnsureShortcutErrorIcon(dataDir string) (string, error) {
+	return ensureIconFile(dataDir, shortcutErrorIconFilename, assets.DrivewayErrorSVG)
+}
+
+// EnsureWorkspaceShortcutIcon installs the driveway MIME-type-badged SVG icon for
+// a Google Workspace file (such as Docs, Sheets, Slides, Forms, Drawings, or a
+// generic non-syncable Workspace file) in dataDir and returns its absolute file path.
+func EnsureWorkspaceShortcutIcon(dataDir, mimeType string) (string, error) {
+	filename, svg := assets.WorkspaceShortcutIcon(mimeType)
+	return ensureIconFile(dataDir, filename, svg)
 }
 
 // EnsureFolderIcon installs the driveway folder overlay icon SVG in dataDir and
@@ -60,19 +72,9 @@ func EnsureFolderIcon(localRoot, dataDir string) error {
 		return fmt.Errorf("fsutil: create local root %q: %w", localRoot, err)
 	}
 
-	resolved, err := resolveDataDir(dataDir)
+	iconPath, err := ensureIconFile(dataDir, folderIconFilename, assets.DrivewayLogoSVG)
 	if err != nil {
 		return err
-	}
-	dataDir = resolved
-
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return fmt.Errorf("fsutil: create data dir %q: %w", dataDir, err)
-	}
-
-	iconPath := filepath.Join(dataDir, folderIconFilename)
-	if _, _, err := WriteFileAtomic(iconPath, strings.NewReader(assets.DrivewayLogoSVG), 0o644); err != nil {
-		return fmt.Errorf("fsutil: write folder icon %q: %w", iconPath, err)
 	}
 
 	dirEntryPath := filepath.Join(localRoot, directoryEntryName)

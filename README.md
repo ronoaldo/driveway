@@ -15,14 +15,15 @@ Repositório oficial: [https://github.com/ronoaldo/driveway](https://github.com/
 
 - **Sincronização bidirecional e multi-conta:** conecte uma ou mais contas Google em paralelo, com organização automática em `~/Driveway/<email>/Drive` e `~/Driveway/<email>/Shared`, tokens isolados e histórico próprio.
 - **Sincronização seletiva granular e `.drivewayignore`:** sincronize todo o *Meu Drive* ou escolha exatamente quais pastas baixar, com controle por nível (apenas a pasta ou recursivo com subpastas), opção para arquivos soltos na raiz e suporte a pastas compartilhadas (*Compartilhados comigo*) e regras de exclusão em `.drivewayignore`.
-- **Suporte completo ao Google Workspace** (Docs, Sheets, Slides):
+- **Suporte completo ao Google Workspace** (Docs, Sheets, Slides, Drawings, Forms e outros tipos proprietários):
   - Exportação para **ODF** (`.odt`, `.ods`, `.odp`), **OOXML** (`.docx`, `.xlsx`, `.pptx`) ou **PDF**;
   - Modos configuráveis por preferência: edição bidirecional, somente download, atalhos `.desktop`/web ou ignorar;
-  - Fallback automático via `exportLinks` para documentos Workspace acima do limite padrão da API de exportação.
+  - Arquivos proprietários não exportáveis (como Google Forms, Sites, Maps ou Scripts) e arquivos em modo atalho recebem automaticamente atalhos `.desktop` com **ícones personalizados do Driveway + badge do MIME type** (Docs, Sheets, Slides, Forms, Drawings ou link web) para fácil identificação no gerenciador de arquivos;
+  - Fallback automático via `exportLinks` para documentos Workspace acima do limite padrão da API de exportação, com criação de atalho `.desktop` com badge de aviso (`driveway-error.svg`) em caso de falha permanente de exportação.
 - **Segurança contra perda de dados e conflitos:** detecção automática de edições simultâneas preservando cópias de conflito, gravações atômicas (`.driveway.tmp.*`), exclusão segura para a lixeira FreeDesktop (Trash) e validação por hash MD5 e data de modificação.
 - **Histórico de atividades e auditoria:** registro persistente dos eventos de sincronização, uploads, downloads, exportações, conflitos e erros, com filtros por conta, ação e busca na interface.
 - **Ícone nativo na bandeja do sistema (System Tray):** implementado em Go puro sobre **D-Bus** (`StatusNotifierItem` e `DBusMenu`), com suporte nativo no KDE Plasma, GNOME (AppIndicator), XFCE, LXQt, MATE e Cinnamon.
-- **Janela nativa Linux e Interface Web (`driveway ui`):** abre uma janela nativa leve (GTK3 e WebKitGTK carregados dinamicamente em runtime via `purego`) com instância única, ícone do projeto configurado para Wayland e X11, e redirecionamento de links externos e OAuth para o navegador do sistema. Quando em ambiente headless ou sem bibliotecas gráficas (ou com `driveway ui --browser`), faz fallback automático para o navegador padrão. A interface em modo app conta com cabeçalho compacto, barra de navegação inferior em 4 seções (*Visão Geral*, *Pastas*, *Atividade* e *Configurações*), onboarding guiado e tema claro/escuro automático ou manual.
+- **Janela nativa Linux e Interface Web (`driveway ui`):** abre uma janela nativa leve em formato compacto (`900×800`, carregando GTK3 e WebKitGTK dinamicamente em runtime via `purego`) com instância única, ícone do projeto configurado para Wayland e X11, e redirecionamento de links externos e OAuth para o navegador do sistema. Quando em ambiente headless ou sem bibliotecas gráficas (ou com `driveway ui --browser`), faz fallback automático para o navegador padrão. A interface em modo app conta com cabeçalho compacto, barra de navegação inferior em 4 seções (*Visão Geral*, *Pastas*, *Atividade* e *Configurações*), onboarding guiado e tema claro/escuro automático ou manual.
 - **Ícone personalizado na pasta local:** cria automaticamente o `.directory` na pasta raiz de sincronização utilizando o logotipo do projeto.
 - **Daemon `systemd --user` e CLI completa:** gerencie contas, sincronização, pastas e configurações pelo terminal, bandeja ou interface gráfica através de um socket Unix local.
 - **Privacidade total:** utiliza suas próprias credenciais `credentials.json` OAuth 2.0 diretamente contra a API oficial do Google Drive, sem servidores intermediários.
@@ -34,6 +35,7 @@ Repositório oficial: [https://github.com/ronoaldo/driveway](https://github.com/
 O **driveway** adota uma identidade visual minimalista inspirada no **KDE Breeze** e no **Go**:
 
 - **Logotipo:** hexágono arredondado geométrico com setas bidirecionais de sincronização (`internal/assets/driveway.svg`, com versões PNG em `32x32`, `64x64` e `128x128` no mesmo diretório e cópia de empacotamento em `packaging/linux/driveway.svg`).
+- **Ícones de atalhos `.desktop`:** variantes SVG do logotipo com badge por tipo MIME (`driveway-doc.svg`, `driveway-sheet.svg`, `driveway-slide.svg`, `driveway-form.svg`, `driveway-drawing.svg`, `driveway-link.svg`) e badge de erro de exportação (`driveway-error.svg`) em `internal/assets/`, instalados em `~/.local/share/driveway/`.
 - **Paleta semântica oficial:**
   - Primária / Sincronizando: `#1D99F3` (acento secundário `#00ADD8`)
   - Sincronizado / Sucesso: `#27AE60`
