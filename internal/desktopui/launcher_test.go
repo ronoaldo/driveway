@@ -170,8 +170,11 @@ func TestSingleInstanceSocket(t *testing.T) {
 	}
 
 	presentCh := make(chan struct{}, 2)
+	quitCh := make(chan struct{}, 2)
 	cleanup, alreadyRunning, err := acquireSingleInstance(sock, func() {
 		presentCh <- struct{}{}
+	}, func() {
+		quitCh <- struct{}{}
 	})
 	if err != nil {
 		t.Fatalf("first acquireSingleInstance failed: %v", err)
@@ -182,7 +185,7 @@ func TestSingleInstanceSocket(t *testing.T) {
 	defer cleanup()
 
 	// Second instance should detect the running one and signal present.
-	cleanup2, alreadyRunning2, err := acquireSingleInstance(sock, nil)
+	cleanup2, alreadyRunning2, err := acquireSingleInstance(sock, nil, nil)
 	if err != nil {
 		t.Fatalf("second acquireSingleInstance failed: %v", err)
 	}
@@ -199,6 +202,16 @@ func TestSingleInstanceSocket(t *testing.T) {
 		t.Fatal("timed out waiting for present callback on first instance")
 	}
 
+	// closeInstance should signal the quit callback on the running instance.
+	if !closeInstance(sock) {
+		t.Fatal("closeInstance(sock) = false, want true")
+	}
+	select {
+	case <-quitCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for quit callback on first instance")
+	}
+
 	// Verify cleanup removes socket and stale socket is recovered.
 	cleanup()
 	if _, statErr := os.Stat(sock); !os.IsNotExist(statErr) {
@@ -209,7 +222,7 @@ func TestSingleInstanceSocket(t *testing.T) {
 	if err := os.WriteFile(sock, []byte("stale"), 0o600); err != nil {
 		t.Fatalf("write stale socket file: %v", err)
 	}
-	cleanup3, alreadyRunning3, err := acquireSingleInstance(sock, nil)
+	cleanup3, alreadyRunning3, err := acquireSingleInstance(sock, nil, nil)
 	if err != nil {
 		t.Fatalf("acquireSingleInstance over stale file failed: %v", err)
 	}

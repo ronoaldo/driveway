@@ -155,7 +155,7 @@ func TestMenuLayoutPropertiesAndEvents(t *testing.T) {
 		MenuIDSyncNow:    "Sincronizar Agora",
 		MenuIDToggle:     "Pausar Sincronização",
 		MenuIDOpenFolder: "Abrir Pasta Local",
-		MenuIDQuit:       "Sair do Ícone",
+		MenuIDQuit:       "Sair do driveway",
 	}
 
 	for i, childVar := range layout.Children {
@@ -717,5 +717,25 @@ func TestTrayUpdateAvailableMenuAndNotification(t *testing.T) {
 	}
 	if !restarted {
 		t.Fatalf("expected OnRestart callback to be invoked")
+	}
+}
+
+func TestTrayHandleQuitClosesUIAndCancelsRunner(t *testing.T) {
+	var uiClosed, canceled bool
+	r := New(Options{
+		CloseUI: func() bool {
+			uiClosed = true
+			return true
+		},
+	})
+	r.runCancel = func() { canceled = true }
+
+	r.handleQuit(context.Background())
+
+	if !uiClosed {
+		t.Fatalf("expected CloseUI to be called on quit")
+	}
+	if !canceled {
+		t.Fatalf("expected runner context to be canceled on quit")
 	}
 }

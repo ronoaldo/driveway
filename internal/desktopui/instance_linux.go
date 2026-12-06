@@ -21,11 +21,28 @@ func instanceSocketPath() string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("driveway-ui-%d.sock", os.Getuid()))
 }
 
+// CloseRunningWindow signals an active native desktop UI window (if any) to close
+// via the single-instance Unix socket. It reports whether a running window was reached.
+func CloseRunningWindow() bool {
+	return closeInstance(instanceSocketPath())
+}
+
+func closeInstance(socketPath string) bool {
+	conn, err := net.DialTimeout("unix", socketPath, instanceDialTimeout)
+	if err != nil {
+		return false
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(instanceDialTimeout))
+	_, _ = conn.Write([]byte("quit\n"))
+	_ = conn.Close()
+	return true
+}
+
 // acquireSingleInstance checks whether another desktop UI window is already
 // listening on socketPath. If so, it sends a "present" command and returns
-// alreadyRunning=true. Otherwise it binds socketPath and invokes onPresent
-// whenever a subsequent instance signals it.
-func acquireSingleInstance(socketPath string, onPresent func()) (cleanup func(), alreadyRunning bool, err error) {
+// alreadyRunning=true. Otherwise it binds socketPath and invokes onPresent or
+// onQuit whenever a subsequent caller signals it.
+func acquireSingleInstance(socketPath string, onPresent, onQuit func()) (cleanup func(), alreadyRunning bool, err error) {
 	conn, dialErr := net.DialTimeout("unix", socketPath, instanceDialTimeout)
 	if dialErr == nil {
 		_ = conn.SetWriteDeadline(time.Now().Add(instanceDialTimeout))
@@ -57,9 +74,15 @@ func acquireSingleInstance(socketPath string, onPresent func()) (cleanup func(),
 			_ = c.SetReadDeadline(time.Now().Add(instanceDialTimeout))
 			line, _ := bufio.NewReader(c).ReadString('\n')
 			_ = c.Close()
-			if strings.TrimSpace(line) == "" || strings.TrimSpace(line) == "present" {
+			cmd := strings.TrimSpace(line)
+			switch cmd {
+			case "", "present":
 				if onPresent != nil {
 					onPresent()
+				}
+			case "quit":
+				if onQuit != nil {
+					onQuit()
 				}
 			}
 		}

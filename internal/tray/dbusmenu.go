@@ -32,7 +32,7 @@ const (
 	labelResumeSync = "Retomar Sincronização"
 	labelOpenFolder = "Abrir Pasta Local"
 	labelRestartApp = "Reiniciar para aplicar atualização"
-	labelQuitTray   = "Sair do Ícone"
+	labelQuitApp    = "Sair do driveway"
 )
 
 // MenuLayout encodes a DBusMenu layout node matching D-Bus signature (ia{sv}av).
@@ -384,7 +384,7 @@ func itemProps(id int32, paused bool) map[string]dbus.Variant {
 			"visible": dbus.MakeVariant(true),
 		}
 	case MenuIDQuit:
-		return standardItemProps(labelQuitTray)
+		return standardItemProps(labelQuitApp)
 	default:
 		return nil
 	}

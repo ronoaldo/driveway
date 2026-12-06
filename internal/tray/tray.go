@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/godbus/dbus/v5"
+	"github.com/ronoaldo/driveway/internal/desktopui"
 	"github.com/ronoaldo/driveway/internal/fsutil"
 	"github.com/ronoaldo/driveway/internal/ipc"
 	"github.com/ronoaldo/driveway/internal/model"
@@ -33,6 +34,7 @@ type Options struct {
 	BinaryWatchInterval time.Duration
 	OpenURL             func(string) error
 	OpenFolder          func(string) error
+	CloseUI             func() bool
 }
 
 // Runner manages the KDE Plasma StatusNotifierItem tray icon, DBusMenu context menu,
@@ -62,6 +64,9 @@ func New(opts Options) *Runner {
 	if opts.OpenFolder == nil {
 		opts.OpenFolder = defaultOpen
 	}
+	if opts.CloseUI == nil {
+		opts.CloseUI = desktopui.CloseRunningWindow
+	}
 	return &Runner{
 		opts:     opts,
 		notifier: NewNotificationTracker(),
@@ -70,7 +75,7 @@ func New(opts Options) *Runner {
 
 // Run connects to the session D-Bus, exports the StatusNotifierItem and DBusMenu interfaces,
 // registers with org.kde.StatusNotifierWatcher, and subscribes to daemon events until ctx is
-// canceled or the user selects "Sair do Ícone".
+// canceled or the user selects "Sair do driveway".
 func (r *Runner) Run(ctx context.Context) error {
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
@@ -101,7 +106,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		OnTogglePause: func() { spawn(r.handleTogglePause) },
 		OnOpenFolder:  func() { spawn(r.handleOpenFolder) },
 		OnRestart:     func() { spawn(r.handleRestart) },
-		OnQuit:        runCancel,
+		OnQuit:        func() { spawn(r.handleQuit) },
 	})
 
 	initial := disconnectedStatus("Conectando ao serviço...")
@@ -405,6 +410,29 @@ func (r *Runner) handleRestart(ctx context.Context) {
 	}
 
 	r.requestSelfRestart()
+}
+
+func (r *Runner) handleQuit(ctx context.Context) {
+	if r.opts.CloseUI != nil {
+		r.opts.CloseUI()
+	}
+
+	r.mu.RLock()
+	client := r.client
+	cancel := r.runCancel
+	r.mu.RUnlock()
+
+	if client != nil {
+		reqCtx, reqCancel := context.WithTimeout(ctx, ipcActionTimeout)
+		if err := client.Shutdown(reqCtx); err != nil {
+			log.Printf("tray: daemon shutdown request failed: %v", err)
+		}
+		reqCancel()
+	}
+
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (r *Runner) requestSelfRestart() {

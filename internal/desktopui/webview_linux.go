@@ -145,11 +145,20 @@ func openNative(ctx context.Context, targetURL string, opts Options) error {
 	}
 
 	var presentRequested atomic.Pointer[func()]
-	cleanup, alreadyRunning, instErr := acquireSingleInstance(instanceSocketPath(), func() {
-		if fn := presentRequested.Load(); fn != nil && *fn != nil {
-			(*fn)()
-		}
-	})
+	var quitRequested atomic.Pointer[func()]
+	cleanup, alreadyRunning, instErr := acquireSingleInstance(
+		instanceSocketPath(),
+		func() {
+			if fn := presentRequested.Load(); fn != nil && *fn != nil {
+				(*fn)()
+			}
+		},
+		func() {
+			if fn := quitRequested.Load(); fn != nil && *fn != nil {
+				(*fn)()
+			}
+		},
+	)
 	if instErr == nil {
 		if alreadyRunning {
 			return nil
@@ -273,6 +282,12 @@ func openNative(ctx context.Context, targetURL string, opts Options) error {
 		libs.gtkMainQuit()
 		return 0
 	})
+	quitFn := func() {
+		if quitting.CompareAndSwap(false, true) {
+			libs.gIdleAdd(quitCb, 0)
+		}
+	}
+	quitRequested.Store(&quitFn)
 
 	mainDone := make(chan struct{})
 	go func() {
