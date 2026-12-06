@@ -367,9 +367,9 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 	}
 
 	doneAt := e.nowFn().UTC()
-	e.applyPassFailures(doneAt, res)
 	e.mu.Lock()
 	if e.scanGen == startGen {
+		e.applyPassFailuresLocked(doneAt, res)
 		e.needsFullScan = false
 	}
 	e.lastSyncAt = &doneAt
@@ -426,9 +426,7 @@ func (e *Engine) prepareFailureState(now time.Time) (skipKeys map[string]bool, r
 	return skipKeys, retryReady
 }
 
-func (e *Engine) applyPassFailures(now time.Time, res reconcileResult) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+func (e *Engine) applyPassFailuresLocked(now time.Time, res reconcileResult) {
 	if e.itemFailures == nil {
 		e.itemFailures = make(map[string]itemFailure)
 	}

@@ -776,6 +776,8 @@ type mockExportControlClient struct {
 	drive.Client
 	exportErr        error
 	exportCalls      atomic.Int32
+	exportStarted    chan struct{}
+	exportRelease    chan struct{}
 	exportLinkBytes  []byte
 	exportLinkErr    error
 	trashCalls       atomic.Int32
@@ -785,6 +787,19 @@ type mockExportControlClient struct {
 
 func (c *mockExportControlClient) ExportFile(ctx context.Context, fileID, exportMime string, w io.Writer) error {
 	c.exportCalls.Add(1)
+	if c.exportStarted != nil {
+		select {
+		case c.exportStarted <- struct{}{}:
+		default:
+		}
+	}
+	if c.exportRelease != nil {
+		select {
+		case <-c.exportRelease:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	if c.exportErr != nil {
 		return c.exportErr
 	}
@@ -1236,6 +1251,86 @@ func TestSetSelectedFoldersAndPausePreemptActiveSync(t *testing.T) {
 		t.Fatalf("Pause hung waiting on active SyncOnce")
 	}
 	close(release)
+}
+
+func TestEngine_UpdateConfigClearsStaleInFlightItemFailures(t *testing.T) {
+	srv := fakedrive.NewServer()
+	t.Cleanup(srv.Close)
+
+	srv.AddWorkspaceFile("Ata", "root", drive.DocMime, nil)
+
+	httpClient := drive.NewHTTPClient(nil,
+		drive.WithBaseURL(srv.URL()+"/drive/v3"),
+		drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+		drive.WithRetryBaseDelay(time.Millisecond),
+	)
+	exportStarted := make(chan struct{}, 1)
+	exportRelease := make(chan struct{})
+	client := &mockExportControlClient{
+		Client:        httpClient,
+		exportStarted: exportStarted,
+		exportRelease: exportRelease,
+		exportErr:     &drive.APIError{StatusCode: 404, Message: "export not available"},
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	localRoot := t.TempDir()
+	email := "test@example.com"
+	cfg := model.Config{
+		LocalRoot:           localRoot,
+		PollIntervalSec:     30,
+		FullScanIntervalMin: 15,
+		WorkspaceMode:       model.WorkspaceDownloadOnly,
+		ExportFormat:        model.FormatODF,
+		SyncAllMyDrive:      true,
+	}
+
+	eng := syncer.NewEngine(syncer.Options{
+		Config:        cfg,
+		Drive:         client,
+		Store:         st,
+		TrashDataHome: t.TempDir(),
+	})
+	eng.SetDriveClient(client, email)
+
+	// Start a sync pass under WorkspaceDownloadOnly that will fail exporting Ata.
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- eng.SyncOnce(context.Background())
+	}()
+
+	select {
+	case <-exportStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for in-flight ExportFile")
+	}
+
+	// Switch to WorkspaceShortcut while the old pass is still in flight.
+	cfg.WorkspaceMode = model.WorkspaceShortcut
+	eng.UpdateConfig(cfg)
+
+	// Release the stale in-flight export failure.
+	close(exportRelease)
+	select {
+	case <-firstDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for first SyncOnce to finish")
+	}
+
+	// The next SyncOnce under WorkspaceShortcut must NOT skip Ata due to stale cooldown.
+	if err := eng.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce under WorkspaceShortcut failed: %v", err)
+	}
+
+	shortcutPath := filepath.Join(localRoot, email, "Drive", "Ata.desktop")
+	if _, err := os.Stat(shortcutPath); err != nil {
+		t.Fatalf("expected Ata.desktop to be created immediately after WorkspaceMode switch, stat err: %v", err)
+	}
 }
 
 func waitFor(t *testing.T, timeout time.Duration, desc string, cond func() bool) {

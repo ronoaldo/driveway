@@ -801,7 +801,6 @@ func TestE2E3_GoogleWorkspaceThreeModes(t *testing.T) {
 	env.waitForState(5*time.Second, model.StateIdle)
 
 	// Mode 3: WorkspaceShortcut with a fresh Workspace doc "Ata"
-	ataDoc := env.fake.AddWorkspaceFile("Ata", "root", drive.DocMime, nil)
 	cfg, err = env.client.GetConfig(ctx)
 	if err != nil {
 		t.Fatalf("GetConfig before Mode 3: %v", err)
@@ -810,6 +809,7 @@ func TestE2E3_GoogleWorkspaceThreeModes(t *testing.T) {
 	if _, err := env.client.UpdateConfig(ctx, cfg); err != nil {
 		t.Fatalf("UpdateConfig(WorkspaceShortcut): %v", err)
 	}
+	ataDoc := env.fake.AddWorkspaceFile("Ata", "root", drive.DocMime, nil)
 	if err := env.client.SyncNow(ctx); err != nil {
 		t.Fatalf("SyncNow (Mode 3): %v", err)
 	}
