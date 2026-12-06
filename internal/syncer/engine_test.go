@@ -1108,12 +1108,12 @@ func TestPermanentExportFailureFallsBackToErrorDesktopShortcut(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected fallback Deck.desktop: %v", err)
 	}
-	wantIcon := filepath.Join(dataDir, "driveway-error.svg")
-	if !strings.Contains(string(desktopBytes), "Icon="+wantIcon+"\n") {
-		t.Fatalf("expected error icon in Deck.desktop, got:\n%s", string(desktopBytes))
+	if !strings.Contains(string(desktopBytes), "Icon=driveway-error\n") {
+		t.Fatalf("expected Icon=driveway-error in Deck.desktop, got:\n%s", string(desktopBytes))
 	}
-	if _, err := os.Stat(wantIcon); err != nil {
-		t.Fatalf("expected %s to exist: %v", wantIcon, err)
+	wantIconFile := filepath.Join(dataDir, "icons", "hicolor", "scalable", "apps", "driveway-error.svg")
+	if _, err := os.Stat(wantIconFile); err != nil {
+		t.Fatalf("expected %s to exist: %v", wantIconFile, err)
 	}
 
 	callsAfterFirst := client.exportCalls.Load()

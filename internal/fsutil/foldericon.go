@@ -11,14 +11,19 @@ import (
 )
 
 const (
-	folderIconFilename        = "driveway-folder.svg"
-	shortcutErrorIconFilename = "driveway-error.svg"
-	directoryEntryName        = ".directory"
+	folderIconName        = "driveway"
+	shortcutErrorIconName = "driveway-error"
+	directoryEntryName    = ".directory"
 )
 
-func resolveDataDir(dataDir string) (string, error) {
+func resolveXDGIconThemeDir(dataDir string) (string, error) {
 	if trimmed := strings.TrimSpace(dataDir); trimmed != "" {
-		return trimmed, nil
+		clean := filepath.Clean(trimmed)
+		base := clean
+		if filepath.Base(clean) == "driveway" {
+			base = filepath.Dir(clean)
+		}
+		return filepath.Join(base, "icons", "hicolor", "scalable", "apps"), nil
 	}
 	dataHome := os.Getenv("XDG_DATA_HOME")
 	if dataHome == "" || !filepath.IsAbs(dataHome) {
@@ -28,41 +33,43 @@ func resolveDataDir(dataDir string) (string, error) {
 		}
 		dataHome = filepath.Join(home, ".local", "share")
 	}
-	return filepath.Join(dataHome, "driveway"), nil
+	return filepath.Join(dataHome, "icons", "hicolor", "scalable", "apps"), nil
 }
 
-func ensureIconFile(dataDir, filename, svg string) (string, error) {
-	resolved, err := resolveDataDir(dataDir)
+func ensureThemeIcon(dataDir, iconName, svg string) (string, error) {
+	iconDir, err := resolveXDGIconThemeDir(dataDir)
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(resolved, 0o700); err != nil {
-		return "", fmt.Errorf("fsutil: create data dir %q: %w", resolved, err)
+	if err := os.MkdirAll(iconDir, 0o755); err != nil {
+		return "", fmt.Errorf("fsutil: create icon theme dir %q: %w", iconDir, err)
 	}
-	iconPath := filepath.Join(resolved, filename)
+	iconPath := filepath.Join(iconDir, iconName+".svg")
 	if _, _, err := WriteFileAtomic(iconPath, strings.NewReader(svg), 0o644); err != nil {
 		return "", fmt.Errorf("fsutil: write icon %q: %w", iconPath, err)
 	}
-	return iconPath, nil
+	return iconName, nil
 }
 
-// EnsureShortcutErrorIcon installs the driveway error-badged SVG icon in dataDir
-// and returns its absolute file path.
+// EnsureShortcutErrorIcon installs the driveway error-badged SVG icon into the
+// XDG hicolor icon theme directory and returns its theme icon name ("driveway-error").
 func EnsureShortcutErrorIcon(dataDir string) (string, error) {
-	return ensureIconFile(dataDir, shortcutErrorIconFilename, assets.DrivewayErrorSVG)
+	return ensureThemeIcon(dataDir, shortcutErrorIconName, assets.DrivewayErrorSVG)
 }
 
 // EnsureWorkspaceShortcutIcon installs the driveway MIME-type-badged SVG icon for
 // a Google Workspace file (such as Docs, Sheets, Slides, Forms, Drawings, or a
-// generic non-syncable Workspace file) in dataDir and returns its absolute file path.
+// generic non-syncable Workspace file) into the XDG hicolor icon theme directory
+// and returns its theme icon name (e.g. "driveway-form", "driveway-link").
 func EnsureWorkspaceShortcutIcon(dataDir, mimeType string) (string, error) {
-	filename, svg := assets.WorkspaceShortcutIcon(mimeType)
-	return ensureIconFile(dataDir, filename, svg)
+	iconName, svg := assets.WorkspaceShortcutIcon(mimeType)
+	return ensureThemeIcon(dataDir, iconName, svg)
 }
 
-// EnsureFolderIcon installs the driveway folder overlay icon SVG in dataDir and
-// writes a FreeDesktop/KDE `.directory` file inside localRoot referencing it.
-// If localRoot already has a custom `.directory` file, it is left untouched.
+// EnsureFolderIcon installs the driveway logo SVG into the XDG hicolor icon theme
+// directory and writes a FreeDesktop/KDE `.directory` file inside localRoot
+// referencing the theme icon name ("driveway"). If localRoot already has a custom
+// `.directory` file, it is left untouched.
 func EnsureFolderIcon(localRoot, dataDir string) error {
 	localRoot = strings.TrimSpace(localRoot)
 	if localRoot == "" {
@@ -72,7 +79,7 @@ func EnsureFolderIcon(localRoot, dataDir string) error {
 		return fmt.Errorf("fsutil: create local root %q: %w", localRoot, err)
 	}
 
-	iconPath, err := ensureIconFile(dataDir, folderIconFilename, assets.DrivewayLogoSVG)
+	iconName, err := ensureThemeIcon(dataDir, folderIconName, assets.DrivewayLogoSVG)
 	if err != nil {
 		return err
 	}
@@ -84,7 +91,7 @@ func EnsureFolderIcon(localRoot, dataDir string) error {
 		return fmt.Errorf("fsutil: stat %q: %w", dirEntryPath, err)
 	}
 
-	content := fmt.Sprintf("[Desktop Entry]\nIcon=%s\n", iconPath)
+	content := fmt.Sprintf("[Desktop Entry]\nIcon=%s\n", iconName)
 	if _, _, err := WriteFileAtomic(dirEntryPath, strings.NewReader(content), 0o644); err != nil {
 		return fmt.Errorf("fsutil: write %q: %w", dirEntryPath, err)
 	}

@@ -54,22 +54,22 @@ var DrivewayDrawingSVG string
 //go:embed driveway-link.svg
 var DrivewayLinkSVG string
 
-// WorkspaceShortcutIcon returns the canonical icon filename and SVG content for
-// a Google Workspace MIME type. Unknown or generic non-syncable MIME types fall
-// back to the generic driveway web-shortcut icon.
-func WorkspaceShortcutIcon(mimeType string) (filename string, svg string) {
+// WorkspaceShortcutIcon returns the canonical XDG theme icon name (without .svg
+// extension) and SVG content for a Google Workspace MIME type. Unknown or generic
+// non-syncable MIME types fall back to the generic driveway-link icon.
+func WorkspaceShortcutIcon(mimeType string) (iconName string, svg string) {
 	switch mimeType {
 	case "application/vnd.google-apps.document":
-		return "driveway-doc.svg", DrivewayDocSVG
+		return "driveway-doc", DrivewayDocSVG
 	case "application/vnd.google-apps.spreadsheet":
-		return "driveway-sheet.svg", DrivewaySheetSVG
+		return "driveway-sheet", DrivewaySheetSVG
 	case "application/vnd.google-apps.presentation":
-		return "driveway-slide.svg", DrivewaySlideSVG
+		return "driveway-slide", DrivewaySlideSVG
 	case "application/vnd.google-apps.form":
-		return "driveway-form.svg", DrivewayFormSVG
+		return "driveway-form", DrivewayFormSVG
 	case "application/vnd.google-apps.drawing":
-		return "driveway-drawing.svg", DrivewayDrawingSVG
+		return "driveway-drawing", DrivewayDrawingSVG
 	default:
-		return "driveway-link.svg", DrivewayLinkSVG
+		return "driveway-link", DrivewayLinkSVG
 	}
 }

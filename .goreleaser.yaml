@@ -58,6 +58,34 @@ nfpms:
         dst: /usr/share/icons/hicolor/scalable/apps/driveway.svg
         file_info:
           mode: 0644
+      - src: internal/assets/driveway-doc.svg
+        dst: /usr/share/icons/hicolor/scalable/apps/driveway-doc.svg
+        file_info:
+          mode: 0644
+      - src: internal/assets/driveway-sheet.svg
+        dst: /usr/share/icons/hicolor/scalable/apps/driveway-sheet.svg
+        file_info:
+          mode: 0644
+      - src: internal/assets/driveway-slide.svg
+        dst: /usr/share/icons/hicolor/scalable/apps/driveway-slide.svg
+        file_info:
+          mode: 0644
+      - src: internal/assets/driveway-form.svg
+        dst: /usr/share/icons/hicolor/scalable/apps/driveway-form.svg
+        file_info:
+          mode: 0644
+      - src: internal/assets/driveway-drawing.svg
+        dst: /usr/share/icons/hicolor/scalable/apps/driveway-drawing.svg
+        file_info:
+          mode: 0644
+      - src: internal/assets/driveway-link.svg
+        dst: /usr/share/icons/hicolor/scalable/apps/driveway-link.svg
+        file_info:
+          mode: 0644
+      - src: internal/assets/driveway-error.svg
+        dst: /usr/share/icons/hicolor/scalable/apps/driveway-error.svg
+        file_info:
+          mode: 0644
       - src: packaging/linux/drivewayd.service
         dst: /usr/lib/systemd/user/drivewayd.service
         file_info:

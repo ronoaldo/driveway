@@ -37,23 +37,23 @@ func TestWorkspaceShortcutIcon(t *testing.T) {
 
 	cases := []struct {
 		mime     string
-		wantFile string
+		wantName string
 		wantHex  string
 	}{
-		{"application/vnd.google-apps.document", "driveway-doc.svg", "#2B7DE9"},
-		{"application/vnd.google-apps.spreadsheet", "driveway-sheet.svg", "#188038"},
-		{"application/vnd.google-apps.presentation", "driveway-slide.svg", "#F29900"},
-		{"application/vnd.google-apps.form", "driveway-form.svg", "#673AB7"},
-		{"application/vnd.google-apps.drawing", "driveway-drawing.svg", "#D93025"},
-		{"application/vnd.google-apps.site", "driveway-link.svg", "#37474F"},
-		{"application/vnd.google-apps.script", "driveway-link.svg", "#37474F"},
-		{"", "driveway-link.svg", "#37474F"},
+		{"application/vnd.google-apps.document", "driveway-doc", "#2B7DE9"},
+		{"application/vnd.google-apps.spreadsheet", "driveway-sheet", "#188038"},
+		{"application/vnd.google-apps.presentation", "driveway-slide", "#F29900"},
+		{"application/vnd.google-apps.form", "driveway-form", "#673AB7"},
+		{"application/vnd.google-apps.drawing", "driveway-drawing", "#D93025"},
+		{"application/vnd.google-apps.site", "driveway-link", "#37474F"},
+		{"application/vnd.google-apps.script", "driveway-link", "#37474F"},
+		{"", "driveway-link", "#37474F"},
 	}
 
 	for _, tc := range cases {
-		file, svg := WorkspaceShortcutIcon(tc.mime)
-		if file != tc.wantFile {
-			t.Errorf("WorkspaceShortcutIcon(%q) filename = %q, want %q", tc.mime, file, tc.wantFile)
+		name, svg := WorkspaceShortcutIcon(tc.mime)
+		if name != tc.wantName {
+			t.Errorf("WorkspaceShortcutIcon(%q) iconName = %q, want %q", tc.mime, name, tc.wantName)
 		}
 		if !strings.Contains(svg, "<svg") || !strings.Contains(svg, "drivewayBg") || !strings.Contains(svg, tc.wantHex) {
 			t.Errorf("WorkspaceShortcutIcon(%q) svg missing expected markers (%s)", tc.mime, tc.wantHex)

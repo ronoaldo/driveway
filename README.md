@@ -35,7 +35,7 @@ Repositório oficial: [https://github.com/ronoaldo/driveway](https://github.com/
 O **driveway** adota uma identidade visual minimalista inspirada no **KDE Breeze** e no **Go**:
 
 - **Logotipo:** hexágono arredondado geométrico com setas bidirecionais de sincronização (`internal/assets/driveway.svg`, com versões PNG em `32x32`, `64x64` e `128x128` no mesmo diretório e cópia de empacotamento em `packaging/linux/driveway.svg`).
-- **Ícones de atalhos `.desktop`:** variantes SVG do logotipo com badge por tipo MIME (`driveway-doc.svg`, `driveway-sheet.svg`, `driveway-slide.svg`, `driveway-form.svg`, `driveway-drawing.svg`, `driveway-link.svg`) e badge de erro de exportação (`driveway-error.svg`) em `internal/assets/`, instalados em `~/.local/share/driveway/`.
+- **Ícones de atalhos `.desktop` (padrão XDG):** variantes SVG do logotipo com badge por tipo MIME (`driveway-doc`, `driveway-sheet`, `driveway-slide`, `driveway-form`, `driveway-drawing`, `driveway-link`) e badge de erro de exportação (`driveway-error`) em `internal/assets/`, instalados no tema `hicolor` (`~/.local/share/icons/hicolor/scalable/apps/` e `/usr/share/icons/hicolor/scalable/apps/` no pacote `.deb`).
 - **Paleta semântica oficial:**
   - Primária / Sincronizando: `#1D99F3` (acento secundário `#00ADD8`)
   - Sincronizado / Sucesso: `#27AE60`

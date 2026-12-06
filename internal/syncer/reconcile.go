@@ -2436,8 +2436,19 @@ func (r *reconciler) upgradeLegacyDesktopShortcutIcon(rem *remoteItem) (bool, er
 	if err != nil {
 		return false, nil
 	}
-	content := string(data)
-	if !strings.Contains(content, "\nIcon=text-html\n") && !strings.HasSuffix(strings.TrimRight(content, "\r\n"), "\nIcon=text-html") {
+	needsUpgrade := false
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "Icon=") {
+			continue
+		}
+		val := strings.TrimSpace(strings.TrimPrefix(line, "Icon="))
+		if val == "text-html" || (strings.HasPrefix(val, "/") && strings.HasSuffix(val, ".svg") && strings.Contains(val, "driveway-")) {
+			needsUpgrade = true
+		}
+		break
+	}
+	if !needsUpgrade {
 		return false, nil
 	}
 	if err := r.pullRemoteFile(rem); err != nil {
