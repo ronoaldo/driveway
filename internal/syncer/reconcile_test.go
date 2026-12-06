@@ -2,6 +2,8 @@ package syncer_test
 
 import (
 	"context"
+	"crypto/md5"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -568,6 +570,47 @@ func TestGoogleWorkspaceModes(t *testing.T) {
 		}
 		if !strings.Contains(rawSite, "driveway-link.svg\n") {
 			t.Fatalf("expected driveway-link.svg icon in site shortcut, got:\n%s", rawSite)
+		}
+	})
+
+	t.Run("legacy_text_html_desktop_shortcut_auto_upgrades_icon", func(t *testing.T) {
+		h := newHarness(t, func(c *model.Config) {
+			c.WorkspaceMode = model.WorkspaceBidirectional
+			c.ExportFormat = model.FormatODF
+		})
+
+		form := h.srv.AddWorkspaceFile("Pesquisa Legada", "root", "application/vnd.google-apps.form", nil)
+		h.syncOnce()
+
+		// Overwrite local .desktop with legacy Icon=text-html and align baseline MD5/size/mtime
+		// to simulate an existing file synced by an older driveway version.
+		rel := myDriveRel("Pesquisa Legada.desktop")
+		legacyBytes := drive.FormatDesktopShortcut(form.Name, form.WebViewLink)
+		h.writeLocal(rel, string(legacyBytes))
+		st, err := os.Stat(filepath.Join(h.localRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("stat legacy desktop: %v", err)
+		}
+		node, err := h.store.GetNodeByDriveID(context.Background(), form.ID)
+		if err != nil || node == nil {
+			t.Fatalf("GetNodeByDriveID(%s) = %v, %v", form.ID, node, err)
+		}
+		node.LocalMD5 = fmt.Sprintf("%x", md5.Sum(legacyBytes))
+		node.LocalSize = st.Size()
+		node.LocalMtimeUnix = st.ModTime().UnixNano()
+		if err := h.store.UpsertNode(context.Background(), *node); err != nil {
+			t.Fatalf("UpsertNode legacy baseline: %v", err)
+		}
+
+		// Next sync must automatically upgrade Icon=text-html to driveway-form.svg.
+		h.syncOnce()
+
+		upgraded := h.readLocal(rel)
+		if strings.Contains(upgraded, "Icon=text-html") {
+			t.Fatalf("expected legacy Icon=text-html to be upgraded, got:\n%s", upgraded)
+		}
+		if !strings.Contains(upgraded, "driveway-form.svg\n") {
+			t.Fatalf("expected driveway-form.svg after auto-upgrade, got:\n%s", upgraded)
 		}
 	})
 

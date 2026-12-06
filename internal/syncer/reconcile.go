@@ -2124,6 +2124,11 @@ func (r *reconciler) reconcileBothPresent(b *model.SyncNode, loc *localItem, rem
 			}
 			return nil
 		}
+		if rem.IsWorkspace && b.ExportedFormat == "desktop" {
+			if upgraded, err := r.upgradeLegacyDesktopShortcutIcon(rem); err != nil || upgraded {
+				return err
+			}
+		}
 		if loc.MtimeUnix != b.LocalMtimeUnix {
 			updated := *b
 			updated.LocalMtimeUnix = loc.MtimeUnix
@@ -2424,6 +2429,21 @@ func (r *reconciler) resolveRemoteWebViewLink(rem *remoteItem) string {
 		return fresh.WebViewLink
 	}
 	return ""
+}
+
+func (r *reconciler) upgradeLegacyDesktopShortcutIcon(rem *remoteItem) (bool, error) {
+	data, err := os.ReadFile(r.absPath(rem.RelPath))
+	if err != nil {
+		return false, nil
+	}
+	content := string(data)
+	if !strings.Contains(content, "\nIcon=text-html\n") && !strings.HasSuffix(strings.TrimRight(content, "\r\n"), "\nIcon=text-html") {
+		return false, nil
+	}
+	if err := r.pullRemoteFile(rem); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (r *reconciler) writeWorkspaceDesktopShortcut(rem *remoteItem, abs string) (string, int64, error) {
