@@ -1,3 +1,4 @@
+// Package desktopui provides the native Linux GTK3/WebKit2GTK window and browser fallback for the driveway Web UI.
 package desktopui
 
 import (
@@ -15,6 +16,8 @@ const (
 	defaultHeight = 800
 	minWidth      = 480
 	minHeight     = 600
+	maxWidth      = 7680
+	maxHeight     = 4320
 )
 
 var errNativeUnavailable = errors.New("desktopui: native webview backend unavailable")
@@ -66,9 +69,13 @@ func normalizeOptions(opts Options) Options {
 	}
 	if opts.Width <= 0 {
 		opts.Width = defaultWidth
+	} else if opts.Width > maxWidth {
+		opts.Width = maxWidth
 	}
 	if opts.Height <= 0 {
 		opts.Height = defaultHeight
+	} else if opts.Height > maxHeight {
+		opts.Height = maxHeight
 	}
 	if opts.FallbackOpen == nil {
 		opts.FallbackOpen = openWithXDG
@@ -82,7 +89,7 @@ func hasGraphicalDisplay(getenv func(string) string) bool {
 }
 
 // IsLocalWebUIURL reports whether rawURL points to the same loopback origin
-// (127.0.0.1 or localhost and the same port) as allowedOrigin.
+// (127.0.0.1, localhost, or ::1 and the same port) as allowedOrigin.
 func IsLocalWebUIURL(rawURL, allowedOrigin string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -92,11 +99,16 @@ func IsLocalWebUIURL(rawURL, allowedOrigin string) bool {
 	if err != nil {
 		return false
 	}
-
-	if u.Scheme != "http" && u.Scheme != "https" {
+	if u.User != nil || allowed.User != nil {
 		return false
 	}
-	if u.Scheme != allowed.Scheme {
+
+	uScheme := strings.ToLower(u.Scheme)
+	allowedScheme := strings.ToLower(allowed.Scheme)
+	if uScheme != "http" && uScheme != "https" {
+		return false
+	}
+	if uScheme != allowedScheme {
 		return false
 	}
 
@@ -110,7 +122,25 @@ func IsLocalWebUIURL(rawURL, allowedOrigin string) bool {
 }
 
 func isLoopbackHost(host string) bool {
-	return host == "127.0.0.1" || host == "localhost"
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedExternalURI(rawURI string) bool {
+	trimmed := strings.TrimSpace(rawURI)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") || strings.HasPrefix(trimmed, "-") {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	return (scheme == "http" || scheme == "https") && u.Host != ""
 }
 
 func effectivePort(u *url.URL) string {
@@ -128,15 +158,19 @@ func effectivePort(u *url.URL) string {
 }
 
 func openWithXDG(target string) error {
-	if strings.TrimSpace(target) == "" {
-		return errors.New("desktopui: empty target for xdg-open")
+	trimmed := strings.TrimSpace(target)
+	if !isAllowedExternalURI(trimmed) {
+		return errors.New("desktopui: disallowed or empty target URI for xdg-open")
 	}
-	cmd := exec.Command("xdg-open", target)
+	cmd := exec.Command("xdg-open", trimmed)
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	return cmd.Process.Release()
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }

@@ -6,7 +6,22 @@ export async function apiRequest(url, options = {}) {
 
   const contentType = resp.headers.get("Content-Type") || "";
   const isJSON = contentType.includes("application/json");
-  const payload = isJSON ? await resp.json() : await resp.text();
+  const text = await resp.text();
+  let payload = null;
+  if (isJSON) {
+    if (text.trim()) {
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        if (resp.ok) {
+          throw new Error("Resposta JSON inválida do servidor");
+        }
+        payload = text;
+      }
+    }
+  } else {
+    payload = text;
+  }
 
   if (!resp.ok) {
     const msg =

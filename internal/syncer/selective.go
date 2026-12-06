@@ -253,7 +253,10 @@ func applySelectedFolders(
 
 		trashed := false
 		if trashUnselected && prevEffective != "" && localRoot != "" && !preservedForOverlap {
-			absPath := filepath.Join(localRoot, filepath.FromSlash(prevEffective))
+			absPath, pathErr := safeAbsPath(localRoot, prevEffective)
+			if pathErr != nil {
+				return nil, fmt.Errorf("syncer: validate deselected folder %q: %w", prevEffective, pathErr)
+			}
 			if _, statErr := os.Lstat(absPath); statErr == nil {
 				if _, err := trashPath(absPath, trashDataHome); err != nil {
 					return nil, fmt.Errorf("syncer: move deselected folder %q to trash: %w", prevEffective, err)
@@ -402,13 +405,7 @@ func disambiguateSelectedSubdirs(folders []model.SelectedFolder) []model.Selecte
 		if nf.LocalSubdir != "" {
 			key := originSubdirKey(nf.IsShared, nf.LocalSubdir)
 			if owner, exists := usedSubdirs[key]; exists && owner != nf.DriveID {
-				shortID := nf.DriveID
-				if len(shortID) > 8 {
-					shortID = shortID[:8]
-				}
-				if shortID == "" {
-					shortID = "dup"
-				}
+				shortID := shortSafeDriveID(nf.DriveID, "dup")
 				base := nf.LocalSubdir
 				for i := 0; ; i++ {
 					var cand string
@@ -735,11 +732,18 @@ func MigrateOriginPrefixes(ctx context.Context, st *store.Store, localRoot, acco
 
 	for _, m := range migrations {
 		if localRoot != "" {
-			accountDir := filepath.Join(localRoot, acct)
-			oldDir := filepath.Join(accountDir, m.oldName)
-			newDir := filepath.Join(accountDir, m.newName)
-			if _, err := os.Stat(oldDir); err == nil {
-				if _, newErr := os.Stat(newDir); errors.Is(newErr, os.ErrNotExist) {
+			oldRel := joinRel(acct, m.oldName)
+			newRel := joinRel(acct, m.newName)
+			oldDir, err := safeAbsPath(localRoot, oldRel)
+			if err != nil {
+				return fmt.Errorf("syncer: validate legacy origin path %q: %w", oldRel, err)
+			}
+			newDir, err := safeAbsPath(localRoot, newRel)
+			if err != nil {
+				return fmt.Errorf("syncer: validate new origin path %q: %w", newRel, err)
+			}
+			if _, err := os.Lstat(oldDir); err == nil {
+				if _, newErr := os.Lstat(newDir); errors.Is(newErr, os.ErrNotExist) {
 					if err := os.Rename(oldDir, newDir); err != nil {
 						return fmt.Errorf("syncer: migrate origin directory %q -> %q: %w", oldDir, newDir, err)
 					}
@@ -842,6 +846,67 @@ func trashPath(absPath, trashDataHome string) (string, error) {
 		return fsutil.MoveToTrashInDataHome(absPath, trashDataHome)
 	}
 	return fsutil.MoveToTrash(absPath)
+}
+
+func shortSafeDriveID(driveID, emptyFallback string) string {
+	if driveID == "" {
+		return emptyFallback
+	}
+	s := fsutil.SanitizeFilename(driveID)
+	if len(s) > 8 {
+		s = s[:8]
+	}
+	return fsutil.SanitizeFilename(s)
+}
+
+// safeAbsPath resolves relPath inside localRoot, rejecting empty paths, absolute
+// paths, ".." segments, NUL bytes, path escapes, and any symlink component under localRoot.
+func safeAbsPath(localRoot, relPath string) (string, error) {
+	if strings.TrimSpace(localRoot) == "" {
+		return "", errors.New("syncer: local root must not be empty")
+	}
+	root := filepath.Clean(localRoot)
+	if relPath == "" {
+		return "", errors.New("syncer: relative path must not be empty")
+	}
+	if strings.ContainsRune(relPath, '\x00') {
+		return "", errors.New("syncer: relative path contains NUL byte")
+	}
+	slash := filepath.ToSlash(relPath)
+	if strings.HasPrefix(slash, "/") || filepath.IsAbs(relPath) {
+		return "", fmt.Errorf("syncer: relative path %q must not be absolute", relPath)
+	}
+	parts := strings.Split(slash, "/")
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("syncer: invalid relative path segment %q in %q", seg, relPath)
+		}
+	}
+
+	joined := filepath.Join(append([]string{root}, parts...)...)
+	relCheck, err := filepath.Rel(root, joined)
+	if err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("syncer: path %q escapes local root", relPath)
+	}
+
+	cur := root
+	for i, seg := range parts {
+		cur = filepath.Join(cur, seg)
+		info, lErr := os.Lstat(cur)
+		if lErr != nil {
+			if errors.Is(lErr, os.ErrNotExist) {
+				break
+			}
+			return "", fmt.Errorf("syncer: lstat %q: %w", cur, lErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("syncer: refusing symlink component %q", cur)
+		}
+		if i < len(parts)-1 && !info.IsDir() {
+			return "", fmt.Errorf("syncer: non-directory parent component %q", cur)
+		}
+	}
+	return joined, nil
 }
 
 func sortRemoteFolderInfos(items []model.RemoteFolderInfo) {

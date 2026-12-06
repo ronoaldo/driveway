@@ -1,3 +1,5 @@
+// Package store manages persistent synchronization state, selective folder
+// configuration, and activity logs in a local SQLite database.
 package store
 
 import (
@@ -53,11 +55,29 @@ func Open(dbPath string) (*Store, error) {
 	}
 
 	inMemory := isMemoryDB(dbPath)
+	fsPath := resolveSQLiteFSPath(dbPath, inMemory)
 	if !inMemory {
-		dir := filepath.Dir(dbPath)
+		dirTarget := dbPath
+		if fsPath != "" {
+			dirTarget = fsPath
+		}
+		dir := filepath.Dir(dirTarget)
 		if dir != "" && dir != "." {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return nil, fmt.Errorf("store: create database directory: %w", err)
+			}
+		}
+		if fsPath != "" {
+			f, err := os.OpenFile(fsPath, os.O_CREATE|os.O_RDWR, 0o600)
+			if err != nil {
+				return nil, fmt.Errorf("store: open database file: %w", err)
+			}
+			if err := f.Chmod(0o600); err != nil {
+				_ = f.Close()
+				return nil, fmt.Errorf("store: chmod database file: %w", err)
+			}
+			if err := f.Close(); err != nil {
+				return nil, fmt.Errorf("store: close database file: %w", err)
 			}
 		}
 	}
@@ -135,11 +155,13 @@ func runMigrations(db *sql.DB) error {
 }
 
 func ensureColumn(db *sql.DB, table, column, alterDDL string) error {
-	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if !isValidSQLIdentifier(table) || !isValidSQLIdentifier(column) {
+		return fmt.Errorf("store: invalid SQL identifier %q.%q", table, column)
+	}
+	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info("%s")`, table))
 	if err != nil {
 		return fmt.Errorf("store: inspect table %s: %w", table, err)
 	}
-	defer rows.Close()
 
 	var found bool
 	for rows.Next() {
@@ -152,6 +174,7 @@ func ensureColumn(db *sql.DB, table, column, alterDDL string) error {
 			pk        int
 		)
 		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			_ = rows.Close()
 			return fmt.Errorf("store: scan table_info(%s): %w", table, err)
 		}
 		if name == column {
@@ -160,7 +183,11 @@ func ensureColumn(db *sql.DB, table, column, alterDDL string) error {
 		}
 	}
 	if err := rows.Err(); err != nil {
+		_ = rows.Close()
 		return fmt.Errorf("store: iterate table_info(%s): %w", table, err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("store: close table_info(%s): %w", table, err)
 	}
 	if !found {
 		if _, err := db.Exec(alterDDL); err != nil {
@@ -168,6 +195,33 @@ func ensureColumn(db *sql.DB, table, column, alterDDL string) error {
 		}
 	}
 	return nil
+}
+
+func isValidSQLIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveSQLiteFSPath(dbPath string, inMemory bool) string {
+	if inMemory {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(dbPath), "file:") {
+		u, err := url.Parse(dbPath)
+		if err != nil || u.Path == "" {
+			return ""
+		}
+		return filepath.FromSlash(u.Path)
+	}
+	return dbPath
 }
 
 // Close closes the underlying SQLite database connection.
@@ -608,11 +662,11 @@ func scanActivityEntries(rows *sql.Rows) ([]model.ActivityEntry, error) {
 
 func scanSyncNode(s rowScanner) (model.SyncNode, error) {
 	var (
-		n                model.SyncNode
-		isFolder         int
-		isWorkspace      int
-		remoteMtimeStr   string
-		lastSyncedAtStr  string
+		n               model.SyncNode
+		isFolder        int
+		isWorkspace     int
+		remoteMtimeStr  string
+		lastSyncedAtStr string
 	)
 	err := s.Scan(
 		&n.DriveID,
@@ -702,7 +756,8 @@ func parseTime(s string) (time.Time, error) {
 	return t.UTC(), nil
 }
 
+var likePatternReplacer = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
 func escapeLikePattern(s string) string {
-	replacer := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-	return replacer.Replace(s)
+	return likePatternReplacer.Replace(s)
 }

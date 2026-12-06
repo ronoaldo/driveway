@@ -1,9 +1,12 @@
+// Package drive implements a standard-library Google Drive API v3 client
+// and Google Workspace export and FreeDesktop shortcut helpers.
 package drive
 
 import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/ronoaldo/driveway/internal/model"
@@ -172,6 +175,19 @@ func ensureExtension(name, ext string) string {
 	return name + ext
 }
 
+// SafeDesktopShortcutURL returns webViewLink when it is a valid HTTPS URL with
+// a non-empty host and no unsafe control characters. Otherwise, if fileID is
+// non-empty, it returns a safe fallback URL pointing to drive.google.com.
+func SafeDesktopShortcutURL(webViewLink, fileID string) string {
+	if isValidDesktopHTTPSURL(webViewLink) {
+		return strings.TrimSpace(webViewLink)
+	}
+	if id := strings.TrimSpace(fileID); id != "" && !containsControlOrUnsafeRune(id) {
+		return "https://drive.google.com/open?id=" + url.QueryEscape(id)
+	}
+	return ""
+}
+
 // FormatDesktopShortcut produces a valid FreeDesktop Type=Link .desktop entry pointing to webViewLink.
 func FormatDesktopShortcut(name, webViewLink string) []byte {
 	return FormatDesktopShortcutWithIcon(name, webViewLink, "")
@@ -179,9 +195,13 @@ func FormatDesktopShortcut(name, webViewLink string) []byte {
 
 // FormatDesktopShortcutWithIcon produces a valid FreeDesktop Type=Link .desktop entry
 // pointing to webViewLink with a custom Icon value (defaulting to "text-html" when empty).
+// Non-HTTPS or malformed URLs are omitted (written as empty URL=) to prevent scheme injection.
 func FormatDesktopShortcutWithIcon(name, webViewLink, icon string) []byte {
 	cleanName := sanitizeDesktopValue(name)
-	cleanURL := sanitizeDesktopValue(webViewLink)
+	cleanURL := ""
+	if isValidDesktopHTTPSURL(webViewLink) {
+		cleanURL = sanitizeDesktopValue(webViewLink)
+	}
 	cleanIcon := sanitizeDesktopValue(icon)
 	if cleanIcon == "" {
 		cleanIcon = "text-html"
@@ -190,9 +210,50 @@ func FormatDesktopShortcutWithIcon(name, webViewLink, icon string) []byte {
 	return []byte(content)
 }
 
+func isValidDesktopHTTPSURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || containsControlOrUnsafeRune(trimmed) {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "https") && u.Host != "" && u.User == nil
+}
+
+func isUnsafeDesktopRune(r rune) bool {
+	if r <= 0x1F || r == 0x7F {
+		return true
+	}
+	if r == '\u2028' || r == '\u2029' {
+		return true
+	}
+	if (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
+		return true
+	}
+	return false
+}
+
+func containsControlOrUnsafeRune(s string) bool {
+	for _, r := range s {
+		if isUnsafeDesktopRune(r) {
+			return true
+		}
+	}
+	return false
+}
+
 func sanitizeDesktopValue(v string) string {
+	v = strings.ReplaceAll(v, `\`, `\\`)
 	v = strings.ReplaceAll(v, "\r", " ")
 	v = strings.ReplaceAll(v, "\n", " ")
+	v = strings.Map(func(r rune) rune {
+		if isUnsafeDesktopRune(r) {
+			return -1
+		}
+		return r
+	}, v)
 	return strings.TrimSpace(v)
 }
 

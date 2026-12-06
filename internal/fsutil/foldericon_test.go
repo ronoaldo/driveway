@@ -75,6 +75,22 @@ func TestEnsureShortcutErrorIcon(t *testing.T) {
 	if !strings.Contains(string(svgBytes), "<svg") || !strings.Contains(string(svgBytes), "#DA4453") {
 		t.Fatalf("unexpected shortcut error icon svg content")
 	}
+
+	// Second call with identical SVG must skip rewriting the file (same inode & mtime).
+	st1, err := os.Stat(iconPath)
+	if err != nil {
+		t.Fatalf("stat 1: %v", err)
+	}
+	if _, err := EnsureShortcutErrorIcon(dataDir); err != nil {
+		t.Fatalf("second EnsureShortcutErrorIcon() error = %v", err)
+	}
+	st2, err := os.Stat(iconPath)
+	if err != nil {
+		t.Fatalf("stat 2: %v", err)
+	}
+	if !st1.ModTime().Equal(st2.ModTime()) || !os.SameFile(st1, st2) {
+		t.Fatalf("expected identical SVG not to be rewritten (same file & mtime)")
+	}
 }
 
 func TestEnsureWorkspaceShortcutIcon(t *testing.T) {

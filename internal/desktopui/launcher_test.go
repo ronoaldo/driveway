@@ -23,6 +23,9 @@ func TestIsLocalWebUIURL(t *testing.T) {
 		{"same origin root", "http://127.0.0.1:43210/", true},
 		{"same origin path and query", "http://127.0.0.1:43210/api/v1/status?x=1", true},
 		{"localhost same port", "http://localhost:43210/settings", true},
+		{"uppercase localhost same port", "http://LOCALHOST:43210/settings", true},
+		{"ipv6 loopback same port", "http://[::1]:43210/settings", true},
+		{"userinfo rejected", "http://user@127.0.0.1:43210/", false},
 		{"different port", "http://127.0.0.1:8080/", false},
 		{"different scheme", "https://127.0.0.1:43210/", false},
 		{"external domain same port", "http://example.com:43210/", false},
@@ -39,6 +42,49 @@ func TestIsLocalWebUIURL(t *testing.T) {
 				t.Fatalf("IsLocalWebUIURL(%q, %q) = %v, want %v", tc.raw, allowed, got, tc.want)
 			}
 		})
+	}
+	if IsLocalWebUIURL("http://127.0.0.1:43210/", "http://user@127.0.0.1:43210/auth") {
+		t.Fatal("expected IsLocalWebUIURL to reject allowedOrigin with userinfo")
+	}
+}
+
+func TestAllowedExternalURIAndOpenWithXDG(t *testing.T) {
+	allowed := []string{
+		"https://accounts.google.com/o/oauth2/v2/auth",
+		"http://127.0.0.1:43210/auth?token=qa",
+		"HTTPS://EXAMPLE.COM/path",
+	}
+	for _, u := range allowed {
+		if !isAllowedExternalURI(u) {
+			t.Errorf("isAllowedExternalURI(%q) = false, want true", u)
+		}
+	}
+
+	disallowed := []string{
+		"",
+		"   ",
+		"file:///etc/passwd",
+		"smb://server/share",
+		"javascript:alert(1)",
+		"data:text/html,<script>alert(1)</script>",
+		"-flag",
+		"http:///missing-host",
+		"https://example.com/\nfoo",
+	}
+	for _, u := range disallowed {
+		if isAllowedExternalURI(u) {
+			t.Errorf("isAllowedExternalURI(%q) = true, want false", u)
+		}
+		if err := openWithXDG(u); err == nil {
+			t.Errorf("openWithXDG(%q) expected error, got nil", u)
+		}
+	}
+}
+
+func TestNormalizeOptionsBounds(t *testing.T) {
+	opts := normalizeOptions(Options{Width: 999999, Height: 999999})
+	if opts.Width != maxWidth || opts.Height != maxHeight {
+		t.Fatalf("got %dx%d, want %dx%d", opts.Width, opts.Height, maxWidth, maxHeight)
 	}
 }
 
@@ -231,11 +277,92 @@ func TestSingleInstanceSocket(t *testing.T) {
 	}
 	cleanup3()
 
-	// Fallback path when XDG_RUNTIME_DIR is empty.
+	// Fallback path when XDG_RUNTIME_DIR is empty or relative.
 	t.Setenv("XDG_RUNTIME_DIR", "")
 	fallbackSock := instanceSocketPath()
-	if !strings.HasSuffix(fallbackSock, fmt.Sprintf("driveway-ui-%d.sock", os.Getuid())) {
-		t.Fatalf("unexpected fallback socket path: %q", fallbackSock)
+	wantSuffix := filepath.Join(fmt.Sprintf("driveway-%d", os.Getuid()), "ui.sock")
+	if !strings.HasSuffix(fallbackSock, wantSuffix) {
+		t.Fatalf("unexpected fallback socket path: %q (want suffix %q)", fallbackSock, wantSuffix)
 	}
-	_ = net.ErrClosed
+	t.Setenv("XDG_RUNTIME_DIR", "relative/runtime/dir")
+	if got := instanceSocketPath(); !strings.HasSuffix(got, wantSuffix) {
+		t.Fatalf("relative XDG_RUNTIME_DIR should fall back to private subdir, got %q", got)
+	}
+
+	// Empty EOF, oversized line, and unknown commands must not invoke onPresent/onQuit.
+	edgeSock := filepath.Join(t.TempDir(), "edge.sock")
+	var edgePresent, edgeQuit int
+	edgeCh := make(chan struct{}, 1)
+	edgeCleanup, edgeRunning, err := acquireSingleInstance(edgeSock, func() {
+		edgePresent++
+		edgeCh <- struct{}{}
+	}, func() {
+		edgeQuit++
+		edgeCh <- struct{}{}
+	})
+	if err != nil || edgeRunning {
+		t.Fatalf("acquireSingleInstance edge: running=%v err=%v", edgeRunning, err)
+	}
+	defer edgeCleanup()
+
+	for _, payload := range []string{"", "unknown\n", strings.Repeat("a", 128) + "\n"} {
+		c, err := net.DialTimeout("unix", edgeSock, time.Second)
+		if err != nil {
+			t.Fatalf("dial edgeSock: %v", err)
+		}
+		if payload != "" {
+			_, _ = c.Write([]byte(payload))
+		}
+		_ = c.Close()
+	}
+	// Send explicit present afterwards to ensure prior commands were processed without triggering.
+	c, err := net.DialTimeout("unix", edgeSock, time.Second)
+	if err != nil {
+		t.Fatalf("dial edgeSock present: %v", err)
+	}
+	_, _ = c.Write([]byte("present\n"))
+	_ = c.Close()
+
+	select {
+	case <-edgeCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for explicit present")
+	}
+	if edgePresent != 1 || edgeQuit != 0 {
+		t.Fatalf("unexpected counts: present=%d quit=%d, want 1, 0", edgePresent, edgeQuit)
+	}
+
+	// Symlink or wrong-permission socket parent directory must be rejected.
+	badBase := t.TempDir()
+	realDir := filepath.Join(badBase, "real")
+	if err := os.Mkdir(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symDir := filepath.Join(badBase, "sym")
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := acquireSingleInstance(filepath.Join(symDir, "ui.sock"), nil, nil); err == nil {
+		t.Fatal("expected acquireSingleInstance to reject symlink parent directory")
+	}
+
+	// Fallback private subdir enforces strict 0700 mode.
+	tmpRoot := t.TempDir()
+	t.Setenv("TMPDIR", tmpRoot)
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	fbSock := instanceSocketPath()
+	fbDir := filepath.Dir(fbSock)
+	if err := os.Mkdir(fbDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(fbDir, 0o755)
+	if _, _, err := acquireSingleInstance(fbSock, nil, nil); err == nil {
+		t.Fatal("expected acquireSingleInstance to reject 0755 fallback directory")
+	}
+	_ = os.Chmod(fbDir, 0o700)
+	fbCleanup, fbRunning, err := acquireSingleInstance(fbSock, nil, nil)
+	if err != nil || fbRunning {
+		t.Fatalf("acquireSingleInstance fallback 0700 failed: running=%v err=%v", fbRunning, err)
+	}
+	fbCleanup()
 }

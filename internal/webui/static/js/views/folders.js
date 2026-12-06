@@ -21,7 +21,6 @@ function getElements() {
     modeAll: document.getElementById("folders-mode-all"),
     modeSelective: document.getElementById("folders-mode-selective"),
     syncRootFilesToggle: document.getElementById("sync-root-files-toggle"),
-    syncAllNote: document.getElementById("sync-all-note"),
 
     subtabButtons: Array.from(
       document.querySelectorAll('#view-folders .subtab-btn[data-folder-tab]')
@@ -244,7 +243,6 @@ function updateSyncAllUI() {
   if (el.syncRootFilesToggle) {
     el.syncRootFilesToggle.disabled = allEnabled || !hasAccount;
   }
-  el.syncAllNote?.classList.toggle("hidden", !allEnabled);
   el.myDriveTree?.classList.toggle("is-disabled", allEnabled);
   syncTreeBranchUI(el.myDriveTree, false, false);
   updateDirtyBar();
@@ -553,8 +551,8 @@ async function commitFolderSelection(trashUnselected) {
     el.btnApply.disabled = true;
     el.btnApply.textContent = "Aplicando...";
   }
-  if (el.btnReset) {
-    el.btnReset.disabled = true;
+  if (el.btnDiscard) {
+    el.btnDiscard.disabled = true;
   }
   try {
     const syncAll = isSyncAllEnabled(el);
@@ -642,8 +640,8 @@ async function commitFolderSelection(trashUnselected) {
       el.btnApply.disabled = false;
       el.btnApply.textContent = prevApplyLabel || "Aplicar alterações";
     }
-    if (el.btnReset) {
-      el.btnReset.disabled = false;
+    if (el.btnDiscard) {
+      el.btnDiscard.disabled = false;
     }
   }
 }
@@ -726,7 +724,6 @@ export async function loadFoldersView() {
   }
   if (el.modeAll) el.modeAll.disabled = true;
   if (el.modeSelective) el.modeSelective.disabled = true;
-  el.syncAllNote?.classList.add("hidden");
   el.myDriveTree?.classList.remove("is-disabled");
   updateDirtyBar();
 

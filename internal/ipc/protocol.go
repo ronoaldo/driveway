@@ -1,3 +1,5 @@
+// Package ipc implements the local Unix domain socket HTTP and SSE server
+// and client used to control the driveway daemon.
 package ipc
 
 import (

@@ -10,7 +10,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -60,7 +62,11 @@ func WriteFileAtomic(path string, r io.Reader, perm os.FileMode) (md5Hex string,
 	if err := tmp.Sync(); err != nil {
 		return "", 0, fmt.Errorf("fsutil: sync temp file for %q: %w", path, err)
 	}
-	if err := tmp.Chmod(perm); err != nil {
+	targetPerm := perm & os.ModePerm
+	if targetPerm == 0o644 {
+		targetPerm &^= currentUmask()
+	}
+	if err := tmp.Chmod(targetPerm); err != nil {
 		return "", 0, fmt.Errorf("fsutil: chmod temp file for %q: %w", path, err)
 	}
 	closed = true
@@ -75,9 +81,31 @@ func WriteFileAtomic(path string, r io.Reader, perm os.FileMode) (md5Hex string,
 	return hex.EncodeToString(h.Sum(nil)), written, nil
 }
 
-// HashFileMD5 computes the streaming MD5 hex digest and byte size of the file at path.
+// OpenRegularNoFollow opens path read-only without following a trailing symlink
+// and verifies via fstat that the opened descriptor refers to a regular file.
+func OpenRegularNoFollow(path string) (*os.File, error) {
+	if path == "" {
+		return nil, errors.New("fsutil: path must not be empty")
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("fsutil: %q is not a regular file (mode %s)", path, info.Mode().Type())
+	}
+	return f, nil
+}
+
+// HashFileMD5 computes the streaming MD5 hex digest and byte size of the regular file at path.
 func HashFileMD5(path string) (md5Hex string, size int64, err error) {
-	f, err := os.Open(path)
+	f, err := OpenRegularNoFollow(path)
 	if err != nil {
 		return "", 0, fmt.Errorf("fsutil: open %q for hashing: %w", path, err)
 	}
@@ -89,6 +117,22 @@ func HashFileMD5(path string) (md5Hex string, size int64, err error) {
 		return "", 0, fmt.Errorf("fsutil: hash %q: %w", path, err)
 	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+func currentUmask() os.FileMode {
+	data, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0o022
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if after, ok := strings.CutPrefix(line, "Umask:"); ok {
+			val, err := strconv.ParseUint(strings.TrimSpace(after), 8, 32)
+			if err == nil {
+				return os.FileMode(val) & os.ModePerm
+			}
+		}
+	}
+	return 0o022
 }
 
 // SanitizeFilename replaces '/' and NUL bytes with '_', trims leading and

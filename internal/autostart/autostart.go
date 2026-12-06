@@ -1,3 +1,4 @@
+// Package autostart manages systemd user service units and FreeDesktop autostart entries.
 package autostart
 
 import (
@@ -9,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/ronoaldo/driveway/internal/fsutil"
 )
 
 const (
@@ -96,8 +99,15 @@ func (m *Manager) AppDesktopPath() string {
 // and application launcher desktop entry. If RunSystemctl is true, it also
 // runs systemctl --user daemon-reload and enable on a best-effort basis.
 func (m *Manager) Enable() error {
-	if strings.TrimSpace(m.ExecPath) == "" {
+	execPath := strings.TrimSpace(m.ExecPath)
+	if execPath == "" {
 		return errors.New("autostart: ExecPath must not be empty")
+	}
+	if strings.ContainsAny(m.ExecPath, "\n\r\x00") {
+		return errors.New("autostart: ExecPath must not contain newline or NUL characters")
+	}
+	if !filepath.IsAbs(execPath) {
+		return fmt.Errorf("autostart: ExecPath must be an absolute path: %q", m.ExecPath)
 	}
 	if strings.TrimSpace(m.ConfigHome) == "" {
 		return errors.New("autostart: ConfigHome must not be empty")
@@ -106,7 +116,8 @@ func (m *Manager) Enable() error {
 		return errors.New("autostart: DataHome must not be empty")
 	}
 
-	execCmd := formatExecArg(m.ExecPath)
+	systemdExec := formatSystemdExecArg(execPath)
+	desktopExec := formatDesktopExecArg(execPath)
 
 	serviceContent := fmt.Sprintf(`[Unit]
 Description=driveway — Daemon de Sincronização do Google Drive
@@ -118,10 +129,11 @@ Type=simple
 ExecStart=%s daemon
 Restart=on-failure
 RestartSec=5
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=default.target
-`, execCmd)
+`, systemdExec)
 
 	trayDesktopContent := fmt.Sprintf(`[Desktop Entry]
 Type=Application
@@ -132,7 +144,7 @@ Icon=driveway
 Terminal=false
 Categories=Network;Utility;
 X-KDE-autostart-after=panel
-`, execCmd)
+`, desktopExec)
 
 	appDesktopContent := fmt.Sprintf(`[Desktop Entry]
 Type=Application
@@ -142,15 +154,15 @@ Exec=%s ui
 Icon=driveway
 Terminal=false
 Categories=Network;FileTransfer;
-`, execCmd)
+`, desktopExec)
 
-	if err := writeFileAtomic(m.ServicePath(), []byte(serviceContent)); err != nil {
+	if _, _, err := fsutil.WriteFileAtomic(m.ServicePath(), strings.NewReader(serviceContent), 0o644); err != nil {
 		return fmt.Errorf("write systemd service unit: %w", err)
 	}
-	if err := writeFileAtomic(m.TrayDesktopPath(), []byte(trayDesktopContent)); err != nil {
+	if _, _, err := fsutil.WriteFileAtomic(m.TrayDesktopPath(), strings.NewReader(trayDesktopContent), 0o644); err != nil {
 		return fmt.Errorf("write tray autostart desktop file: %w", err)
 	}
-	if err := writeFileAtomic(m.AppDesktopPath(), []byte(appDesktopContent)); err != nil {
+	if _, _, err := fsutil.WriteFileAtomic(m.AppDesktopPath(), strings.NewReader(appDesktopContent), 0o644); err != nil {
 		return fmt.Errorf("write application desktop file: %w", err)
 	}
 
@@ -166,6 +178,10 @@ Categories=Network;FileTransfer;
 // when RunSystemctl is true) and removing the systemd service unit and tray
 // autostart desktop entry.
 func (m *Manager) Disable() error {
+	if strings.TrimSpace(m.ConfigHome) == "" {
+		return errors.New("autostart: ConfigHome must not be empty")
+	}
+
 	if m.RunSystemctl {
 		runSystemctl("--user", "disable", serviceUnitName)
 	}
@@ -190,54 +206,28 @@ func (m *Manager) IsEnabled() bool {
 	return regularFileExists(m.ServicePath()) && regularFileExists(m.TrayDesktopPath())
 }
 
-func formatExecArg(p string) string {
-	if !strings.ContainsAny(p, " \t\n\"\\") {
-		return p
+func formatSystemdExecArg(p string) string {
+	if !strings.ContainsAny(p, " \t\n\r\"'\\") {
+		return strings.ReplaceAll(p, "%", "%%")
 	}
 	escaped := strings.ReplaceAll(p, `\`, `\\`)
 	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+	escaped = strings.ReplaceAll(escaped, `%`, `%%`)
 	return `"` + escaped + `"`
 }
 
-func writeFileAtomic(target string, data []byte) error {
-	dir := filepath.Dir(target)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+func formatDesktopExecArg(p string) string {
+	// FreeDesktop Desktop Entry Spec reserved characters for Exec arguments.
+	const reserved = " \t\n\r'\"\\><~|&;$*?#()`"
+	if !strings.ContainsAny(p, reserved) {
+		return strings.ReplaceAll(p, "%", "%%")
 	}
-
-	tmp, err := os.CreateTemp(dir, ".autostart-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(0o644); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-
-	if err := os.Rename(tmpName, target); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	escaped := strings.ReplaceAll(p, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+	escaped = strings.ReplaceAll(escaped, "`", "\\`")
+	escaped = strings.ReplaceAll(escaped, `$`, `\$`)
+	escaped = strings.ReplaceAll(escaped, `%`, `%%`)
+	return `"` + escaped + `"`
 }
 
 func removeIfExists(path string) error {

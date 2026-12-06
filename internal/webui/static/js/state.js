@@ -75,6 +75,7 @@ export const state = {
   sseReconnectDelay: 1000,
   theme: "system",
   credentialsExpandedInitialized: false,
+  restarting: false,
 };
 
 export function getAccountsList(snapshot = state.status) {

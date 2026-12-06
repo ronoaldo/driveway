@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -22,6 +23,10 @@ const (
 	defaultMaxRetries         = 5
 	defaultResumableThreshold = 5 * 1024 * 1024 // 5 MiB
 	defaultChunkSize          = 4 * 1024 * 1024 // 4 MiB (multiple of 256 KiB)
+	maxRetryAfterDelay        = 5 * time.Minute
+	maxPaginationPages        = 10000
+	maxJSONResponseBytes      = 32 << 20 // 32 MiB
+	maxDrainBytes             = 64 << 10 // 64 KiB
 
 	fileFields = "id,name,mimeType,parents,md5Checksum,size,modifiedTime,version,trashed,webViewLink,shared,shortcutDetails(targetId,targetMimeType)"
 )
@@ -191,10 +196,10 @@ func WithRetryBaseDelay(d time.Duration) Option {
 }
 
 // WithResumableThreshold sets the maximum file size (in bytes) uploaded via multipart instead of resumable upload.
-func WithResumableThreshold(bytes int64) Option {
+func WithResumableThreshold(threshold int64) Option {
 	return func(c *HTTPClient) {
-		if bytes >= 0 {
-			c.resumableThreshold = bytes
+		if threshold >= 0 {
+			c.resumableThreshold = threshold
 		}
 	}
 }
@@ -213,13 +218,32 @@ type HTTPClient struct {
 
 var _ Client = (*HTTPClient)(nil)
 
+func newDefaultHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           dialer.DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 60 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		},
+	}
+}
+
 // NewHTTPClient creates a Google Drive v3 REST client backed by the given TokenProvider.
 func NewHTTPClient(tokens TokenProvider, opts ...Option) *HTTPClient {
 	c := &HTTPClient{
 		tokens:             tokens,
 		baseURL:            defaultBaseURL,
 		uploadURL:          defaultUploadURL,
-		httpClient:         &http.Client{Timeout: 5 * time.Minute},
+		httpClient:         newDefaultHTTPClient(),
 		retryBaseDelay:     defaultRetryBaseDelay,
 		maxRetries:         defaultMaxRetries,
 		resumableThreshold: defaultResumableThreshold,
@@ -339,6 +363,9 @@ func (c *HTTPClient) GetRootID(ctx context.Context) (string, error) {
 
 // ListFolderChildren lists all non-trashed children inside folderID, handling pagination transparently.
 func (c *HTTPClient) ListFolderChildren(ctx context.Context, folderID string) ([]RemoteFile, error) {
+	if err := validateFileID(folderID); err != nil {
+		return nil, err
+	}
 	query := fmt.Sprintf("'%s' in parents and trashed = false", escapeQueryValue(folderID))
 	return c.listFilesQuery(ctx, query)
 }
@@ -352,8 +379,16 @@ func (c *HTTPClient) ListSharedWithMeFolders(ctx context.Context) ([]RemoteFile,
 func (c *HTTPClient) listFilesQuery(ctx context.Context, query string) ([]RemoteFile, error) {
 	var all []RemoteFile
 	pageToken := ""
+	seenTokens := make(map[string]struct{})
 
-	for {
+	for page := 0; ; page++ {
+		if page >= maxPaginationPages {
+			return nil, fmt.Errorf("drive: files listing exceeded max pages (%d)", maxPaginationPages)
+		}
+		if pageToken != "" {
+			seenTokens[pageToken] = struct{}{}
+		}
+
 		q := url.Values{
 			"q":                         {query},
 			"fields":                    {"nextPageToken,files(" + fileFields + ")"},
@@ -381,8 +416,11 @@ func (c *HTTPClient) listFilesQuery(ctx context.Context, query string) ([]Remote
 			all = append(all, rf)
 		}
 
-		if resp.NextPageToken == "" || resp.NextPageToken == pageToken {
+		if resp.NextPageToken == "" {
 			break
+		}
+		if _, seen := seenTokens[resp.NextPageToken]; seen {
+			return nil, fmt.Errorf("drive: files pagination token cycle detected (%q)", resp.NextPageToken)
 		}
 		pageToken = resp.NextPageToken
 	}
@@ -392,6 +430,9 @@ func (c *HTTPClient) listFilesQuery(ctx context.Context, query string) ([]Remote
 
 // GetFile fetches metadata for a single Drive file or folder by ID.
 func (c *HTTPClient) GetFile(ctx context.Context, fileID string) (*RemoteFile, error) {
+	if err := validateFileID(fileID); err != nil {
+		return nil, err
+	}
 	q := url.Values{
 		"fields":            {fileFields},
 		"supportsAllDrives": {"true"},
@@ -411,6 +452,9 @@ func (c *HTTPClient) GetFile(ctx context.Context, fileID string) (*RemoteFile, e
 
 // DownloadFile streams the binary content of fileID into w.
 func (c *HTTPClient) DownloadFile(ctx context.Context, fileID string, w io.Writer) error {
+	if err := validateFileID(fileID); err != nil {
+		return err
+	}
 	q := url.Values{
 		"alt":               {"media"},
 		"supportsAllDrives": {"true"},
@@ -421,6 +465,9 @@ func (c *HTTPClient) DownloadFile(ctx context.Context, fileID string, w io.Write
 
 // ExportFile exports a native Google Workspace file to exportMime and streams the result into w.
 func (c *HTTPClient) ExportFile(ctx context.Context, fileID, exportMime string, w io.Writer) error {
+	if err := validateFileID(fileID); err != nil {
+		return err
+	}
 	q := url.Values{
 		"mimeType": {exportMime},
 	}
@@ -431,6 +478,9 @@ func (c *HTTPClient) ExportFile(ctx context.Context, fileID, exportMime string, 
 // ExportFileViaLink fetches exportLinks for fileID and streams the exportMime URL into w.
 // This can succeed for Workspace exports exceeding the 10 MB limit of files.export.
 func (c *HTTPClient) ExportFileViaLink(ctx context.Context, fileID, exportMime string, w io.Writer) error {
+	if err := validateFileID(fileID); err != nil {
+		return err
+	}
 	q := url.Values{
 		"fields":            {"exportLinks"},
 		"supportsAllDrives": {"true"},
@@ -447,7 +497,11 @@ func (c *HTTPClient) ExportFileViaLink(ctx context.Context, fileID, exportMime s
 	if link == "" {
 		return fmt.Errorf("drive: export link not available for %s", exportMime)
 	}
-	return c.streamGET(ctx, link, w)
+	trustedLink, err := c.validateTrustedURL(link, c.baseURL)
+	if err != nil {
+		return fmt.Errorf("drive: untrusted export link for %s: %w", exportMime, err)
+	}
+	return c.streamGET(ctx, trustedLink, w)
 }
 
 func (c *HTTPClient) streamGET(ctx context.Context, endpoint string, w io.Writer) error {
@@ -467,6 +521,11 @@ func (c *HTTPClient) streamGET(ctx context.Context, endpoint string, w io.Writer
 
 // CreateFolder creates a new Google Drive folder inside parentID (if non-empty).
 func (c *HTTPClient) CreateFolder(ctx context.Context, name, parentID string) (*RemoteFile, error) {
+	if parentID != "" {
+		if err := validateFileID(parentID); err != nil {
+			return nil, err
+		}
+	}
 	q := url.Values{
 		"fields":            {fileFields},
 		"supportsAllDrives": {"true"},
@@ -494,6 +553,19 @@ func (c *HTTPClient) CreateFolder(ctx context.Context, name, parentID string) (*
 
 // MoveOrRenameFile updates a file's name and/or parent folder membership.
 func (c *HTTPClient) MoveOrRenameFile(ctx context.Context, fileID, newName, addParent, removeParent string) (*RemoteFile, error) {
+	if err := validateFileID(fileID); err != nil {
+		return nil, err
+	}
+	if addParent != "" {
+		if err := validateFileID(addParent); err != nil {
+			return nil, err
+		}
+	}
+	if removeParent != "" {
+		if err := validateFileID(removeParent); err != nil {
+			return nil, err
+		}
+	}
 	q := url.Values{
 		"fields":            {fileFields},
 		"supportsAllDrives": {"true"},
@@ -524,6 +596,9 @@ func (c *HTTPClient) MoveOrRenameFile(ctx context.Context, fileID, newName, addP
 
 // TrashFile moves fileID to Google Drive's trash (recoverable, never permanent delete).
 func (c *HTTPClient) TrashFile(ctx context.Context, fileID string) error {
+	if err := validateFileID(fileID); err != nil {
+		return err
+	}
 	q := url.Values{
 		"supportsAllDrives": {"true"},
 	}
@@ -552,8 +627,16 @@ func (c *HTTPClient) GetStartPageToken(ctx context.Context) (string, error) {
 // the aggregated changes along with the new start page token.
 func (c *HTTPClient) ListChanges(ctx context.Context, pageToken string) (changes []Change, nextPageToken string, newStartToken string, err error) {
 	curToken := pageToken
+	seenTokens := make(map[string]struct{})
 
-	for {
+	for page := 0; ; page++ {
+		if page >= maxPaginationPages {
+			return nil, "", "", fmt.Errorf("drive: changes listing exceeded max pages (%d)", maxPaginationPages)
+		}
+		if curToken != "" {
+			seenTokens[curToken] = struct{}{}
+		}
+
 		q := url.Values{
 			"pageToken":                 {curToken},
 			"pageSize":                  {"1000"},
@@ -596,8 +679,11 @@ func (c *HTTPClient) ListChanges(ctx context.Context, pageToken string) (changes
 		if resp.NewStartPageToken != "" {
 			newStartToken = resp.NewStartPageToken
 		}
-		if resp.NextPageToken == "" || resp.NextPageToken == curToken {
+		if resp.NextPageToken == "" {
 			return changes, "", newStartToken, nil
+		}
+		if _, seen := seenTokens[resp.NextPageToken]; seen {
+			return nil, "", "", fmt.Errorf("drive: changes pagination token cycle detected (%q)", resp.NextPageToken)
 		}
 		curToken = resp.NextPageToken
 	}
@@ -634,10 +720,10 @@ func (c *HTTPClient) doJSON(ctx context.Context, method, endpoint string, body a
 	defer resp.Body.Close()
 
 	if out == nil {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
 		return nil
 	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxJSONResponseBytes)).Decode(out); err != nil {
 		return fmt.Errorf("drive: decode response JSON: %w", err)
 	}
 	return nil
@@ -750,15 +836,90 @@ func parseAPIError(resp *http.Response) *APIError {
 
 func (c *HTTPClient) backoffDelay(attempt int, retryAfter string) time.Duration {
 	if retryAfter != "" {
-		if secs, err := strconv.Atoi(strings.TrimSpace(retryAfter)); err == nil && secs > 0 {
+		if secs, err := strconv.ParseInt(strings.TrimSpace(retryAfter), 10, 64); err == nil && secs > 0 {
+			if secs > int64(maxRetryAfterDelay/time.Second) {
+				return maxRetryAfterDelay
+			}
 			return time.Duration(secs) * time.Second
 		}
 	}
-	delay := c.retryBaseDelay << attempt
+	shift := min(attempt, 10)
+	delay := c.retryBaseDelay << shift
+	if delay <= 0 || delay > maxRetryAfterDelay {
+		delay = maxRetryAfterDelay
+	}
 	if jitterRange := int64(delay / 2); jitterRange > 0 {
 		delay += time.Duration(rand.Int64N(jitterRange))
 	}
+	if delay > maxRetryAfterDelay {
+		delay = maxRetryAfterDelay
+	}
 	return delay
+}
+
+func validateFileID(fileID string) error {
+	if fileID == "" || fileID == "." || fileID == ".." {
+		return fmt.Errorf("drive: invalid file ID %q", fileID)
+	}
+	for i := 0; i < len(fileID); i++ {
+		b := fileID[i]
+		if b == '/' || b == '\\' || b < 0x20 || b == 0x7f {
+			return fmt.Errorf("drive: invalid character in file ID %q", fileID)
+		}
+	}
+	return nil
+}
+
+func (c *HTTPClient) validateTrustedURL(rawURL, configuredBase string) (string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "", errors.New("empty URL")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("parse URL: %w", err)
+	}
+	if u.User != nil || u.Host == "" {
+		return "", errors.New("URL must have host and no userinfo")
+	}
+
+	baseURL, baseErr := url.Parse(strings.TrimSpace(configuredBase))
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+	case "http":
+		if baseErr != nil || !strings.EqualFold(baseURL.Scheme, "http") || !strings.EqualFold(u.Host, baseURL.Host) {
+			return "", fmt.Errorf("insecure http URL %q not matching configured base", u.Host)
+		}
+		return u.String(), nil
+	default:
+		return "", fmt.Errorf("disallowed URL scheme %q", u.Scheme)
+	}
+
+	if baseErr == nil && baseURL.Host != "" && strings.EqualFold(u.Host, baseURL.Host) {
+		return u.String(), nil
+	}
+	if isGoogleAllowedHost(strings.ToLower(u.Hostname())) {
+		return u.String(), nil
+	}
+	return "", fmt.Errorf("untrusted host %q", u.Hostname())
+}
+
+func isGoogleAllowedHost(host string) bool {
+	if host == "" || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return false
+	}
+	switch host {
+	case "www.googleapis.com", "docs.google.com", "drive.google.com":
+		return true
+	}
+	if strings.HasSuffix(host, ".googleapis.com") && len(host) > len(".googleapis.com") {
+		return true
+	}
+	if strings.HasSuffix(host, ".googleusercontent.com") && len(host) > len(".googleusercontent.com") {
+		return true
+	}
+	return false
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {

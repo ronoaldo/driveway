@@ -7,6 +7,10 @@ services:
       - "127.0.0.1:8080:8080"
     volumes:
       - ./qa/data/emulator:/data
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
     environment:
       EMULATOR_ADDR: ":8080"
       EMULATOR_DATA_DIR: "/data"
@@ -33,6 +37,10 @@ services:
     volumes:
       - ./qa/sync:/sync
       - ./qa/data/driveway:/data
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
     environment:
       EMULATOR_URL: "http://drive-emulator:8080"
       EMULATOR_PUBLIC_URL: "http://127.0.0.1:8080"

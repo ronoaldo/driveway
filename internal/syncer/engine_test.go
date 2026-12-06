@@ -243,7 +243,7 @@ func TestEngineConcurrentSyncOnceAndExportFormatSwitch(t *testing.T) {
 	defer srv.Close()
 
 	sheet := srv.AddWorkspaceFile("Planilha", "root", drive.SheetMime, map[string][]byte{
-		"application/vnd.oasis.opendocument.spreadsheet":                        []byte("ods-bytes"),
+		"application/vnd.oasis.opendocument.spreadsheet":                    []byte("ods-bytes"),
 		"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": []byte("xlsx-bytes"),
 	})
 

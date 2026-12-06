@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 EMULATOR_URL="${EMULATOR_URL:-http://drive-emulator:8080}"
 EMULATOR_PUBLIC_URL="${EMULATOR_PUBLIC_URL:-http://127.0.0.1:8080}"
@@ -24,7 +25,13 @@ log() {
 }
 
 json_escape() {
-  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
 }
 
 slugify_email() {

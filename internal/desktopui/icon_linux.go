@@ -44,8 +44,10 @@ func ensureDesktopIcon(dataHome string, sysDataDirs []string) string {
 
 	userIconPath := filepath.Join(dataHome, filepath.FromSlash(appIconRelPath))
 	if err := os.MkdirAll(filepath.Dir(userIconPath), 0o755); err == nil {
-		if _, _, err := fsutil.WriteFileAtomic(userIconPath, strings.NewReader(assets.DrivewayLogoSVG), 0o644); err != nil {
-			userIconPath = ""
+		if existing, readErr := os.ReadFile(userIconPath); readErr != nil || string(existing) != assets.DrivewayLogoSVG {
+			if _, _, err := fsutil.WriteFileAtomic(userIconPath, strings.NewReader(assets.DrivewayLogoSVG), 0o644); err != nil {
+				userIconPath = ""
+			}
 		}
 	} else {
 		userIconPath = ""
@@ -90,7 +92,7 @@ func resolveXDGDataDirs() []string {
 	}
 	var dirs []string
 	for _, d := range filepath.SplitList(raw) {
-		if d = strings.TrimSpace(d); d != "" {
+		if d = strings.TrimSpace(d); d != "" && filepath.IsAbs(d) {
 			dirs = append(dirs, d)
 		}
 	}

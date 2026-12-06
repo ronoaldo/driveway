@@ -175,8 +175,10 @@ func (w *Watcher) Suppress(relPath string, ttl time.Duration) {
 	if norm == "" || ttl <= 0 {
 		return
 	}
-	exp := time.Now().Add(ttl)
+	now := time.Now()
+	exp := now.Add(ttl)
 	w.suppressMu.Lock()
+	w.sweepSuppressedLocked(now)
 	if existing, ok := w.suppressed[norm]; !ok || exp.After(existing) {
 		w.suppressed[norm] = exp
 	}
@@ -498,6 +500,9 @@ func (w *Watcher) addWatchRecursive(startRel string, emitNew bool) error {
 				if !emitNew {
 					return err
 				}
+				if errors.Is(err, syscall.ENOSPC) {
+					w.enqueueRaw(WatchEvent{Op: OpOverflow})
+				}
 				return filepath.SkipDir
 			}
 		}
@@ -516,12 +521,16 @@ func (w *Watcher) addWatchRecursive(startRel string, emitNew bool) error {
 }
 
 func (w *Watcher) addWatch(rel, absPath string) error {
+	mask := inotifyWatchMask
+	if rel != "" {
+		mask |= syscall.IN_DONT_FOLLOW
+	}
 	var (
 		wd     int
 		sysErr error
 	)
 	ctrlErr := w.rawConn.Control(func(fd uintptr) {
-		wd, sysErr = syscall.InotifyAddWatch(int(fd), absPath, inotifyWatchMask)
+		wd, sysErr = syscall.InotifyAddWatch(int(fd), absPath, mask)
 	})
 	if ctrlErr != nil {
 		return ctrlErr
@@ -606,6 +615,7 @@ func (w *Watcher) isSuppressed(relPath string) bool {
 	w.suppressMu.Lock()
 	defer w.suppressMu.Unlock()
 
+	w.sweepSuppressedLocked(now)
 	exp, ok := w.suppressed[relPath]
 	if !ok {
 		return false
@@ -615,6 +625,19 @@ func (w *Watcher) isSuppressed(relPath string) bool {
 	}
 	delete(w.suppressed, relPath)
 	return false
+}
+
+const suppressedSweepThreshold = 1024
+
+func (w *Watcher) sweepSuppressedLocked(now time.Time) {
+	if len(w.suppressed) < suppressedSweepThreshold {
+		return
+	}
+	for k, exp := range w.suppressed {
+		if !now.Before(exp) {
+			delete(w.suppressed, k)
+		}
+	}
 }
 
 func normalizeRelPath(p string) string {

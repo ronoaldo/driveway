@@ -37,6 +37,8 @@ func NewClient(sockPath string) *Client {
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return dialer.DialContext(ctx, "unix", sockPath)
 		},
+		ResponseHeaderTimeout: 30 * time.Second,
+		IdleConnTimeout:       60 * time.Second,
 	}
 	return &Client{
 		sockPath:   sockPath,

@@ -20,7 +20,7 @@ func TestParseConfig(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseConfig defaults: %v", err)
 		}
-		if cfg.Addr != ":8080" || cfg.DefaultAccount != "qa@example.com" || !cfg.AutoApproveOAuth {
+		if cfg.Addr != "127.0.0.1:8080" || cfg.DefaultAccount != "qa@example.com" || !cfg.AutoApproveOAuth {
 			t.Fatalf("unexpected defaults: %+v", cfg)
 		}
 		if cfg.DataDir != "" || cfg.PublicURL != "" || cfg.SeedFile != "" || cfg.SeedDir != "" {

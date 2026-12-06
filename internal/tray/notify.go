@@ -1,11 +1,15 @@
 package tray
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"html"
 	"sort"
 	"strings"
 	"sync"
+	"time"
+	"unicode/utf8"
 
 	"github.com/godbus/dbus/v5"
 	"github.com/ronoaldo/driveway/internal/model"
@@ -19,26 +23,42 @@ const (
 	// NotificationsInterface is the D-Bus interface for FreeDesktop desktop notifications.
 	NotificationsInterface = "org.freedesktop.Notifications"
 
-	notificationAppName       = "driveway"
-	notificationAppIcon       = "driveway"
-	notificationExpireTimeout = int32(5000)
+	notificationAppName         = "driveway"
+	notificationAppIcon         = "driveway"
+	notificationExpireTimeout   = int32(5000)
+	dbusCallTimeout             = 4 * time.Second
+	maxNotificationSummaryRunes = 160
+	maxNotificationBodyRunes    = 360
 )
 
-// SendNotification sends a desktop notification via org.freedesktop.Notifications.Notify.
+// SendNotification sends a desktop notification via org.freedesktop.Notifications.Notify,
+// escaping HTML/RichText markup and truncating overly long payloads.
 func SendNotification(conn *dbus.Conn, summary, body string) error {
+	return sendNotificationRaw(
+		conn,
+		html.EscapeString(truncateRunes(summary, maxNotificationSummaryRunes)),
+		html.EscapeString(truncateRunes(body, maxNotificationBodyRunes)),
+	)
+}
+
+func sendNotificationRaw(conn *dbus.Conn, summary, body string) error {
 	if conn == nil {
 		return errors.New("tray: nil dbus connection")
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), dbusCallTimeout)
+	defer cancel()
+
 	obj := conn.Object(NotificationsBusName, NotificationsPath)
-	call := obj.Call(
+	call := obj.CallWithContext(
+		ctx,
 		NotificationsInterface+".Notify",
 		0,
 		notificationAppName,
 		uint32(0),
 		notificationAppIcon,
-		summary,
-		body,
+		truncateRunes(summary, maxNotificationSummaryRunes*2),
+		truncateRunes(body, maxNotificationBodyRunes*2),
 		[]string{},
 		map[string]dbus.Variant{},
 		notificationExpireTimeout,
@@ -47,6 +67,26 @@ func SendNotification(conn *dbus.Conn, summary, body string) error {
 		return fmt.Errorf("tray: send notification: %w", call.Err)
 	}
 	return nil
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if n >= maxRunes-1 {
+			b.WriteRune('…')
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return b.String()
 }
 
 // Notification represents a desktop notification payload derived from a sync activity event.
@@ -180,7 +220,7 @@ func FormatActivityNotification(entry model.ActivityEntry) Notification {
 	return Notification{
 		ActivityID: entry.ID,
 		Action:     entry.Action,
-		Summary:    summary,
-		Body:       body,
+		Summary:    html.EscapeString(truncateRunes(summary, maxNotificationSummaryRunes)),
+		Body:       html.EscapeString(truncateRunes(body, maxNotificationBodyRunes)),
 	}
 }

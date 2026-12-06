@@ -73,8 +73,8 @@ func TestResolvePaths_Fallbacks(t *testing.T) {
 
 	wantConfigDir := filepath.Join(home, ".config", "driveway")
 	wantDataDir := filepath.Join(home, ".local", "share", "driveway")
-	wantRuntimeDir := "/tmp"
-	wantSocketFile := filepath.Join("/tmp", fmt.Sprintf("driveway-%d.sock", os.Getuid()))
+	wantRuntimeDir := filepath.Join("/tmp", fmt.Sprintf("driveway-%d", os.Getuid()))
+	wantSocketFile := filepath.Join(wantRuntimeDir, "driveway.sock")
 
 	if paths.ConfigDir != wantConfigDir {
 		t.Errorf("ConfigDir = %q, want %q", paths.ConfigDir, wantConfigDir)
@@ -296,11 +296,18 @@ func TestValidate(t *testing.T) {
 		}, wantErr: false},
 		{name: "empty local root", mutate: func(c *model.Config) { c.LocalRoot = "" }, wantErr: true},
 		{name: "whitespace local root", mutate: func(c *model.Config) { c.LocalRoot = "   " }, wantErr: true},
+		{name: "nul byte local root", mutate: func(c *model.Config) { c.LocalRoot = "/tmp/drive\x00way" }, wantErr: true},
+		{name: "root slash local root", mutate: func(c *model.Config) { c.LocalRoot = "/" }, wantErr: true},
+		{name: "relative local root", mutate: func(c *model.Config) { c.LocalRoot = "relative/drive" }, wantErr: true},
 		{name: "poll interval too small", mutate: func(c *model.Config) { c.PollIntervalSec = 4 }, wantErr: true},
+		{name: "poll interval too large", mutate: func(c *model.Config) { c.PollIntervalSec = 86401 }, wantErr: true},
 		{name: "poll interval negative", mutate: func(c *model.Config) { c.PollIntervalSec = -1 }, wantErr: true},
 		{name: "poll interval boundary 5", mutate: func(c *model.Config) { c.PollIntervalSec = 5 }, wantErr: false},
+		{name: "poll interval boundary 86400", mutate: func(c *model.Config) { c.PollIntervalSec = 86400 }, wantErr: false},
 		{name: "full scan interval zero", mutate: func(c *model.Config) { c.FullScanIntervalMin = 0 }, wantErr: true},
+		{name: "full scan interval too large", mutate: func(c *model.Config) { c.FullScanIntervalMin = 10081 }, wantErr: true},
 		{name: "full scan interval boundary 1", mutate: func(c *model.Config) { c.FullScanIntervalMin = 1 }, wantErr: false},
+		{name: "full scan interval boundary 10080", mutate: func(c *model.Config) { c.FullScanIntervalMin = 10080 }, wantErr: false},
 		{name: "invalid workspace mode", mutate: func(c *model.Config) { c.WorkspaceMode = "unknown" }, wantErr: true},
 		{name: "invalid export format", mutate: func(c *model.Config) { c.ExportFormat = "rtf" }, wantErr: true},
 	}
@@ -535,4 +542,121 @@ func TestSaveAndLoad_MultiAccountAndSyncRootFiles(t *testing.T) {
 	if err := Validate(badIDCfg); err == nil {
 		t.Errorf("expected invalid account id validation error")
 	}
+}
+
+func TestValidate_LocalRootOverlapWithXDGDirs(t *testing.T) {
+	base := t.TempDir()
+	cfgHome := filepath.Join(base, "cfg")
+	dataHome := filepath.Join(base, "data")
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("XDG_DATA_HOME", dataHome)
+
+	paths, err := ResolvePaths()
+	if err != nil {
+		t.Fatalf("ResolvePaths: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		localRoot string
+	}{
+		{"parent of ConfigDir", base},
+		{"equal to ConfigDir", paths.ConfigDir},
+		{"child of ConfigDir", filepath.Join(paths.ConfigDir, "sync")},
+		{"equal to DataDir", paths.DataDir},
+		{"child of DataDir", filepath.Join(paths.DataDir, "sync")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.LocalRoot = tc.localRoot
+			if err := Validate(cfg); err == nil {
+				t.Errorf("expected Validate to reject overlapping LocalRoot %q", tc.localRoot)
+			}
+		})
+	}
+}
+
+func TestEnsurePrivateDir(t *testing.T) {
+	base := t.TempDir()
+
+	// Creates non-existent directory with 0700.
+	created := filepath.Join(base, "priv")
+	if err := EnsurePrivateDir(created); err != nil {
+		t.Fatalf("EnsurePrivateDir create: %v", err)
+	}
+	info, err := os.Lstat(created)
+	if err != nil {
+		t.Fatalf("Lstat created: %v", err)
+	}
+	if info.Mode().Perm() != 0o700 {
+		t.Fatalf("created perm = %#o, want 0700", info.Mode().Perm())
+	}
+
+	// Succeeds on existing valid 0700 directory.
+	if err := EnsurePrivateDir(created); err != nil {
+		t.Fatalf("EnsurePrivateDir existing: %v", err)
+	}
+
+	// Rejects relative path.
+	if err := EnsurePrivateDir("relative/dir"); err == nil {
+		t.Fatal("expected error for relative path")
+	}
+
+	// Rejects symlink.
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(created, link); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := EnsurePrivateDir(link); err == nil {
+		t.Fatal("expected error for symlink dir")
+	}
+
+	// Rejects wrong permissions.
+	badPerm := filepath.Join(base, "badperm")
+	if err := os.Mkdir(badPerm, 0o755); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	_ = os.Chmod(badPerm, 0o755)
+	if err := EnsurePrivateDir(badPerm); err == nil {
+		t.Fatal("expected error for 0755 dir")
+	}
+
+	// Rejects regular file.
+	regFile := filepath.Join(base, "file")
+	if err := os.WriteFile(regFile, []byte("x"), 0o700); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := EnsurePrivateDir(regFile); err == nil {
+		t.Fatal("expected error for regular file")
+	}
+}
+
+func TestIgnoreMatcher_Limits(t *testing.T) {
+	t.Run("rejects too many rules", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), ".drivewayignore")
+		var b strings.Builder
+		for i := 0; i < maxIgnoreRules+5; i++ {
+			b.WriteString(fmt.Sprintf("file-%d.tmp\n", i))
+		}
+		if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewIgnoreMatcher(nil, p); err == nil {
+			t.Fatal("expected error when ignore file exceeds maxIgnoreRules")
+		}
+	})
+
+	t.Run("rejects oversized file", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), ".drivewayignore")
+		// Write > 1 MiB of comments so it hits the byte limit before rule limit.
+		line := "# " + strings.Repeat("x", 1000) + "\n"
+		data := strings.Repeat(line, (maxIgnoreFileBytes/len(line))+10)
+		if err := os.WriteFile(p, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewIgnoreMatcher(nil, p); err == nil {
+			t.Fatal("expected error when ignore file exceeds maxIgnoreFileBytes")
+		}
+	})
 }

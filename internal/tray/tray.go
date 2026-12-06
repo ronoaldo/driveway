@@ -1,3 +1,5 @@
+// Package tray implements the KDE StatusNotifierItem tray icon, DBusMenu context menu,
+// and FreeDesktop desktop notifications for driveway.
 package tray
 
 import (
@@ -5,7 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -78,22 +84,36 @@ func New(opts Options) *Runner {
 // canceled or the user selects "Sair do driveway".
 func (r *Runner) Run(ctx context.Context) error {
 	runCtx, runCancel := context.WithCancel(ctx)
-	defer runCancel()
 
 	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
+		runCancel()
 		return fmt.Errorf("tray: connect session dbus: %w", err)
 	}
-	defer conn.Close()
 
 	client := ipc.NewClient(r.opts.SocketPath)
-	defer client.Close()
 
 	var wg sync.WaitGroup
-	defer wg.Wait()
+	var spawnMu sync.Mutex
+	var closing atomic.Bool
+	defer func() {
+		spawnMu.Lock()
+		closing.Store(true)
+		spawnMu.Unlock()
+		runCancel()
+		_ = conn.Close()
+		_ = client.Close()
+		wg.Wait()
+	}()
 
 	spawn := func(fn func(context.Context)) {
+		spawnMu.Lock()
+		if closing.Load() {
+			spawnMu.Unlock()
+			return
+		}
 		wg.Add(1)
+		spawnMu.Unlock()
 		go func() {
 			defer wg.Done()
 			fn(runCtx)
@@ -123,7 +143,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	r.runCancel = runCancel
 	r.lastStatus = initial
 	r.notifyFn = func(summary, body string) error {
-		return SendNotification(conn, summary, body)
+		return sendNotificationRaw(conn, summary, body)
 	}
 	r.mu.Unlock()
 
@@ -326,7 +346,7 @@ func (r *Runner) handleOpenUI(ctx context.Context) {
 		return
 	}
 	if err := r.opts.OpenURL(snap.WebUIURL); err != nil {
-		log.Printf("tray: failed to open web UI (%s): %v", snap.WebUIURL, err)
+		log.Printf("tray: failed to open web UI (%s): %v", redactURLQuery(snap.WebUIURL), err)
 	}
 }
 
@@ -371,12 +391,18 @@ func (r *Runner) handleTogglePause(ctx context.Context) {
 
 func (r *Runner) handleOpenFolder(ctx context.Context) {
 	snap := r.fetchOrCachedStatus(ctx)
-	if snap.LocalRoot == "" {
-		log.Printf("tray: local folder path unavailable")
+	root := strings.TrimSpace(snap.LocalRoot)
+	if root == "" || !filepath.IsAbs(root) {
+		log.Printf("tray: local folder path unavailable or invalid")
 		return
 	}
-	if err := r.opts.OpenFolder(snap.LocalRoot); err != nil {
-		log.Printf("tray: failed to open local folder (%s): %v", snap.LocalRoot, err)
+	info, err := os.Stat(root)
+	if err != nil || !info.IsDir() {
+		log.Printf("tray: local folder path is not an accessible directory (%s)", root)
+		return
+	}
+	if err := r.opts.OpenFolder(root); err != nil {
+		log.Printf("tray: failed to open local folder (%s): %v", root, err)
 	}
 }
 
@@ -538,11 +564,40 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func defaultOpen(target string) error {
-	if target == "" {
-		return errors.New("tray: empty target for xdg-open")
+func redactURLQuery(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		if idx := strings.IndexByte(raw, '?'); idx >= 0 {
+			return raw[:idx]
+		}
+		return raw
 	}
-	cmd := exec.Command("xdg-open", target)
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+func defaultOpen(target string) error {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") || strings.HasPrefix(trimmed, "-") {
+		return errors.New("tray: invalid target for xdg-open")
+	}
+	if filepath.IsAbs(trimmed) {
+		info, err := os.Stat(trimmed)
+		if err != nil || !info.IsDir() {
+			return errors.New("tray: local folder target is not an existing directory")
+		}
+	} else {
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return errors.New("tray: invalid URL target for xdg-open")
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if (scheme != "http" && scheme != "https") || u.Host == "" {
+			return errors.New("tray: disallowed URL scheme for xdg-open")
+		}
+	}
+	cmd := exec.Command("xdg-open", trimmed)
 	if err := cmd.Start(); err != nil {
 		return err
 	}

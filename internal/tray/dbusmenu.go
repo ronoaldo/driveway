@@ -171,14 +171,14 @@ func (m *Menu) Revision() uint32 {
 }
 
 // GetLayout implements com.canonical.dbusmenu.GetLayout.
-func (m *Menu) GetLayout(parentId int32, recursionDepth int32, propertyNames []string) (uint32, MenuLayout, *dbus.Error) {
+func (m *Menu) GetLayout(parentID int32, recursionDepth int32, propertyNames []string) (uint32, MenuLayout, *dbus.Error) {
 	m.mu.RLock()
 	paused := m.paused
 	updateAvail := m.updateAvailable
 	rev := m.revision
 	m.mu.RUnlock()
 
-	if parentId == MenuIDRoot {
+	if parentID == MenuIDRoot {
 		rootProps := filterProps(itemProps(MenuIDRoot, paused), propertyNames)
 		children := make([]dbus.Variant, 0)
 		if recursionDepth != 0 {
@@ -198,31 +198,42 @@ func (m *Menu) GetLayout(parentId int32, recursionDepth int32, propertyNames []s
 		}, nil
 	}
 
-	props := itemProps(parentId, paused)
+	props := itemProps(parentID, paused)
 	if props == nil {
-		return rev, MenuLayout{}, dbus.MakeFailedError(fmt.Errorf("unknown menu item id %d", parentId))
+		return rev, MenuLayout{}, dbus.MakeFailedError(fmt.Errorf("unknown menu item id %d", parentID))
 	}
 
 	return rev, MenuLayout{
-		ID:       parentId,
+		ID:       parentID,
 		Props:    filterProps(props, propertyNames),
 		Children: []dbus.Variant{},
 	}, nil
 }
 
+const maxGroupPropertyIDs = 256
+
 // GetGroupProperties implements com.canonical.dbusmenu.GetGroupProperties.
 func (m *Menu) GetGroupProperties(ids []int32, propertyNames []string) ([]MenuItemProps, *dbus.Error) {
+	if len(ids) > maxGroupPropertyIDs {
+		return nil, dbus.MakeFailedError(fmt.Errorf("too many menu item ids (%d)", len(ids)))
+	}
+
 	m.mu.RLock()
 	paused := m.paused
 	updateAvail := m.updateAvailable
 	m.mu.RUnlock()
 
+	allIDs := allMenuIDs(updateAvail)
 	targetIDs := ids
 	if len(targetIDs) == 0 {
-		targetIDs = allMenuIDs(updateAvail)
+		targetIDs = allIDs
 	}
 
-	out := make([]MenuItemProps, 0, len(targetIDs))
+	capHint := len(targetIDs)
+	if capHint > len(allIDs) {
+		capHint = len(allIDs)
+	}
+	out := make([]MenuItemProps, 0, capHint)
 	for _, id := range targetIDs {
 		props := itemProps(id, paused)
 		if props == nil {
@@ -254,8 +265,8 @@ func (m *Menu) GetProperty(id int32, name string) (dbus.Variant, *dbus.Error) {
 }
 
 // Event implements com.canonical.dbusmenu.Event.
-func (m *Menu) Event(id int32, eventId string, data dbus.Variant, timestamp uint32) *dbus.Error {
-	if eventId != "clicked" {
+func (m *Menu) Event(id int32, eventID string, data dbus.Variant, timestamp uint32) *dbus.Error {
+	if eventID != "clicked" {
 		return nil
 	}
 

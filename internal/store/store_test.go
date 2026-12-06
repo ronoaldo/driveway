@@ -925,3 +925,46 @@ func TestDeleteDirectFileNodesAndMigrateNodePathPrefix(t *testing.T) {
 		t.Fatalf("other-prefix must remain unchanged, got %+v", gotOther)
 	}
 }
+
+func TestOpenEnforces0600PermissionsAndRejectsInvalidIdentifier(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "secure", "state.db")
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", dbPath, err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("state.db perm = %#o, want 0600", perm)
+	}
+
+	// Simulate an existing overly permissive file and ensure Open tightens it to 0600.
+	if err := os.Chmod(dbPath, 0o644); err != nil {
+		t.Fatalf("Chmod 0644: %v", err)
+	}
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("re-Open: %v", err)
+	}
+	defer st2.Close()
+
+	info2, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatalf("Stat after re-Open: %v", err)
+	}
+	if perm := info2.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("state.db perm after re-Open = %#o, want 0600", perm)
+	}
+
+	if err := ensureColumn(st2.db, "bad;table", "col", "SELECT 1"); err == nil {
+		t.Fatal("expected error for invalid SQL identifier in ensureColumn")
+	}
+}

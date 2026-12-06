@@ -13,11 +13,17 @@ FROM debian:bookworm-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 driveway \
+    && useradd -u 10001 -g 10001 -m -s /usr/sbin/nologin driveway \
+    && mkdir -p /sync /data \
+    && chown -R driveway:driveway /sync /data
 
 COPY --from=builder /out/driveway /usr/local/bin/driveway
 COPY scripts/qa-bootstrap.sh /usr/local/bin/qa-bootstrap.sh
 RUN chmod +x /usr/local/bin/qa-bootstrap.sh
+
+USER driveway
 
 EXPOSE 8085 8086
 VOLUME ["/sync", "/data"]

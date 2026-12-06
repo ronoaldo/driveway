@@ -2,7 +2,9 @@ package syncer
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -569,5 +571,135 @@ func TestApplySelectedFoldersShallowDeselectAndRecursiveDowngrade(t *testing.T) 
 	}
 	if _, err := os.Stat(sub1File); err != nil {
 		t.Fatalf("expected sub1File preserved on disk, err=%v", err)
+	}
+}
+
+func TestSafeAbsPath_AndSanitizedDisambiguation(t *testing.T) {
+	root := t.TempDir()
+
+	// Reject empty, traversal, absolute, NUL, and symlinks.
+	for _, bad := range []string{"", ".", "..", "a/../b", "/etc/passwd", "a\x00b", "dir//file"} {
+		if _, err := safeAbsPath(root, bad); err == nil {
+			t.Errorf("safeAbsPath(%q) expected error, got nil", bad)
+		}
+	}
+
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := safeAbsPath(root, "escape/secret.txt"); err == nil {
+		t.Fatal("safeAbsPath must reject intermediate symlink component")
+	}
+
+	// Leaf symlink must also be rejected.
+	if err := os.Symlink(filepath.Join(outside, "target.txt"), filepath.Join(root, "leafsym.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := safeAbsPath(root, "leafsym.txt"); err == nil {
+		t.Fatal("safeAbsPath must reject leaf symlink")
+	}
+
+	// disambiguateSelectedSubdirs sanitizes driveID suffixes.
+	disamb := disambiguateSelectedSubdirs([]model.SelectedFolder{
+		{DriveID: "id-1", Name: "Docs", LocalSubdir: "Docs"},
+		{DriveID: "../../escape", Name: "Docs", LocalSubdir: "Docs"},
+	})
+	if len(disamb) != 2 {
+		t.Fatalf("expected 2 entries, got %d", len(disamb))
+	}
+	if strings.Contains(disamb[1].LocalSubdir, "/") {
+		t.Fatalf("unsafe disambiguated subdir contains '/': %q", disamb[1].LocalSubdir)
+	}
+	if _, err := safeAbsPath(root, disamb[1].LocalSubdir); err != nil {
+		t.Fatalf("disambiguated subdir rejected by safeAbsPath: %v", err)
+	}
+}
+
+func TestWriteStreamAtomicAndBaselineAndCloneConfig(t *testing.T) {
+	ctx := context.Background()
+
+	// writeStreamAtomic prefers underlying writeErr over io.ErrClosedPipe.
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "blocker")
+	if err := os.WriteFile(blocker, []byte("not-a-dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := writeStreamAtomic(filepath.Join(blocker, "child.txt"), 0o644, func(w io.Writer) error {
+		for i := 0; i < 100; i++ {
+			if _, wErr := w.Write([]byte("chunk-data-0123456789")); wErr != nil {
+				return wErr
+			}
+		}
+		return nil
+	})
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("expected underlying write error, got masked io.ErrClosedPipe: %v", err)
+	}
+
+	// upsertBaseline cleans stale r.baseByID when replacing duplicate local_rel_path.
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	r := &reconciler{
+		ctx:        ctx,
+		store:      st,
+		baseByID:   make(map[string]*model.SyncNode),
+		baseByPath: make(map[string]*model.SyncNode),
+	}
+	n1 := model.SyncNode{DriveID: "id-1", LocalRelPath: "a/b.txt", Name: "b.txt"}
+	if err := r.upsertBaseline(n1); err != nil {
+		t.Fatal(err)
+	}
+	n2 := model.SyncNode{DriveID: "id-2", LocalRelPath: "a/b.txt", Name: "b.txt"}
+	if err := r.upsertBaseline(n2); err != nil {
+		t.Fatal(err)
+	}
+	if _, stillPresent := r.baseByID["id-1"]; stillPresent {
+		t.Fatalf("expected stale id-1 removed from r.baseByID")
+	}
+	if r.baseByID["id-2"] == nil || r.baseByPath["a/b.txt"].DriveID != "id-2" {
+		t.Fatalf("expected id-2 active in baseline maps")
+	}
+
+	// cloneConfig clones Accounts slice without aliasing.
+	orig := model.Config{
+		IgnorePatterns: []string{"*.tmp"},
+		Accounts:       []model.AccountConfig{{ID: "a1", Email: "a@example.com"}},
+	}
+	cloned := cloneConfig(orig)
+	cloned.Accounts[0].Email = "mutated@example.com"
+	if orig.Accounts[0].Email != "a@example.com" {
+		t.Fatalf("cloneConfig aliased Accounts slice")
+	}
+
+	// resolveRemoteWebViewLink falls back to safe drive.google.com URL when WebViewLink is unsafe.
+	srv := fakedrive.NewServer()
+	defer srv.Close()
+	rSafe := &reconciler{ctx: ctx, client: newTestClient(srv), dataDir: dir}
+	rem := &remoteItem{
+		File: drive.RemoteFile{
+			ID:          "doc-phish-1",
+			Name:        "Phish",
+			MimeType:    drive.DocMime,
+			WebViewLink: "file:///etc/passwd",
+		},
+	}
+	shortcutAbs := filepath.Join(dir, "Phish.desktop")
+	if _, _, err := rSafe.writeWorkspaceDesktopShortcut(rem, shortcutAbs); err != nil {
+		t.Fatalf("writeWorkspaceDesktopShortcut: %v", err)
+	}
+	rawShortcut, err := os.ReadFile(shortcutAbs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := drive.ParseDesktopShortcutURL(rawShortcut); got != "https://drive.google.com/open?id=doc-phish-1" {
+		t.Fatalf("shortcut URL = %q, want safe fallback", got)
 	}
 }

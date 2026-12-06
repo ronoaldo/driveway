@@ -36,10 +36,11 @@ var (
 )
 
 const (
-	ipcRequestTimeout   = 15 * time.Second
-	daemonStartTimeout  = 5 * time.Second
-	daemonPollInterval  = 100 * time.Millisecond
-	pingShortTimeout    = 500 * time.Millisecond
+	ipcRequestTimeout  = 15 * time.Second
+	daemonStartTimeout = 5 * time.Second
+	daemonPollInterval = 100 * time.Millisecond
+	pingShortTimeout   = 500 * time.Millisecond
+	maxCredsFileBytes  = 1 << 20 // 1 MiB
 )
 
 type cliApp struct {
@@ -81,11 +82,20 @@ func (a *cliApp) run(ctx context.Context, args []string) int {
 		case args[0] == "-h" || args[0] == "--help" || args[0] == "help":
 			a.printUsage()
 			return 0
-		case args[0] == "--socket" && len(args) >= 2:
+		case args[0] == "--socket":
+			if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
+				fmt.Fprintln(a.stderr, "Erro: a flag --socket requer um valor")
+				return 2
+			}
 			globalSocket = args[1]
 			args = args[2:]
 		case strings.HasPrefix(args[0], "--socket="):
-			globalSocket = strings.TrimPrefix(args[0], "--socket=")
+			val := strings.TrimPrefix(args[0], "--socket=")
+			if strings.TrimSpace(val) == "" {
+				fmt.Fprintln(a.stderr, "Erro: a flag --socket requer um valor")
+				return 2
+			}
+			globalSocket = val
 			args = args[1:]
 		default:
 			goto dispatch
@@ -203,6 +213,7 @@ func (a *cliApp) cmdDaemon(ctx context.Context, globalSocket string, args []stri
 	if err != nil {
 		return err
 	}
+	_ = os.Unsetenv("DRIVEWAY_WEBUI_TOKEN")
 
 	d, err := daemon.New(opts)
 	if err != nil {
@@ -256,7 +267,7 @@ Opções:
   --drive-base-url <url>          URL base alternativa da API Google Drive (env: DRIVEWAY_DRIVE_BASE_URL)
   --drive-upload-url <url>        URL base alternativa de upload (env: DRIVEWAY_DRIVE_UPLOAD_URL)
   --webui-addr <host:porta>       Endereço TCP da interface web (env: DRIVEWAY_WEBUI_ADDR)
-  --webui-token <token>           Token fixo de sessão da interface web (env: DRIVEWAY_WEBUI_TOKEN)
+  --webui-token <token>           Token fixo de sessão da interface web (apenas QA/testes; env: DRIVEWAY_WEBUI_TOKEN)
   --oauth-callback-addr <addr>    Endereço TCP do callback OAuth (env: DRIVEWAY_OAUTH_CALLBACK_ADDR)
   --oauth-redirect-host <host>    Host anunciado na redirect_uri OAuth (env: DRIVEWAY_OAUTH_REDIRECT_HOST)
   --debounce-ms <ms>              Tempo de debounce em milissegundos (env: DRIVEWAY_DEBOUNCE_MS)
@@ -268,7 +279,7 @@ Opções:
 	driveBaseURL := fs.String("drive-base-url", envVal("DRIVEWAY_DRIVE_BASE_URL"), "URL base alternativa da API Google Drive")
 	driveUploadURL := fs.String("drive-upload-url", envVal("DRIVEWAY_DRIVE_UPLOAD_URL"), "URL base alternativa de upload")
 	webUIAddr := fs.String("webui-addr", envVal("DRIVEWAY_WEBUI_ADDR"), "Endereço TCP da interface web")
-	webUIToken := fs.String("webui-token", envVal("DRIVEWAY_WEBUI_TOKEN"), "Token fixo de sessão da interface web")
+	webUIToken := fs.String("webui-token", envVal("DRIVEWAY_WEBUI_TOKEN"), "Token fixo de sessão da interface web (apenas QA/testes)")
 	oauthCallbackAddr := fs.String("oauth-callback-addr", envVal("DRIVEWAY_OAUTH_CALLBACK_ADDR"), "Endereço TCP do callback OAuth")
 	oauthRedirectHost := fs.String("oauth-redirect-host", envVal("DRIVEWAY_OAUTH_REDIRECT_HOST"), "Host anunciado na redirect_uri OAuth")
 
@@ -437,6 +448,7 @@ func (a *cliApp) cmdStatus(ctx context.Context, globalSocket string, args []stri
 	if err != nil {
 		return formatIPCError(err)
 	}
+	snap.WebUIURL = redactWebUIURL(snap.WebUIURL)
 
 	if *asJSON {
 		return writeJSON(a.stdout, snap)
@@ -588,9 +600,17 @@ func (a *cliApp) cmdAuth(ctx context.Context, globalSocket string, args []string
 			return errors.New("informe o caminho do arquivo credentials.json")
 		}
 		credPath := fs.Arg(0)
-		raw, err := os.ReadFile(credPath)
+		f, err := os.Open(credPath)
 		if err != nil {
 			return fmt.Errorf("falha ao ler credenciais em %s: %w", credPath, err)
+		}
+		raw, err := io.ReadAll(io.LimitReader(f, maxCredsFileBytes+1))
+		_ = f.Close()
+		if err != nil {
+			return fmt.Errorf("falha ao ler credenciais em %s: %w", credPath, err)
+		}
+		if len(raw) > maxCredsFileBytes {
+			return fmt.Errorf("arquivo de credenciais %s excede o limite de %d bytes", credPath, maxCredsFileBytes)
 		}
 
 		client, err := dialClient(*socketPath)
@@ -1112,14 +1132,21 @@ func spawnDetachedDaemon(socketPath string) error {
 }
 
 func openWithXDG(target string) error {
-	cmd := exec.Command("xdg-open", target)
+	u, err := url.Parse(strings.TrimSpace(target))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("URL inválida para abertura no navegador: %q", target)
+	}
+	cmd := exec.Command("xdg-open", u.String())
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	return cmd.Process.Release()
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }
 
 func newTrayUILauncher(socketPath string, fallback func(string) error) func(string) error {
@@ -1160,7 +1187,10 @@ func startDetachedUI(exe string, args []string) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	return cmd.Process.Release()
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }
 
 func writeJSON(w io.Writer, v any) error {
@@ -1205,11 +1235,22 @@ func formatIPCError(err error) error {
 }
 
 func redactWebUIURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		if idx := strings.IndexByte(raw, '?'); idx >= 0 {
+			return raw[:idx]
+		}
 		return raw
 	}
-	return fmt.Sprintf("%s://%s", u.Scheme, u.Host)
+	u.RawQuery = ""
+	u.Fragment = ""
+	if u.Path == "/auth" {
+		u.Path = ""
+	}
+	return u.String()
 }
 
 // reexecDaemonEnv preserves the active Web UI loopback address and session token

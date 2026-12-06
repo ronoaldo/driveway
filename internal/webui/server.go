@@ -1,3 +1,4 @@
+// Package webui serves the local-only authenticated Web UI and proxies daemon IPC routes.
 package webui
 
 import (
@@ -21,6 +22,7 @@ import (
 
 	"github.com/ronoaldo/driveway/internal/assets"
 	"github.com/ronoaldo/driveway/internal/ipc"
+	"github.com/ronoaldo/driveway/internal/model"
 )
 
 const (
@@ -28,6 +30,7 @@ const (
 	sessionHeaderName = "X-Session-Token"
 	tokenByteLength   = 32
 	shutdownTimeout   = 5 * time.Second
+	cspHeaderValue    = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 )
 
 //go:embed all:static
@@ -41,12 +44,13 @@ type Options struct {
 
 // Server serves the local-only authenticated Web UI and proxies IPC routes under /api/v1/.
 type Server struct {
-	ctrl       ipc.Controller
-	hub        *ipc.Broadcaster
-	ipcSrv     *ipc.Server
-	listenAddr string
-	token      string
-	handler    http.Handler
+	ctrl           ipc.Controller
+	hub            *ipc.Broadcaster
+	ipcSrv         *ipc.Server
+	listenAddr     string
+	configuredHost string
+	token          string
+	handler        http.Handler
 
 	// OpenFolderFn opens the local sync directory in the desktop file manager.
 	// Defaults to launching xdg-open; tests may override this before handling requests.
@@ -83,6 +87,14 @@ func NewServerWithOptions(ctrl ipc.Controller, hub *ipc.Broadcaster, opts Option
 		listenAddr = "127.0.0.1:0"
 	}
 
+	var configuredHost string
+	if lh, _, err := net.SplitHostPort(listenAddr); err == nil {
+		cleaned := strings.ToLower(strings.Trim(strings.TrimSpace(lh), "[]"))
+		if cleaned != "" && cleaned != "0.0.0.0" && cleaned != "::" && !isLoopbackHost(cleaned) {
+			configuredHost = cleaned
+		}
+	}
+
 	token := strings.TrimSpace(opts.SessionToken)
 	if token == "" {
 		var err error
@@ -93,13 +105,14 @@ func NewServerWithOptions(ctrl ipc.Controller, hub *ipc.Broadcaster, opts Option
 	}
 
 	s := &Server{
-		ctrl:         ctrl,
-		hub:          hub,
-		ipcSrv:       ipc.NewServer("", ctrl, hub),
-		listenAddr:   listenAddr,
-		token:        token,
-		OpenFolderFn: defaultOpenFolder,
-		closeCh:      make(chan struct{}),
+		ctrl:           ctrl,
+		hub:            hub,
+		ipcSrv:         ipc.NewServer("", ctrl, hub),
+		listenAddr:     listenAddr,
+		configuredHost: configuredHost,
+		token:          token,
+		OpenFolderFn:   defaultOpenFolder,
+		closeCh:        make(chan struct{}),
 	}
 	s.handler = s.buildHandler()
 	return s, nil
@@ -145,6 +158,9 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	httpSrv := &http.Server{
 		Handler:           s.handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 
 	serveDone := make(chan struct{})
@@ -249,17 +265,19 @@ func (s *Server) buildHandler() http.Handler {
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("GET /api/local-dirs", s.handleBrowseLocalDirs)
 	apiMux.HandleFunc("POST /api/local-dirs/open", s.handleOpenLocalDir)
+	apiMux.HandleFunc("GET /api/v1/status", s.handleRedactedStatus)
+	apiMux.HandleFunc("GET /api/v1/events", s.handleRedactedEvents)
 	apiMux.Handle("/api/v1/", http.StripPrefix("/api", s.ipcSrv.Handler()))
 
 	mux.Handle("/api/", s.requireAPIAuth(apiMux))
 
-	return withSecurityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return withSecurityHeaders(s.withHostValidation(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/js/") && (strings.Contains(r.URL.Path, "..") || strings.Contains(r.URL.RawPath, "..")) {
 			http.NotFound(w, r)
 			return
 		}
 		mux.ServeHTTP(w, r)
-	}))
+	})))
 }
 
 func withSecurityHeaders(next http.Handler) http.Handler {
@@ -267,11 +285,109 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", cspHeaderValue)
 		next.ServeHTTP(w, r)
 	})
 }
 
+func (s *Server) withHostValidation(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.isAllowedHost(r) {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleRedactedStatus(w http.ResponseWriter, r *http.Request) {
+	snap := redactStatusSnapshot(s.ctrl.Status(r.Context()))
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleRedactedEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, ipc.ErrorResponse{Error: "streaming unsupported"})
+		return
+	}
+
+	ch, cancel := s.hub.Subscribe()
+	defer cancel()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	initialSnap := redactStatusSnapshot(s.ctrl.Status(r.Context()))
+	if err := writeRedactedSSEEvent(w, flusher, ipc.Event{
+		Type:   ipc.EventTypeStatus,
+		Status: &initialSnap,
+	}); err != nil {
+		return
+	}
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-s.closeCh:
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			if ev.Status != nil {
+				redacted := redactStatusSnapshot(*ev.Status)
+				ev.Status = &redacted
+			}
+			if err := writeRedactedSSEEvent(w, flusher, ev); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func writeRedactedSSEEvent(w http.ResponseWriter, flusher http.Flusher, ev ipc.Event) error {
+	data, err := json.Marshal(ev)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
+		return err
+	}
+	flusher.Flush()
+	return nil
+}
+
+func redactStatusSnapshot(snap model.StatusSnapshot) model.StatusSnapshot {
+	snap.WebUIURL = redactWebUIURL(snap.WebUIURL)
+	return snap
+}
+
+func redactWebUIURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		if idx := strings.IndexByte(raw, '?'); idx >= 0 {
+			return raw[:idx]
+		}
+		return raw
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	if u.Path == "/auth" {
+		u.Path = ""
+	}
+	return u.String()
+}
+
 func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	provided := r.URL.Query().Get("token")
 	if !s.validToken(provided) {
 		renderUnauthorizedHTML(w, http.StatusForbidden)
@@ -371,13 +487,14 @@ func (s *Server) requireAPIAuth(next http.Handler) http.Handler {
 func (s *Server) handleBrowseLocalDirs(w http.ResponseWriter, r *http.Request) {
 	resp, err := BrowseLocalDirs(r.URL.Query().Get("path"))
 	if err != nil {
-		status := http.StatusBadRequest
-		if errors.Is(err, os.ErrNotExist) {
-			status = http.StatusNotFound
-		} else if errors.Is(err, os.ErrPermission) {
-			status = http.StatusForbidden
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			writeJSON(w, http.StatusNotFound, ipc.ErrorResponse{Error: "diretório não encontrado"})
+		case errors.Is(err, os.ErrPermission):
+			writeJSON(w, http.StatusForbidden, ipc.ErrorResponse{Error: "acesso ao diretório não permitido"})
+		default:
+			writeJSON(w, http.StatusBadRequest, ipc.ErrorResponse{Error: "caminho de diretório inválido"})
 		}
-		writeJSON(w, status, ipc.ErrorResponse{Error: err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -430,7 +547,45 @@ func (s *Server) validToken(candidate string) bool {
 	return subtle.ConstantTimeCompare([]byte(candidate), []byte(s.token)) == 1
 }
 
+func (s *Server) isAllowedHost(r *http.Request) bool {
+	rawHost := strings.TrimSpace(r.Host)
+	if rawHost == "" {
+		return false
+	}
+
+	reqHost, reqPort, err := net.SplitHostPort(rawHost)
+	if err != nil {
+		// No port present (e.g., direct Handler() tests using "127.0.0.1" or "[::1]").
+		if strings.HasPrefix(rawHost, "[") && strings.HasSuffix(rawHost, "]") {
+			reqHost = strings.TrimSuffix(strings.TrimPrefix(rawHost, "["), "]")
+			reqPort = ""
+		} else if strings.Contains(rawHost, ":") {
+			return false
+		} else {
+			reqHost = rawHost
+			reqPort = ""
+		}
+	}
+	reqHost = strings.ToLower(strings.TrimSpace(reqHost))
+
+	s.mu.RLock()
+	expectedPort := s.port
+	s.mu.RUnlock()
+
+	if expectedPort != "" && reqPort != expectedPort {
+		return false
+	}
+	if isLoopbackHost(reqHost) {
+		return true
+	}
+	return s.configuredHost != "" && reqHost == s.configuredHost
+}
+
 func (s *Server) isAllowedOrigin(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return false
+	}
+
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		return true
@@ -444,8 +599,8 @@ func (s *Server) isAllowedOrigin(r *http.Request) bool {
 		return false
 	}
 
-	host := parsed.Hostname()
-	if host != "127.0.0.1" && host != "localhost" {
+	host := strings.ToLower(strings.Trim(parsed.Hostname(), "[]"))
+	if !isLoopbackHost(host) && (s.configuredHost == "" || host != s.configuredHost) {
 		return false
 	}
 
@@ -460,6 +615,16 @@ func (s *Server) isAllowedOrigin(r *http.Request) bool {
 	}
 
 	return parsed.Port() == expectedPort
+}
+
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }
 
 func isMutatingMethod(method string) bool {

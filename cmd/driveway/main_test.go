@@ -147,16 +147,22 @@ func TestCLISubcommandsAgainstDaemon(t *testing.T) {
 	}
 	sock := d.SocketPath()
 
-	// status (text)
+	// status (text) must redact Web UI token
 	code, out, errOut := runCLI(app, "status", "--socket", sock)
 	if code != 0 || !strings.Contains(out, "cli@exemplo.com") {
 		t.Fatalf("status failed: code=%d out=%q err=%q", code, out, errOut)
 	}
+	if strings.Contains(out, d.WebUIToken()) || strings.Contains(out, "token=") {
+		t.Fatalf("status text output leaked WebUI token: %q", out)
+	}
 
-	// status --json
+	// status --json must also redact Web UI token
 	code, out, errOut = runCLI(app, "status", "--json", "--socket", sock)
 	if code != 0 {
 		t.Fatalf("status --json failed: code=%d err=%q", code, errOut)
+	}
+	if strings.Contains(out, d.WebUIToken()) || strings.Contains(out, "token=") {
+		t.Fatalf("status --json output leaked WebUI token: %q", out)
 	}
 	var snap model.StatusSnapshot
 	if err := json.Unmarshal([]byte(out), &snap); err != nil {
@@ -337,12 +343,12 @@ func (f *fakeCLIMultiController) GetConfig(context.Context) model.Config      { 
 func (f *fakeCLIMultiController) UpdateConfig(_ context.Context, c model.Config) (model.Config, error) {
 	return c, nil
 }
-func (f *fakeCLIMultiController) SyncNow(context.Context) error                    { return nil }
-func (f *fakeCLIMultiController) Pause(context.Context) error                      { return nil }
-func (f *fakeCLIMultiController) Resume(context.Context) error                     { return nil }
-func (f *fakeCLIMultiController) SaveCredentials(context.Context, []byte) error    { return nil }
-func (f *fakeCLIMultiController) StartAuth(context.Context) (string, error)        { return "", nil }
-func (f *fakeCLIMultiController) Logout(context.Context) error                     { return nil }
+func (f *fakeCLIMultiController) SyncNow(context.Context) error                 { return nil }
+func (f *fakeCLIMultiController) Pause(context.Context) error                   { return nil }
+func (f *fakeCLIMultiController) Resume(context.Context) error                  { return nil }
+func (f *fakeCLIMultiController) SaveCredentials(context.Context, []byte) error { return nil }
+func (f *fakeCLIMultiController) StartAuth(context.Context) (string, error)     { return "", nil }
+func (f *fakeCLIMultiController) Logout(context.Context) error                  { return nil }
 func (f *fakeCLIMultiController) ListRemoteFolders(context.Context, string, bool) ([]model.RemoteFolderInfo, error) {
 	return nil, nil
 }
@@ -689,5 +695,34 @@ func TestReexecDaemonEnv(t *testing.T) {
 	}
 	if envMap["DRIVEWAY_WEBUI_TOKEN"] != "new-secret" {
 		t.Fatalf("DRIVEWAY_WEBUI_TOKEN = %q, want new-secret", envMap["DRIVEWAY_WEBUI_TOKEN"])
+	}
+}
+
+func TestCLIValidationFixes(t *testing.T) {
+	app := &cliApp{}
+
+	// Missing --socket value returns exit code 2.
+	for _, args := range [][]string{{"--socket"}, {"--socket="}, {"--socket", "   "}} {
+		code, _, errOut := runCLI(app, args...)
+		if code != 2 || !strings.Contains(errOut, "--socket") {
+			t.Errorf("args %v: code=%d err=%q, want code 2 mentioning --socket", args, code, errOut)
+		}
+	}
+
+	// openWithXDG rejects non-http/https schemes.
+	for _, bad := range []string{"file:///etc/passwd", "javascript:alert(1)", "smb://host/share", "-flag"} {
+		if err := openWithXDG(bad); err == nil {
+			t.Errorf("openWithXDG(%q) should fail", bad)
+		}
+	}
+
+	// Oversized credentials file (>1 MiB) is rejected before dialing daemon.
+	bigCreds := filepath.Join(t.TempDir(), "big-creds.json")
+	if err := os.WriteFile(bigCreds, make([]byte, maxCredsFileBytes+10), 0o600); err != nil {
+		t.Fatalf("write oversized creds: %v", err)
+	}
+	code, _, errOut := runCLI(app, "auth", "credentials", bigCreds)
+	if code != 1 || !strings.Contains(errOut, "excede o limite") {
+		t.Errorf("oversized auth credentials: code=%d err=%q", code, errOut)
 	}
 }

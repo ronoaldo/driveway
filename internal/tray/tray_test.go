@@ -3,8 +3,11 @@ package tray
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/godbus/dbus/v5"
 	"github.com/godbus/dbus/v5/introspect"
@@ -737,5 +740,100 @@ func TestTrayHandleQuitClosesUIAndCancelsRunner(t *testing.T) {
 	}
 	if !canceled {
 		t.Fatalf("expected runner context to be canceled on quit")
+	}
+}
+
+func TestMarkupEscapingAndTruncation(t *testing.T) {
+	longPath := strings.Repeat("a", 500) + ".txt"
+	n := FormatActivityNotification(model.ActivityEntry{
+		Action: "conflict",
+		Path:   `<b>evil</b> & "quoted"`,
+		Detail: `<script>alert(1)</script>`,
+	})
+	if strings.ContainsAny(n.Body, "<>") {
+		t.Fatalf("expected HTML tags to be escaped in notification body, got %q", n.Body)
+	}
+	if !strings.Contains(n.Body, "&lt;b&gt;evil&lt;/b&gt;") || !strings.Contains(n.Body, "&lt;script&gt;") {
+		t.Fatalf("expected escaped markup in body, got %q", n.Body)
+	}
+
+	nLong := FormatActivityNotification(model.ActivityEntry{
+		Action: "error",
+		Path:   longPath,
+	})
+	if utf8.RuneCountInString(nLong.Body) > maxNotificationBodyRunes {
+		t.Fatalf("expected notification body <= %d runes, got %d", maxNotificationBodyRunes, utf8.RuneCountInString(nLong.Body))
+	}
+
+	tip := FormatToolTip(model.StatusSnapshot{
+		State:       model.StateSyncing,
+		CurrentFile: `<img src=x onerror=alert(1)>` + strings.Repeat("z", 500),
+	})
+	if strings.ContainsAny(tip.Description, "<>") {
+		t.Fatalf("expected HTML tags to be escaped in tooltip, got %q", tip.Description)
+	}
+	if utf8.RuneCountInString(tip.Description) > 360 {
+		t.Fatalf("expected truncated tooltip description, got rune len %d", utf8.RuneCountInString(tip.Description))
+	}
+}
+
+func TestRedactURLQuery(t *testing.T) {
+	got := redactURLQuery("http://127.0.0.1:43210/auth?token=supersecret#frag")
+	if strings.Contains(got, "supersecret") || strings.Contains(got, "token") {
+		t.Fatalf("expected query token to be redacted, got %q", got)
+	}
+	if got != "http://127.0.0.1:43210/auth" {
+		t.Fatalf("redactURLQuery = %q, want http://127.0.0.1:43210/auth", got)
+	}
+}
+
+func TestHandleOpenFolderValidationAndDefaultOpen(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "file.txt")
+	if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var opened []string
+	r := New(Options{
+		OpenFolder: func(p string) error {
+			opened = append(opened, p)
+			return nil
+		},
+	})
+
+	// Relative, non-existent, and regular file paths must be ignored.
+	for _, bad := range []string{"", "relative/path", filepath.Join(dir, "missing"), filePath} {
+		r.mu.Lock()
+		r.lastStatus = model.StatusSnapshot{LocalRoot: bad, WebUIURL: "http://127.0.0.1:1234"}
+		r.mu.Unlock()
+		r.handleOpenFolder(context.Background())
+	}
+	if len(opened) != 0 {
+		t.Fatalf("expected no folders opened for invalid paths, got %v", opened)
+	}
+
+	// Valid absolute directory is opened.
+	r.mu.Lock()
+	r.lastStatus = model.StatusSnapshot{LocalRoot: dir, WebUIURL: "http://127.0.0.1:1234"}
+	r.mu.Unlock()
+	r.handleOpenFolder(context.Background())
+	if len(opened) != 1 || opened[0] != dir {
+		t.Fatalf("opened = %v, want [%s]", opened, dir)
+	}
+
+	// defaultOpen rejects leading '-', disallowed URI schemes, relative paths, and non-dirs.
+	for _, bad := range []string{"", "-flag", "relative/dir", "file:///etc/passwd", "javascript:alert(1)", filePath} {
+		if err := defaultOpen(bad); err == nil {
+			t.Errorf("defaultOpen(%q) expected error, got nil", bad)
+		}
+	}
+}
+
+func TestMenuGetGroupPropertiesLimit(t *testing.T) {
+	menu := NewMenu(nil, MenuCallbacks{})
+	tooMany := make([]int32, maxGroupPropertyIDs+1)
+	if _, err := menu.GetGroupProperties(tooMany, nil); err == nil {
+		t.Fatal("expected error when GetGroupProperties receives excessive IDs")
 	}
 }

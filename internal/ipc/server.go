@@ -19,6 +19,8 @@ import (
 
 const (
 	maxRequestBodyBytes = 4 << 20 // 4 MiB
+	maxActivityLimit    = 1000
+	maxActivityOffset   = 100000
 	socketDialTimeout   = 500 * time.Millisecond
 	shutdownTimeout     = 5 * time.Second
 )
@@ -33,6 +35,7 @@ type Server struct {
 	mu         sync.Mutex
 	httpServer *http.Server
 	listener   net.Listener
+	starting   bool
 	started    bool
 	closed     bool
 	shutdownCh chan struct{}
@@ -81,26 +84,52 @@ func (s *Server) Start(ctx context.Context) error {
 		return err
 	}
 
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	if s.started || s.starting {
+		s.mu.Unlock()
+		return errors.New("ipc: server already started")
+	}
+	s.starting = true
+	s.mu.Unlock()
+
+	clearStarting := func() {
+		s.mu.Lock()
+		s.starting = false
+		s.mu.Unlock()
+	}
+
 	if err := prepareSocketPath(s.sockPath); err != nil {
+		clearStarting()
 		return err
 	}
 
-	ln, err := net.Listen("unix", s.sockPath)
+	rawLn, err := net.Listen("unix", s.sockPath)
 	if err != nil {
+		clearStarting()
 		return fmt.Errorf("ipc: listen unix %s: %w", s.sockPath, err)
 	}
 	if err := os.Chmod(s.sockPath, 0o600); err != nil {
-		_ = ln.Close()
+		_ = rawLn.Close()
 		_ = os.Remove(s.sockPath)
+		clearStarting()
 		return fmt.Errorf("ipc: chmod socket %s: %w", s.sockPath, err)
 	}
+	ln := wrapPeerCredListener(rawLn)
 
 	httpSrv := &http.Server{
 		Handler:           s.handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 
 	s.mu.Lock()
+	s.starting = false
 	if s.closed {
 		s.mu.Unlock()
 		_ = ln.Close()
@@ -170,6 +199,14 @@ func (s *Server) Close() error {
 }
 
 func prepareSocketPath(sockPath string) error {
+	dir := filepath.Dir(sockPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("ipc: create socket dir %s: %w", dir, err)
+	}
+	if err := validateSocketDir(dir); err != nil {
+		return err
+	}
+
 	if _, err := os.Lstat(sockPath); err == nil {
 		conn, dialErr := net.DialTimeout("unix", sockPath, socketDialTimeout)
 		if dialErr == nil {
@@ -183,11 +220,21 @@ func prepareSocketPath(sockPath string) error {
 		return fmt.Errorf("ipc: stat socket %s: %w", sockPath, err)
 	}
 
-	dir := filepath.Dir(sockPath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("ipc: create socket dir %s: %w", dir, err)
-	}
 	return nil
+}
+
+func validateSocketDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("ipc: stat socket dir %s: %w", dir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("ipc: socket dir %s must not be a symlink", dir)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("ipc: socket dir %s is not a directory", dir)
+	}
+	return checkSocketDirOwnerAndPerms(dir, info)
 }
 
 func (s *Server) buildMux() *http.ServeMux {
@@ -273,7 +320,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	var cfg model.Config
-	if err := decodeJSON(r, &cfg); err != nil {
+	if err := decodeJSON(w, r, &cfg); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -416,7 +463,7 @@ func (s *Server) handleUpdateAccountSyncSettings(w http.ResponseWriter, r *http.
 	}
 	id := r.PathValue("id")
 	var req AccountSyncSettingsRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -494,7 +541,7 @@ func (s *Server) handleGetSelectedFolders(w http.ResponseWriter, r *http.Request
 func (s *Server) handleSetSelectedFolders(w http.ResponseWriter, r *http.Request) {
 	account := r.URL.Query().Get("account")
 	var req SetSelectedFoldersRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -529,6 +576,13 @@ func (s *Server) handleListActivity(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, fmt.Errorf("invalid limit parameter %q: %w", limitParam, err))
 			return
 		}
+		if parsed < 0 {
+			writeError(w, http.StatusBadRequest, errors.New("limit must not be negative"))
+			return
+		}
+		if parsed > maxActivityLimit {
+			parsed = maxActivityLimit
+		}
 		limit = parsed
 	}
 
@@ -538,6 +592,13 @@ func (s *Server) handleListActivity(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeError(w, http.StatusBadRequest, fmt.Errorf("invalid offset parameter %q: %w", offsetParam, err))
 			return
+		}
+		if parsed < 0 {
+			writeError(w, http.StatusBadRequest, errors.New("offset must not be negative"))
+			return
+		}
+		if parsed > maxActivityOffset {
+			parsed = maxActivityOffset
 		}
 		offset = parsed
 	}
@@ -568,7 +629,7 @@ func (s *Server) handleListActivity(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSetAutostart(w http.ResponseWriter, r *http.Request) {
 	var req AutostartRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -600,10 +661,15 @@ func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, OKResponse{OK: true})
 }
 
-func decodeJSON(r *http.Request, dst any) error {
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxRequestBodyBytes))
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(dst); err != nil {
 		return fmt.Errorf("invalid JSON body: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("invalid JSON body: unexpected trailing data")
 	}
 	return nil
 }

@@ -913,6 +913,9 @@ func cloneConfig(cfg model.Config) model.Config {
 	if cfg.IgnorePatterns != nil {
 		out.IgnorePatterns = slices.Clone(cfg.IgnorePatterns)
 	}
+	if cfg.Accounts != nil {
+		out.Accounts = slices.Clone(cfg.Accounts)
+	}
 	return out
 }
 

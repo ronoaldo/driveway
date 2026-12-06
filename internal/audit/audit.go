@@ -1,3 +1,5 @@
+// Package audit implements an append-only, size-rotated, tab-separated audit log
+// for synchronization activity entries.
 package audit
 
 import (
@@ -24,6 +26,7 @@ var (
 	ErrClosed = errors.New("audit: logger is closed")
 
 	fieldEscaper = strings.NewReplacer(
+		`\`, `\\`,
 		"\t", `\t`,
 		"\r", `\r`,
 		"\n", `\n`,
@@ -116,8 +119,16 @@ func (l *Logger) Log(entry model.ActivityEntry) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if l.closed || l.file == nil {
+	if l.closed {
 		return ErrClosed
+	}
+	if l.file == nil {
+		f, size, err := openLogFile(l.path)
+		if err != nil {
+			return err
+		}
+		l.file = f
+		l.size = size
 	}
 
 	if l.maxBytes > 0 && l.size > 0 && l.size+int64(len(line)) > l.maxBytes {

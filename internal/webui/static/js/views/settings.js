@@ -345,11 +345,25 @@ export function initSettings(opts = {}) {
         }
       }
       if (data && data.auth_url) {
+        let parsedAuthURL;
+        try {
+          parsedAuthURL = new URL(data.auth_url);
+        } catch {
+          parsedAuthURL = null;
+        }
+        if (
+          !parsedAuthURL ||
+          !["http:", "https:"].includes(parsedAuthURL.protocol)
+        ) {
+          showToast("URL de autenticação inválida recebida do daemon.", "error");
+          return;
+        }
+        const safeURL = parsedAuthURL.toString();
         if (el.authExternalLink) {
-          el.authExternalLink.href = data.auth_url;
+          el.authExternalLink.href = safeURL;
         }
         el.authLinkBox?.classList.remove("hidden");
-        window.open(data.auth_url, "_blank", "noopener,noreferrer");
+        window.open(safeURL, "_blank", "noopener,noreferrer");
         showToast(
           "Conclua o login na aba do Google aberta no navegador.",
           "info"

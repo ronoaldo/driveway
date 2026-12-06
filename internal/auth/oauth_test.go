@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -315,7 +316,7 @@ func TestStartAuthFlow_StateMismatchAndErrorAndCancel(t *testing.T) {
 		}
 	})
 
-	t.Run("state mismatch", func(t *testing.T) {
+	t.Run("state mismatch and unauthenticated error do not abort flow", func(t *testing.T) {
 		mgr := NewManager(creds, "", nil)
 		authURL, waitFn, err := mgr.StartAuthFlow(context.Background())
 		if err != nil {
@@ -324,6 +325,17 @@ func TestStartAuthFlow_StateMismatchAndErrorAndCancel(t *testing.T) {
 		u, _ := url.Parse(authURL)
 		redirectURI := u.Query().Get("redirect_uri")
 
+		// Non-GET method must be rejected with 405.
+		postResp, err := http.Post(redirectURI+"?code=abc&state=wrong-state", "text/plain", nil)
+		if err != nil {
+			t.Fatalf("POST callback failed: %v", err)
+		}
+		postResp.Body.Close()
+		if postResp.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("expected 405 on POST callback, got %d", postResp.StatusCode)
+		}
+
+		// Invalid state must return 400 with security headers and NOT abort active flow.
 		resp, err := http.Get(redirectURI + "?code=abc&state=wrong-state")
 		if err != nil {
 			t.Fatalf("GET callback failed: %v", err)
@@ -332,12 +344,30 @@ func TestStartAuthFlow_StateMismatchAndErrorAndCancel(t *testing.T) {
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Errorf("expected 400 on state mismatch, got %d", resp.StatusCode)
 		}
-		if _, err := waitFn(context.Background()); !errors.Is(err, ErrInvalidState) {
-			t.Errorf("expected ErrInvalidState, got %v", err)
+		if resp.Header.Get("X-Frame-Options") != "DENY" ||
+			resp.Header.Get("Referrer-Policy") != "no-referrer" ||
+			resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("missing callback security headers: %+v", resp.Header)
+		}
+
+		// Unauthenticated error param without valid state must also NOT abort active flow.
+		errResp, err := http.Get(redirectURI + "?error=access_denied&state=wrong-state")
+		if err != nil {
+			t.Fatalf("GET callback error without valid state failed: %v", err)
+		}
+		errResp.Body.Close()
+		if errResp.StatusCode != http.StatusBadRequest {
+			t.Errorf("expected 400 on error with invalid state, got %d", errResp.StatusCode)
+		}
+
+		waitCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		if _, err := waitFn(waitCtx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("expected active flow to remain open (DeadlineExceeded), got %v", err)
 		}
 	})
 
-	t.Run("provider error", func(t *testing.T) {
+	t.Run("provider error with valid state", func(t *testing.T) {
 		mgr := NewManager(creds, "", nil)
 		authURL, waitFn, err := mgr.StartAuthFlow(context.Background())
 		if err != nil {
@@ -345,8 +375,9 @@ func TestStartAuthFlow_StateMismatchAndErrorAndCancel(t *testing.T) {
 		}
 		u, _ := url.Parse(authURL)
 		redirectURI := u.Query().Get("redirect_uri")
+		state := u.Query().Get("state")
 
-		resp, err := http.Get(redirectURI + "?error=access_denied&error_description=user+cancelled")
+		resp, err := http.Get(redirectURI + "?error=access_denied&error_description=user+cancelled&state=" + url.QueryEscape(state))
 		if err != nil {
 			t.Fatalf("GET callback failed: %v", err)
 		}
@@ -356,6 +387,36 @@ func TestStartAuthFlow_StateMismatchAndErrorAndCancel(t *testing.T) {
 		}
 		if _, err := waitFn(context.Background()); err == nil || !strings.Contains(err.Error(), "access_denied") {
 			t.Errorf("expected access_denied error, got %v", err)
+		}
+	})
+
+	t.Run("context cancelled before waitFn closes listener", func(t *testing.T) {
+		mgr := NewManager(creds, "", nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		authURL, waitFn, err := mgr.StartAuthFlow(ctx)
+		if err != nil {
+			t.Fatalf("StartAuthFlow failed: %v", err)
+		}
+		u, _ := url.Parse(authURL)
+		redirectURI := u.Query().Get("redirect_uri")
+
+		cancel()
+		deadline := time.Now().Add(time.Second)
+		closed := false
+		for time.Now().Before(deadline) {
+			r, err := http.Get(redirectURI)
+			if err != nil {
+				closed = true
+				break
+			}
+			r.Body.Close()
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !closed {
+			t.Fatal("expected callback listener to close after StartAuthFlow ctx cancel")
+		}
+		if _, err := waitFn(context.Background()); !errors.Is(err, context.Canceled) {
+			t.Errorf("expected Canceled after ctx cancel, got %v", err)
 		}
 	})
 
@@ -590,4 +651,97 @@ func TestStartAuthFlow_CustomCallbackConfig(t *testing.T) {
 	waitCtx, waitCancel := context.WithTimeout(ctx, 20*time.Millisecond)
 	defer waitCancel()
 	_, _ = waitFn2(waitCtx)
+}
+
+func TestValidateHTTPURLAndRedactionAndExchangeErrors(t *testing.T) {
+	t.Run("validateHTTPURL restricts plaintext http to loopback unless QA env set", func(t *testing.T) {
+		t.Setenv("DRIVEWAY_DRIVE_BASE_URL", "")
+		for _, okURL := range []string{
+			"https://accounts.google.com/o/oauth2/auth",
+			"http://127.0.0.1:8080/oauth",
+			"http://localhost:8080/oauth",
+			"http://[::1]:8080/oauth",
+		} {
+			if err := validateHTTPURL(okURL); err != nil {
+				t.Errorf("validateHTTPURL(%q) unexpected error: %v", okURL, err)
+			}
+		}
+		if err := validateHTTPURL("http://emulator:8080/oauth"); err == nil {
+			t.Error("expected external http URL to be rejected without DRIVEWAY_DRIVE_BASE_URL")
+		}
+
+		t.Setenv("DRIVEWAY_DRIVE_BASE_URL", "http://emulator:8080/drive/v3")
+		if err := validateHTTPURL("http://emulator:8080/oauth"); err != nil {
+			t.Errorf("expected external http URL allowed in QA mode, got: %v", err)
+		}
+	})
+
+	t.Run("Credentials and Token redact secrets in String and GoString", func(t *testing.T) {
+		creds := Credentials{
+			ClientID:     "pub-id",
+			ClientSecret: "super-secret-value",
+			AuthURI:      defaultAuthURI,
+			TokenURI:     defaultTokenURI,
+		}
+		for _, formatted := range []string{
+			fmt.Sprintf("%s", creds),
+			fmt.Sprintf("%v", creds),
+			fmt.Sprintf("%+v", creds),
+			fmt.Sprintf("%#v", creds),
+		} {
+			if strings.Contains(formatted, "super-secret-value") {
+				t.Errorf("Credentials leaked ClientSecret in %q", formatted)
+			}
+			if !strings.Contains(formatted, "[REDACTED]") {
+				t.Errorf("Credentials missing [REDACTED] in %q", formatted)
+			}
+		}
+
+		tok := Token{
+			AccessToken:  "ya29.secret-access",
+			RefreshToken: "1//secret-refresh",
+			TokenType:    "Bearer",
+		}
+		for _, formatted := range []string{
+			fmt.Sprintf("%s", tok),
+			fmt.Sprintf("%v", tok),
+			fmt.Sprintf("%+v", tok),
+			fmt.Sprintf("%#v", tok),
+		} {
+			if strings.Contains(formatted, "ya29.secret-access") || strings.Contains(formatted, "1//secret-refresh") {
+				t.Errorf("Token leaked secret in %q", formatted)
+			}
+			if !strings.Contains(formatted, "[REDACTED]") {
+				t.Errorf("Token missing [REDACTED] in %q", formatted)
+			}
+		}
+	})
+
+	t.Run("exchangeTokenForm truncates non-JSON error and rejects invalid HTTP 200 JSON", func(t *testing.T) {
+		longBody := strings.Repeat("x", 1024)
+		errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/bad200" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("{not-json"))
+				return
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(longBody))
+		}))
+		defer errSrv.Close()
+
+		mgr := NewManager(&Credentials{ClientID: "cid", AuthURI: defaultAuthURI, TokenURI: errSrv.URL}, "", errSrv.Client())
+		_, err := mgr.exchangeTokenForm(context.Background(), errSrv.URL+"/err", url.Values{"grant_type": {"refresh_token"}})
+		if err == nil {
+			t.Fatal("expected error for HTTP 502")
+		}
+		if len(err.Error()) > 600 || !strings.HasSuffix(err.Error(), "...") {
+			t.Errorf("expected truncated error body, got len=%d: %q", len(err.Error()), err.Error())
+		}
+
+		_, err = mgr.exchangeTokenForm(context.Background(), errSrv.URL+"/bad200", url.Values{"grant_type": {"refresh_token"}})
+		if err == nil || !strings.Contains(err.Error(), "invalid JSON") {
+			t.Errorf("expected invalid JSON error for HTTP 200, got %v", err)
+		}
+	})
 }

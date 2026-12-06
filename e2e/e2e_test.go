@@ -1450,9 +1450,9 @@ func TestE2E6_ShallowSelectionExpansionAndRootFiles(t *testing.T) {
 }
 
 // TestE2E7_AutoDetectCredentialsAndLegacyOriginMigration verifies:
-// 1. Daemon auto-detects credentials.json in ConfigDir even when credentials_path is empty in config.json.
-// 2. Legacy local directories ("Meu Drive", "Compartilhados") and baseline sync_nodes migrate cleanly
-//    to "Drive" and "Shared" without duplicating or creating conflict copies.
+//  1. Daemon auto-detects credentials.json in ConfigDir even when credentials_path is empty in config.json.
+//  2. Legacy local directories ("Meu Drive", "Compartilhados") and baseline sync_nodes migrate cleanly
+//     to "Drive" and "Shared" without duplicating or creating conflict copies.
 func TestE2E7_AutoDetectCredentialsAndLegacyOriginMigration(t *testing.T) {
 	base := t.TempDir()
 	cfgDir := filepath.Join(base, "config", "driveway")

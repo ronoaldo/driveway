@@ -1,13 +1,17 @@
+// Package config resolves XDG paths, loads and validates configuration, and evaluates .drivewayignore rules.
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
+	"github.com/ronoaldo/driveway/internal/fsutil"
 	"github.com/ronoaldo/driveway/internal/model"
 )
 
@@ -122,8 +126,8 @@ func ResolvePaths() (Paths, error) {
 		runtimeDir = runtimeBase
 		socketFile = filepath.Join(runtimeBase, "driveway.sock")
 	} else {
-		runtimeDir = "/tmp"
-		socketFile = filepath.Join("/tmp", fmt.Sprintf("driveway-%d.sock", os.Getuid()))
+		runtimeDir = filepath.Join("/tmp", fmt.Sprintf("driveway-%d", os.Getuid()))
+		socketFile = filepath.Join(runtimeDir, "driveway.sock")
 	}
 
 	configDir := filepath.Join(configBase, appName)
@@ -228,51 +232,81 @@ func Save(path string, cfg model.Config) error {
 	}
 	data = append(data, '\n')
 
-	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp config file: %w", err)
+	if _, _, err := fsutil.WriteFileAtomic(path, bytes.NewReader(data), 0o600); err != nil {
+		return fmt.Errorf("write config %q: %w", path, err)
 	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp config file: %w", err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp config file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("sync temp config file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp config file: %w", err)
-	}
-
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("rename temp config file to %q: %w", path, err)
-	}
-	cleanup = false
 	return nil
 }
 
+// EnsurePrivateDir creates dir (with mode 0700) if missing and verifies via Lstat
+// that dir is a real directory (not a symlink) owned by the current user with mode 0700.
+func EnsurePrivateDir(dir string) error {
+	if dir == "" || !filepath.IsAbs(dir) {
+		return fmt.Errorf("config: private directory must be absolute: %q", dir)
+	}
+	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+			return fmt.Errorf("config: create private directory %q: %w", dir, mkErr)
+		}
+		info, err = os.Lstat(dir)
+	}
+	if err != nil {
+		return fmt.Errorf("config: stat private directory %q: %w", dir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("config: private directory %q must not be a symlink", dir)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("config: private directory %q is not a directory", dir)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		if int(st.Uid) != os.Getuid() {
+			return fmt.Errorf("config: private directory %q owned by uid %d, expected %d", dir, st.Uid, os.Getuid())
+		}
+	}
+	if info.Mode().Perm() != 0o700 {
+		return fmt.Errorf("config: private directory %q has mode %#o, expected 0700", dir, info.Mode().Perm())
+	}
+	return nil
+}
+
+const (
+	minPollIntervalSec     = 5
+	maxPollIntervalSec     = 86400
+	minFullScanIntervalMin = 1
+	maxFullScanIntervalMin = 10080
+)
+
 // Validate checks that cfg contains valid values for all required settings.
 func Validate(cfg model.Config) error {
-	if strings.TrimSpace(cfg.LocalRoot) == "" {
+	rawRoot := strings.TrimSpace(cfg.LocalRoot)
+	if rawRoot == "" {
 		return errors.New("config: local_root must not be empty")
 	}
-	if cfg.PollIntervalSec < 5 {
-		return fmt.Errorf("config: poll_interval_sec must be at least 5 (got %d)", cfg.PollIntervalSec)
+	if strings.ContainsRune(rawRoot, '\x00') {
+		return errors.New("config: local_root must not contain NUL bytes")
 	}
-	if cfg.FullScanIntervalMin < 1 {
-		return fmt.Errorf("config: full_scan_interval_min must be at least 1 (got %d)", cfg.FullScanIntervalMin)
+	cleanRoot := filepath.Clean(expandHome(rawRoot))
+	if !filepath.IsAbs(cleanRoot) {
+		return fmt.Errorf("config: local_root must be an absolute path (got %q)", cfg.LocalRoot)
+	}
+	if cleanRoot == "/" {
+		return errors.New("config: local_root must not be \"/\"")
+	}
+	if paths, err := ResolvePaths(); err == nil {
+		if pathsOverlap(cleanRoot, filepath.Clean(paths.ConfigDir)) {
+			return fmt.Errorf("config: local_root %q must not overlap config directory %q", cleanRoot, paths.ConfigDir)
+		}
+		if pathsOverlap(cleanRoot, filepath.Clean(paths.DataDir)) {
+			return fmt.Errorf("config: local_root %q must not overlap data directory %q", cleanRoot, paths.DataDir)
+		}
+	}
+	if cfg.PollIntervalSec < minPollIntervalSec || cfg.PollIntervalSec > maxPollIntervalSec {
+		return fmt.Errorf("config: poll_interval_sec must be between %d and %d (got %d)", minPollIntervalSec, maxPollIntervalSec, cfg.PollIntervalSec)
+	}
+	if cfg.FullScanIntervalMin < minFullScanIntervalMin || cfg.FullScanIntervalMin > maxFullScanIntervalMin {
+		return fmt.Errorf("config: full_scan_interval_min must be between %d and %d (got %d)", minFullScanIntervalMin, maxFullScanIntervalMin, cfg.FullScanIntervalMin)
 	}
 	switch cfg.WorkspaceMode {
 	case model.WorkspaceBidirectional,
@@ -337,4 +371,19 @@ func expandHome(p string) string {
 		return h
 	}
 	return filepath.Join(h, p[2:])
+}
+
+func pathsOverlap(a, b string) bool {
+	if a == b {
+		return true
+	}
+	return isSubpathOrEqual(a, b) || isSubpathOrEqual(b, a)
+}
+
+func isSubpathOrEqual(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }

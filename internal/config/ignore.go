@@ -4,10 +4,16 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+)
+
+const (
+	maxIgnoreFileBytes = 1 << 20
+	maxIgnoreRules     = 4096
 )
 
 var defaultIgnorePatterns = []string{
@@ -72,6 +78,9 @@ func NewIgnoreMatcher(extraPatterns []string, ignoreFilePath string) (*IgnoreMat
 		}
 		seen[line] = struct{}{}
 
+		if len(rules) >= maxIgnoreRules {
+			return nil, fmt.Errorf("config: ignore rules exceed maximum of %d", maxIgnoreRules)
+		}
 		rule, err := compileRule(line)
 		if err != nil {
 			return nil, err
@@ -93,16 +102,23 @@ func readIgnoreFile(filePath string) ([]string, error) {
 	defer f.Close()
 
 	var patterns []string
-	scanner := bufio.NewScanner(f)
+	lr := &io.LimitedReader{R: f, N: maxIgnoreFileBytes + 1}
+	scanner := bufio.NewScanner(lr)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		patterns = append(patterns, line)
+		if len(patterns) > maxIgnoreRules {
+			return nil, fmt.Errorf("ignore file %q exceeds maximum of %d rules", filePath, maxIgnoreRules)
+		}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("read ignore file %q: %w", filePath, err)
+	}
+	if lr.N <= 0 {
+		return nil, fmt.Errorf("ignore file %q exceeds maximum size of %d bytes", filePath, maxIgnoreFileBytes)
 	}
 	return patterns, nil
 }

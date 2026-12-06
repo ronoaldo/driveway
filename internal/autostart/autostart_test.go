@@ -90,6 +90,7 @@ func TestManager_EnableIsEnabledDisable(t *testing.T) {
 		"[Service]",
 		"ExecStart=" + execPath + " daemon",
 		"Restart=on-failure",
+		"NoNewPrivileges=yes",
 		"[Install]",
 		"WantedBy=default.target",
 	} {
@@ -212,6 +213,22 @@ func TestManager_EnableValidationErrors(t *testing.T) {
 			mgr:  &Manager{ConfigHome: base, DataHome: base, RunSystemctl: false},
 		},
 		{
+			name: "relative ExecPath",
+			mgr:  &Manager{ExecPath: "bin/driveway", ConfigHome: base, DataHome: base, RunSystemctl: false},
+		},
+		{
+			name: "newline in ExecPath",
+			mgr:  &Manager{ExecPath: "/bin/driveway\nExecStartPost=/bin/evil", ConfigHome: base, DataHome: base, RunSystemctl: false},
+		},
+		{
+			name: "carriage return in ExecPath",
+			mgr:  &Manager{ExecPath: "/bin/driveway\revil", ConfigHome: base, DataHome: base, RunSystemctl: false},
+		},
+		{
+			name: "nul byte in ExecPath",
+			mgr:  &Manager{ExecPath: "/bin/driveway\x00evil", ConfigHome: base, DataHome: base, RunSystemctl: false},
+		},
+		{
 			name: "missing ConfigHome",
 			mgr:  &Manager{ExecPath: "/bin/driveway", DataHome: base, RunSystemctl: false},
 		},
@@ -227,5 +244,25 @@ func TestManager_EnableValidationErrors(t *testing.T) {
 				t.Errorf("Enable() expected error for %s, got nil", tc.name)
 			}
 		})
+	}
+
+	m := &Manager{ConfigHome: "", RunSystemctl: false}
+	if err := m.Disable(); err == nil {
+		t.Error("Disable() expected error when ConfigHome is empty")
+	}
+}
+
+func TestFormatExecArgs(t *testing.T) {
+	if got := formatSystemdExecArg(`/opt/my%dir/app"1`); got != `"/opt/my%%dir/app\"1"` {
+		t.Errorf("formatSystemdExecArg = %q", got)
+	}
+	if got := formatSystemdExecArg(`/opt/app%1`); got != `/opt/app%%1` {
+		t.Errorf("formatSystemdExecArg unquoted = %q", got)
+	}
+	if got := formatDesktopExecArg("/opt/dir$1/`x`/%f/app"); got != "\"/opt/dir\\$1/\\`x\\`/%%f/app\"" {
+		t.Errorf("formatDesktopExecArg = %q", got)
+	}
+	if got := formatDesktopExecArg(`/opt/app%u`); got != `/opt/app%%u` {
+		t.Errorf("formatDesktopExecArg unquoted = %q", got)
 	}
 }

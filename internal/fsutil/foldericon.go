@@ -41,10 +41,15 @@ func ensureThemeIcon(dataDir, iconName, svg string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	iconPath := filepath.Join(iconDir, iconName+".svg")
+	if info, err := os.Lstat(iconPath); err == nil && info.Mode().IsRegular() {
+		if existing, err := os.ReadFile(iconPath); err == nil && string(existing) == svg {
+			return iconName, nil
+		}
+	}
 	if err := os.MkdirAll(iconDir, 0o755); err != nil {
 		return "", fmt.Errorf("fsutil: create icon theme dir %q: %w", iconDir, err)
 	}
-	iconPath := filepath.Join(iconDir, iconName+".svg")
 	if _, _, err := WriteFileAtomic(iconPath, strings.NewReader(svg), 0o644); err != nil {
 		return "", fmt.Errorf("fsutil: write icon %q: %w", iconPath, err)
 	}

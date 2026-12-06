@@ -23,11 +23,12 @@ import (
 )
 
 const (
-	defaultEmulatorAddr           = ":8080"
-	defaultEmulatorAccount        = "qa@example.com"
-	defaultAutoApproveOAuth       = true
-	defaultShutdownTimeout        = 5 * time.Second
-	defaultReadHeaderTimeout      = 10 * time.Second
+	defaultEmulatorAddr      = "127.0.0.1:8080"
+	defaultEmulatorAccount   = "qa@example.com"
+	defaultAutoApproveOAuth  = true
+	defaultShutdownTimeout   = 5 * time.Second
+	defaultReadHeaderTimeout = 10 * time.Second
+	defaultIdleTimeout       = 60 * time.Second
 )
 
 type emulatorConfig struct {
@@ -196,6 +197,7 @@ func startEmulator(cfg emulatorConfig, logger *slog.Logger) (*runningEmulator, e
 	httpSrv := &http.Server{
 		Handler:           loggingMiddleware(logger, srv.Handler()),
 		ReadHeaderTimeout: defaultReadHeaderTimeout,
+		IdleTimeout:       defaultIdleTimeout,
 	}
 
 	emu := &runningEmulator{

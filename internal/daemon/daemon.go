@@ -1,15 +1,17 @@
+// Package daemon coordinates configuration, per-account SQLite state stores,
+// OAuth authentication, Drive synchronization engines, local IPC, and the Web UI.
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,6 +35,8 @@ const (
 	startupAboutTimeout  = 2 * time.Second
 	postAuthAboutTimeout = 15 * time.Second
 	recentActivityLimit  = 50
+	maxActivityLimit     = 1000
+	maxActivityOffset    = 100000
 	kvAccountEmail       = "account_email"
 )
 
@@ -59,13 +63,93 @@ type Options struct {
 }
 
 type accountRuntime struct {
-	id      string
-	email   string
-	authMgr *auth.Manager
-	store   *store.Store
-	engine  *syncer.Engine
-	cancel  context.CancelFunc
-	done    chan struct{}
+	id          string
+	mu          sync.RWMutex
+	email       string
+	authMgr     *auth.Manager
+	store       *store.Store
+	storeClosed bool
+	engine      *syncer.Engine
+	cancel      context.CancelFunc
+	done        chan struct{}
+}
+
+func (rt *accountRuntime) getEmail() string {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	return rt.email
+}
+
+func (rt *accountRuntime) setEmail(email string) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rt.email = email
+}
+
+func (rt *accountRuntime) getAuthMgr() *auth.Manager {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	return rt.authMgr
+}
+
+func (rt *accountRuntime) setAuthMgr(mgr *auth.Manager) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rt.authMgr = mgr
+}
+
+func (rt *accountRuntime) setKV(ctx context.Context, key, val string) error {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if rt.storeClosed || rt.store == nil {
+		return nil
+	}
+	return rt.store.SetKV(ctx, key, val)
+}
+
+func (rt *accountRuntime) getKV(ctx context.Context, key string) (string, bool, error) {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if rt.storeClosed || rt.store == nil {
+		return "", false, nil
+	}
+	return rt.store.GetKV(ctx, key)
+}
+
+func (rt *accountRuntime) queryActivity(ctx context.Context, filter store.ActivityFilter) ([]model.ActivityEntry, int, error) {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if rt.storeClosed || rt.store == nil {
+		return nil, 0, &ipc.APIError{StatusCode: http.StatusNotFound, Message: fmt.Sprintf("conta removida: %s", rt.id)}
+	}
+	return rt.store.QueryActivity(ctx, filter)
+}
+
+func (rt *accountRuntime) listRecentActivity(ctx context.Context, limit int) ([]model.ActivityEntry, error) {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if rt.storeClosed || rt.store == nil {
+		return nil, nil
+	}
+	return rt.store.ListRecentActivity(ctx, limit)
+}
+
+func (rt *accountRuntime) closeStore(deleteEmailCtx context.Context) error {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.storeClosed || rt.store == nil {
+		rt.storeClosed = true
+		return nil
+	}
+	if deleteEmailCtx != nil {
+		if err := rt.store.DeleteKV(deleteEmailCtx, kvAccountEmail); err != nil {
+			log.Printf("daemon: erro ao remover account_email do store %s: %v", rt.id, err)
+		}
+	}
+	err := rt.store.Close()
+	rt.storeClosed = true
+	rt.store = nil
+	return err
 }
 
 // Daemon coordinates configuration, persistence, OAuth authentication, Drive
@@ -86,16 +170,19 @@ type Daemon struct {
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 
-	mu           sync.RWMutex
-	cfg          model.Config
-	creds        *auth.Credentials
-	hasCreds     bool
-	accounts     map[string]*accountRuntime
-	accountOrder []string
-	webUIURL     string
-	webUIToken   string
-	started      bool
-	runCtx       context.Context
+	configMu         sync.Mutex
+	fallbackMu       sync.RWMutex
+	mu               sync.RWMutex
+	cfg              model.Config
+	creds            *auth.Credentials
+	hasCreds         bool
+	accounts         map[string]*accountRuntime
+	accountOrder     []string
+	webUIURL         string
+	webUIToken       string
+	started          bool
+	stopping         bool
+	runCtx           context.Context
 	runCancel        context.CancelFunc
 	authCancel       context.CancelFunc
 	updateAvailable  atomic.Bool
@@ -174,7 +261,7 @@ func New(opts Options) (*Daemon, error) {
 		accounts:      make(map[string]*accountRuntime),
 	}
 
-	d.fallbackEngine = d.newAccountEngine("", "", cloneConfig(cfg), fallbackStore)
+	d.fallbackEngine = d.newAccountEngine("", nil, cloneConfig(cfg), fallbackStore)
 
 	// Initialize any pre-configured accounts from config.json.
 	for _, acctCfg := range cfg.Accounts {
@@ -273,16 +360,23 @@ func (d *Daemon) Start(ctx context.Context) error {
 
 	// 3b. Monitor the running executable on disk so package upgrades can be applied safely.
 	if watcher, wErr := fsutil.NewBinaryWatcher(d.opts.ExecPath); wErr == nil {
-		d.wg.Add(1)
-		go func() {
-			defer d.wg.Done()
-			watcher.Watch(runCtx, d.opts.BinaryWatchInterval, func() {
-				if d.updateAvailable.CompareAndSwap(false, true) {
-					log.Printf("daemon: nova versão detectada em %s; aguardando reinício do usuário", watcher.Path())
-					d.broadcastStatusSnapshot()
-				}
-			})
-		}()
+		d.mu.Lock()
+		canWatch := !d.stopping
+		if canWatch {
+			d.wg.Add(1)
+		}
+		d.mu.Unlock()
+		if canWatch {
+			go func() {
+				defer d.wg.Done()
+				watcher.Watch(runCtx, d.opts.BinaryWatchInterval, func() {
+					if d.updateAvailable.CompareAndSwap(false, true) {
+						log.Printf("daemon: nova versão detectada em %s; aguardando reinício do usuário", watcher.Path())
+						d.broadcastStatusSnapshot()
+					}
+				})
+			}()
+		}
 	}
 
 	// Signal readiness once both Web UI and IPC are accepting connections.
@@ -303,7 +397,11 @@ func (d *Daemon) Start(ctx context.Context) error {
 		ipcErrCh = nil
 	}
 
-	// 5. Graceful shutdown: cancel any background auth flow, stop servers and engines, then close SQLite.
+	// 5. Graceful shutdown: mark stopping, cancel any background auth flow, stop servers and engines, then close SQLite.
+	d.mu.Lock()
+	d.stopping = true
+	d.mu.Unlock()
+
 	runCancel()
 	d.cancelPendingAuth()
 
@@ -419,6 +517,8 @@ func (d *Daemon) GetConfig(_ context.Context) model.Config {
 
 // UpdateConfig validates, persists, and applies an updated configuration.
 func (d *Daemon) UpdateConfig(_ context.Context, cfg model.Config) (model.Config, error) {
+	d.configMu.Lock()
+
 	d.mu.RLock()
 	prevCredsPath := d.cfg.CredentialsPath
 	prevLocalRoot := d.cfg.LocalRoot
@@ -426,26 +526,31 @@ func (d *Daemon) UpdateConfig(_ context.Context, cfg model.Config) (model.Config
 	hasCreds := d.hasCreds
 	d.mu.RUnlock()
 
-	// Preserve existing accounts when callers omit Accounts while saving global preferences.
-	if len(cfg.Accounts) == 0 && len(existingAccounts) > 0 {
-		cfg.Accounts = existingAccounts
-	}
+	// Always preserve runtime-managed Accounts so concurrent add/remove/pause
+	// updates are never overwritten by stale client snapshots.
+	cfg.Accounts = existingAccounts
 	if cfg.CredentialsPath == "" && hasCreds && prevCredsPath != "" {
 		cfg.CredentialsPath = prevCredsPath
 	}
 
 	if err := config.Validate(cfg); err != nil {
-		return model.Config{}, err
-	}
-	if err := config.Save(d.paths.ConfigFile, cfg); err != nil {
-		return model.Config{}, err
+		d.configMu.Unlock()
+		return model.Config{}, &ipc.APIError{StatusCode: http.StatusBadRequest, Message: err.Error()}
 	}
 
 	var newCreds *auth.Credentials
 	if cfg.CredentialsPath != "" && cfg.CredentialsPath != prevCredsPath {
-		if loaded, err := auth.LoadCredentials(cfg.CredentialsPath); err == nil {
-			newCreds = loaded
+		loaded, err := auth.LoadCredentials(cfg.CredentialsPath)
+		if err != nil {
+			d.configMu.Unlock()
+			return model.Config{}, &ipc.APIError{StatusCode: http.StatusBadRequest, Message: err.Error()}
 		}
+		newCreds = loaded
+	}
+
+	if err := config.Save(d.paths.ConfigFile, cfg); err != nil {
+		d.configMu.Unlock()
+		return model.Config{}, err
 	}
 
 	d.mu.Lock()
@@ -461,7 +566,9 @@ func (d *Daemon) UpdateConfig(_ context.Context, cfg model.Config) (model.Config
 		}
 	}
 	acctCfgs := accountConfigMap(d.cfg.Accounts)
+	fbEngine := d.fallbackEngine
 	d.mu.Unlock()
+	d.configMu.Unlock()
 
 	if cfg.LocalRoot != "" && cfg.LocalRoot != prevLocalRoot {
 		if err := fsutil.EnsureFolderIcon(cfg.LocalRoot, d.paths.DataDir); err != nil {
@@ -471,15 +578,19 @@ func (d *Daemon) UpdateConfig(_ context.Context, cfg model.Config) (model.Config
 
 	if newCreds != nil {
 		for _, rt := range rts {
-			rt.authMgr.SetCredentials(newCreds)
+			if mgr := rt.getAuthMgr(); mgr != nil {
+				mgr.SetCredentials(newCreds)
+			}
 		}
 	}
 
-	d.fallbackEngine.UpdateConfig(cloneConfig(cfg))
+	if fbEngine != nil {
+		fbEngine.UpdateConfig(cloneConfig(cfg))
+	}
 	for _, rt := range rts {
 		acctCfg, ok := acctCfgs[rt.id]
 		if !ok {
-			acctCfg = model.AccountConfig{ID: rt.id, Email: rt.email}
+			acctCfg = model.AccountConfig{ID: rt.id, Email: rt.getEmail()}
 		}
 		rt.engine.UpdateConfig(accountEngineConfig(cfg, acctCfg))
 	}
@@ -506,7 +617,7 @@ func (d *Daemon) SyncAccount(_ context.Context, accountID string) error {
 			}
 		}
 		if triggered == 0 {
-			return syncer.ErrUnauthenticated
+			return &ipc.APIError{StatusCode: http.StatusUnauthorized, Message: syncer.ErrUnauthenticated.Error()}
 		}
 		return nil
 	}
@@ -516,7 +627,7 @@ func (d *Daemon) SyncAccount(_ context.Context, accountID string) error {
 		return &ipc.APIError{StatusCode: http.StatusNotFound, Message: fmt.Sprintf("conta não encontrada: %s", accountID)}
 	}
 	if rt.engine.Status().State == model.StateUnauth {
-		return syncer.ErrUnauthenticated
+		return &ipc.APIError{StatusCode: http.StatusUnauthorized, Message: syncer.ErrUnauthenticated.Error()}
 	}
 	rt.engine.TriggerSync()
 	return nil
@@ -532,7 +643,9 @@ func (d *Daemon) PauseAccount(_ context.Context, accountID string) error {
 	if accountID == "" {
 		rts := d.accountsSnapshot()
 		if len(rts) == 0 {
-			d.fallbackEngine.Pause()
+			if fb := d.getFallbackEngine(); fb != nil {
+				fb.Pause()
+			}
 			d.broadcastStatusSnapshot()
 			return nil
 		}
@@ -564,7 +677,9 @@ func (d *Daemon) ResumeAccount(_ context.Context, accountID string) error {
 	if accountID == "" {
 		rts := d.accountsSnapshot()
 		if len(rts) == 0 {
-			d.fallbackEngine.Resume()
+			if fb := d.getFallbackEngine(); fb != nil {
+				fb.Resume()
+			}
 			d.broadcastStatusSnapshot()
 			return nil
 		}
@@ -591,14 +706,16 @@ func (d *Daemon) ResumeAccount(_ context.Context, accountID string) error {
 func (d *Daemon) SaveCredentials(_ context.Context, raw []byte) error {
 	creds, err := auth.SaveCredentials(d.paths.CredentialsFile, raw)
 	if err != nil {
-		return err
+		return &ipc.APIError{StatusCode: http.StatusBadRequest, Message: err.Error()}
 	}
 
+	d.configMu.Lock()
 	d.mu.Lock()
 	cfg := cloneConfig(d.cfg)
 	cfg.CredentialsPath = d.paths.CredentialsFile
 	if err := config.Save(d.paths.ConfigFile, cfg); err != nil {
 		d.mu.Unlock()
+		d.configMu.Unlock()
 		return err
 	}
 	d.cfg = cloneConfig(cfg)
@@ -611,14 +728,20 @@ func (d *Daemon) SaveCredentials(_ context.Context, raw []byte) error {
 		}
 	}
 	acctCfgs := accountConfigMap(d.cfg.Accounts)
+	fbEngine := d.fallbackEngine
 	d.mu.Unlock()
+	d.configMu.Unlock()
 
-	d.fallbackEngine.UpdateConfig(cloneConfig(cfg))
+	if fbEngine != nil {
+		fbEngine.UpdateConfig(cloneConfig(cfg))
+	}
 	for _, rt := range rts {
-		rt.authMgr.SetCredentials(creds)
+		if mgr := rt.getAuthMgr(); mgr != nil {
+			mgr.SetCredentials(creds)
+		}
 		acctCfg, ok := acctCfgs[rt.id]
 		if !ok {
-			acctCfg = model.AccountConfig{ID: rt.id, Email: rt.email}
+			acctCfg = model.AccountConfig{ID: rt.id, Email: rt.getEmail()}
 		}
 		rt.engine.UpdateConfig(accountEngineConfig(cfg, acctCfg))
 	}
@@ -631,30 +754,40 @@ func (d *Daemon) SaveCredentials(_ context.Context, raw []byte) error {
 // so existing accounts are untouched, returning the authorization URL immediately
 // while completing token exchange and account registration in the background.
 func (d *Daemon) StartAuth(_ context.Context) (string, error) {
-	baseCtx := d.baseContext()
-	authCtx, authCancel := context.WithTimeout(baseCtx, authFlowTimeout)
-
 	d.mu.RLock()
+	stopping := d.stopping
 	creds := d.creds
 	d.mu.RUnlock()
+
+	if stopping {
+		return "", &ipc.APIError{StatusCode: http.StatusConflict, Message: "daemon em encerramento"}
+	}
+
+	baseCtx := d.baseContext()
+	authCtx, authCancel := context.WithTimeout(baseCtx, authFlowTimeout)
 
 	tempAuthMgr := d.newAuthManager(creds, "")
 	authURL, waitFn, err := tempAuthMgr.StartAuthFlow(authCtx)
 	if err != nil {
 		authCancel()
-		return "", err
+		return "", mapControllerErr(err)
 	}
 
 	// Cancel any superseded in-flight auth flow before installing the new one.
 	d.mu.Lock()
+	if d.stopping {
+		d.mu.Unlock()
+		authCancel()
+		return "", &ipc.APIError{StatusCode: http.StatusConflict, Message: "daemon em encerramento"}
+	}
 	prevCancel := d.authCancel
 	d.authCancel = authCancel
+	d.wg.Add(1)
 	d.mu.Unlock()
 	if prevCancel != nil {
 		prevCancel()
 	}
 
-	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
 		defer authCancel()
@@ -701,12 +834,13 @@ func (d *Daemon) completeAuthFlow(ctx context.Context, tempAuthMgr *auth.Manager
 	driveClient := d.newDriveClient(newAuthMgr)
 
 	if exists {
+		d.configMu.Lock()
 		d.mu.Lock()
-		existingRT.authMgr = newAuthMgr
+		existingRT.setAuthMgr(newAuthMgr)
 		if email != "" {
-			existingRT.email = email
+			existingRT.setEmail(email)
 		}
-		acctEmail := existingRT.email
+		acctEmail := existingRT.getEmail()
 		for i := range d.cfg.Accounts {
 			if d.cfg.Accounts[i].ID == accountID && email != "" {
 				d.cfg.Accounts[i].Email = email
@@ -716,13 +850,14 @@ func (d *Daemon) completeAuthFlow(ctx context.Context, tempAuthMgr *auth.Manager
 		d.mu.Unlock()
 
 		if acctEmail != "" {
-			if kvErr := existingRT.store.SetKV(ctx, kvAccountEmail, acctEmail); kvErr != nil {
+			if kvErr := existingRT.setKV(ctx, kvAccountEmail, acctEmail); kvErr != nil {
 				log.Printf("daemon: erro ao atualizar account_email em cache: %v", kvErr)
 			}
 		}
 		if err := config.Save(d.paths.ConfigFile, updatedCfg); err != nil {
 			log.Printf("daemon: erro ao salvar configuração após reconexão: %v", err)
 		}
+		d.configMu.Unlock()
 		existingRT.engine.SetDriveClient(driveClient, acctEmail)
 		existingRT.engine.TriggerSync()
 		d.broadcastStatusSnapshot()
@@ -746,24 +881,37 @@ func (d *Daemon) completeAuthFlow(ctx context.Context, tempAuthMgr *auth.Manager
 	if err != nil {
 		return err
 	}
-	rt.authMgr = newAuthMgr
+	rt.setAuthMgr(newAuthMgr)
 	if email != "" {
-		if kvErr := rt.store.SetKV(ctx, kvAccountEmail, email); kvErr != nil {
+		if kvErr := rt.setKV(ctx, kvAccountEmail, email); kvErr != nil {
 			log.Printf("daemon: erro ao salvar account_email em cache: %v", kvErr)
 		}
 	}
 	rt.engine.SetDriveClient(driveClient, email)
 
+	d.configMu.Lock()
 	d.mu.Lock()
 	// Re-check in case of concurrent auth completion for the same accountID.
 	if dup, dupExists := d.accounts[accountID]; dupExists {
-		d.mu.Unlock()
-		_ = rt.store.Close()
-		dup.authMgr = newAuthMgr
+		dup.setAuthMgr(newAuthMgr)
 		if email != "" {
-			dup.email = email
+			dup.setEmail(email)
 		}
-		dup.engine.SetDriveClient(driveClient, dup.email)
+		dupEmail := dup.getEmail()
+		for i := range d.cfg.Accounts {
+			if d.cfg.Accounts[i].ID == accountID && email != "" {
+				d.cfg.Accounts[i].Email = email
+			}
+		}
+		updatedDupCfg := cloneConfig(d.cfg)
+		d.mu.Unlock()
+		_ = rt.closeStore(nil)
+		if dupEmail != "" {
+			_ = dup.setKV(ctx, kvAccountEmail, dupEmail)
+		}
+		_ = config.Save(d.paths.ConfigFile, updatedDupCfg)
+		d.configMu.Unlock()
+		dup.engine.SetDriveClient(driveClient, dupEmail)
 		dup.engine.TriggerSync()
 		d.broadcastStatusSnapshot()
 		return nil
@@ -778,6 +926,7 @@ func (d *Daemon) completeAuthFlow(ctx context.Context, tempAuthMgr *auth.Manager
 	if err := config.Save(d.paths.ConfigFile, updatedCfg); err != nil {
 		log.Printf("daemon: erro ao salvar configuração após adicionar conta: %v", err)
 	}
+	d.configMu.Unlock()
 
 	if started {
 		d.startAccountEngine(rt)
@@ -794,10 +943,12 @@ func (d *Daemon) RemoveAccount(ctx context.Context, accountID string) error {
 		ctx = context.Background()
 	}
 
+	d.configMu.Lock()
 	d.mu.Lock()
 	rt, ok := d.accounts[accountID]
 	if !ok {
 		d.mu.Unlock()
+		d.configMu.Unlock()
 		return &ipc.APIError{StatusCode: http.StatusNotFound, Message: fmt.Sprintf("conta não encontrada: %s", accountID)}
 	}
 
@@ -824,36 +975,37 @@ func (d *Daemon) RemoveAccount(ctx context.Context, accountID string) error {
 	rt.cancel = nil
 	d.mu.Unlock()
 
+	var errs []error
+	if err := config.Save(d.paths.ConfigFile, cfgCopy); err != nil {
+		errs = append(errs, err)
+	}
+	d.configMu.Unlock()
+
 	if cancel != nil {
 		cancel()
 	}
 	if done != nil {
-		select {
-		case <-done:
-		case <-ctx.Done():
-		}
+		<-done
 	}
 
 	rt.engine.SetDriveClient(nil, "")
 
-	var errs []error
-	if rt.authMgr != nil {
-		if err := rt.authMgr.Logout(); err != nil {
+	if authMgr := rt.getAuthMgr(); authMgr != nil {
+		if err := authMgr.Logout(); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	if err := auth.DeleteToken(d.paths.AccountTokenFile(accountID)); err != nil {
 		errs = append(errs, err)
 	}
-	if rt.store != nil {
-		if err := rt.store.DeleteKV(ctx, kvAccountEmail); err != nil {
-			log.Printf("daemon: erro ao remover account_email do store %s: %v", accountID, err)
-		}
-		if err := rt.store.Close(); err != nil {
-			errs = append(errs, err)
-		}
+
+	kvCtx := ctx
+	var kvCancel context.CancelFunc
+	if kvCtx.Err() != nil {
+		kvCtx, kvCancel = context.WithTimeout(context.Background(), 2*time.Second)
+		defer kvCancel()
 	}
-	if err := config.Save(d.paths.ConfigFile, cfgCopy); err != nil {
+	if err := rt.closeStore(kvCtx); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -873,12 +1025,20 @@ func (d *Daemon) Logout(ctx context.Context) error {
 	if err := auth.DeleteToken(d.paths.TokenFile); err != nil {
 		errs = append(errs, err)
 	}
-	if d.fallbackStore != nil {
-		if err := d.fallbackStore.DeleteKV(ctx, kvAccountEmail); err != nil {
+	d.fallbackMu.RLock()
+	d.mu.RLock()
+	fbStore := d.fallbackStore
+	fbEngine := d.fallbackEngine
+	d.mu.RUnlock()
+	if fbStore != nil {
+		if err := fbStore.DeleteKV(ctx, kvAccountEmail); err != nil {
 			log.Printf("daemon: erro ao remover account_email do fallback store: %v", err)
 		}
 	}
-	d.fallbackEngine.SetDriveClient(nil, "")
+	d.fallbackMu.RUnlock()
+	if fbEngine != nil {
+		fbEngine.SetDriveClient(nil, "")
+	}
 
 	d.mu.RLock()
 	var primaryID string
@@ -909,7 +1069,8 @@ func (d *Daemon) ListAccountRemoteFolders(ctx context.Context, accountID, parent
 	if err != nil {
 		return nil, err
 	}
-	return eng.ListRemoteFolders(ctx, parentID, shared)
+	folders, err := eng.ListRemoteFolders(ctx, parentID, shared)
+	return folders, mapControllerErr(err)
 }
 
 // GetSelectedFolders returns the currently configured selective-sync folders for the primary account.
@@ -923,7 +1084,8 @@ func (d *Daemon) GetAccountSelectedFolders(ctx context.Context, accountID string
 	if err != nil {
 		return nil, err
 	}
-	return eng.GetSelectedFolders(ctx)
+	folders, err := eng.GetSelectedFolders(ctx)
+	return folders, mapControllerErr(err)
 }
 
 // SetSelectedFolders updates selective-sync folders for the primary account and triggers a sync pass.
@@ -938,7 +1100,7 @@ func (d *Daemon) SetAccountSelectedFolders(ctx context.Context, accountID string
 		return err
 	}
 	if err := eng.SetSelectedFolders(ctx, folders, trashUnselected); err != nil {
-		return err
+		return mapControllerErr(err)
 	}
 	if eng.Status().State != model.StateUnauth {
 		eng.TriggerSync()
@@ -950,10 +1112,12 @@ func (d *Daemon) SetAccountSelectedFolders(ctx context.Context, accountID string
 // UpdateAccountSyncSettings updates per-account root sync settings, saves config.json,
 // applies them to the account's engine, and triggers a sync if authenticated.
 func (d *Daemon) UpdateAccountSyncSettings(_ context.Context, accountID string, syncAllMyDrive, syncRootFiles bool) (model.AccountStatus, error) {
+	d.configMu.Lock()
 	d.mu.Lock()
 	rt, ok := d.accounts[accountID]
 	if !ok {
 		d.mu.Unlock()
+		d.configMu.Unlock()
 		return model.AccountStatus{}, &ipc.APIError{StatusCode: http.StatusNotFound, Message: fmt.Sprintf("conta não encontrada: %s", accountID)}
 	}
 
@@ -971,7 +1135,7 @@ func (d *Daemon) UpdateAccountSyncSettings(_ context.Context, accountID string, 
 	if !foundInCfg {
 		updatedAcct = model.AccountConfig{
 			ID:             accountID,
-			Email:          rt.email,
+			Email:          rt.getEmail(),
 			SyncAllMyDrive: syncAllMyDrive,
 			SyncRootFiles:  syncRootFiles,
 		}
@@ -986,8 +1150,10 @@ func (d *Daemon) UpdateAccountSyncSettings(_ context.Context, accountID string, 
 	d.mu.Unlock()
 
 	if err := config.Save(d.paths.ConfigFile, cfgCopy); err != nil {
+		d.configMu.Unlock()
 		return model.AccountStatus{}, err
 	}
+	d.configMu.Unlock()
 
 	rt.engine.UpdateConfig(engCfg)
 	if rt.engine.Status().State != model.StateUnauth {
@@ -1009,13 +1175,25 @@ func (d *Daemon) ListAccountActivity(ctx context.Context, accountID, action, que
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if limit < 0 {
+		return ipc.ActivityListResponse{}, &ipc.APIError{StatusCode: http.StatusBadRequest, Message: "limit não pode ser negativo"}
+	}
+	if offset < 0 {
+		return ipc.ActivityListResponse{}, &ipc.APIError{StatusCode: http.StatusBadRequest, Message: "offset não pode ser negativo"}
+	}
+	if limit > maxActivityLimit {
+		limit = maxActivityLimit
+	}
+	if offset > maxActivityOffset {
+		offset = maxActivityOffset
+	}
 
 	if accountID != "" {
 		rt, ok := d.lookupAccount(accountID)
 		if !ok {
 			return ipc.ActivityListResponse{}, &ipc.APIError{StatusCode: http.StatusNotFound, Message: fmt.Sprintf("conta não encontrada: %s", accountID)}
 		}
-		entries, total, err := rt.store.QueryActivity(ctx, store.ActivityFilter{
+		entries, total, err := rt.queryActivity(ctx, store.ActivityFilter{
 			Action: action,
 			Query:  query,
 			Limit:  limit,
@@ -1024,7 +1202,7 @@ func (d *Daemon) ListAccountActivity(ctx context.Context, accountID, action, que
 		if err != nil {
 			return ipc.ActivityListResponse{}, err
 		}
-		fillActivityAccountEmail(entries, rt.email)
+		fillActivityAccountEmail(entries, rt.getEmail())
 		if entries == nil {
 			entries = []model.ActivityEntry{}
 		}
@@ -1037,7 +1215,7 @@ func (d *Daemon) ListAccountActivity(ctx context.Context, accountID, action, que
 
 	rts := d.accountsSnapshot()
 	if len(rts) == 0 {
-		entries, total, err := d.fallbackStore.QueryActivity(ctx, store.ActivityFilter{
+		entries, total, err := d.queryFallbackActivity(ctx, store.ActivityFilter{
 			Action: action,
 			Query:  query,
 			Limit:  limit,
@@ -1057,7 +1235,7 @@ func (d *Daemon) ListAccountActivity(ctx context.Context, accountID, action, que
 	}
 
 	if len(rts) == 1 {
-		entries, total, err := rts[0].store.QueryActivity(ctx, store.ActivityFilter{
+		entries, total, err := rts[0].queryActivity(ctx, store.ActivityFilter{
 			Action: action,
 			Query:  query,
 			Limit:  limit,
@@ -1066,7 +1244,7 @@ func (d *Daemon) ListAccountActivity(ctx context.Context, accountID, action, que
 		if err != nil {
 			return ipc.ActivityListResponse{}, err
 		}
-		fillActivityAccountEmail(entries, rts[0].email)
+		fillActivityAccountEmail(entries, rts[0].getEmail())
 		if entries == nil {
 			entries = []model.ActivityEntry{}
 		}
@@ -1093,7 +1271,7 @@ func (d *Daemon) ListAccountActivity(ctx context.Context, accountID, action, que
 	var merged []model.ActivityEntry
 	totalSum := 0
 	for _, rt := range rts {
-		entries, total, err := rt.store.QueryActivity(ctx, store.ActivityFilter{
+		entries, total, err := rt.queryActivity(ctx, store.ActivityFilter{
 			Action: action,
 			Query:  query,
 			Limit:  fetchLimit,
@@ -1102,7 +1280,7 @@ func (d *Daemon) ListAccountActivity(ctx context.Context, accountID, action, que
 		if err != nil {
 			return ipc.ActivityListResponse{}, err
 		}
-		fillActivityAccountEmail(entries, rt.email)
+		fillActivityAccountEmail(entries, rt.getEmail())
 		totalSum += total
 		merged = append(merged, entries...)
 	}
@@ -1194,21 +1372,21 @@ func (d *Daemon) initAccountRuntime(acctCfg model.AccountConfig, creds *auth.Cre
 	baseCfg := cloneConfig(d.cfg)
 	d.mu.RUnlock()
 
-	eng := d.newAccountEngine(id, acctCfg.Email, accountEngineConfig(baseCfg, acctCfg), st)
-	if acctCfg.Paused {
-		eng.Pause()
-	}
-
-	return &accountRuntime{
+	rt := &accountRuntime{
 		id:      id,
 		email:   acctCfg.Email,
 		authMgr: authMgr,
 		store:   st,
-		engine:  eng,
-	}, nil
+	}
+	eng := d.newAccountEngine(id, rt.getEmail, accountEngineConfig(baseCfg, acctCfg), st)
+	if acctCfg.Paused {
+		eng.Pause()
+	}
+	rt.engine = eng
+	return rt, nil
 }
 
-func (d *Daemon) newAccountEngine(accountID, email string, cfg model.Config, st *store.Store) *syncer.Engine {
+func (d *Daemon) newAccountEngine(accountID string, emailFn func() string, cfg model.Config, st *store.Store) *syncer.Engine {
 	return syncer.NewEngine(syncer.Options{
 		Config:        cfg,
 		Store:         st,
@@ -1224,8 +1402,10 @@ func (d *Daemon) newAccountEngine(accountID, email string, cfg model.Config, st 
 			d.broadcastStatusFor(accountID, &snap)
 		},
 		OnActivity: func(act model.ActivityEntry) {
-			if act.AccountEmail == "" && email != "" {
-				act.AccountEmail = email
+			if act.AccountEmail == "" && emailFn != nil {
+				if email := emailFn(); email != "" {
+					act.AccountEmail = email
+				}
 			}
 			d.broadcastActivity(act)
 		},
@@ -1234,7 +1414,7 @@ func (d *Daemon) newAccountEngine(accountID, email string, cfg model.Config, st 
 
 func (d *Daemon) startAccountEngine(rt *accountRuntime) {
 	d.mu.Lock()
-	if !d.started || d.runCtx == nil || rt.cancel != nil {
+	if !d.started || d.stopping || d.runCtx == nil || rt.cancel != nil {
 		d.mu.Unlock()
 		return
 	}
@@ -1242,9 +1422,9 @@ func (d *Daemon) startAccountEngine(rt *accountRuntime) {
 	done := make(chan struct{})
 	rt.cancel = acctCancel
 	rt.done = done
+	d.wg.Add(1)
 	d.mu.Unlock()
 
-	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
 		defer close(done)
@@ -1286,7 +1466,18 @@ func (d *Daemon) migrateLegacyAccount(ctx context.Context, creds *auth.Credentia
 	}
 
 	var email string
-	if cached, ok, err := d.fallbackStore.GetKV(ctx, kvAccountEmail); err == nil && ok && cached != "" {
+	d.fallbackMu.RLock()
+	d.mu.RLock()
+	fbStore := d.fallbackStore
+	d.mu.RUnlock()
+	var cached string
+	var ok bool
+	var kvErr error
+	if fbStore != nil {
+		cached, ok, kvErr = fbStore.GetKV(ctx, kvAccountEmail)
+	}
+	d.fallbackMu.RUnlock()
+	if kvErr == nil && ok && cached != "" {
 		email = cached
 	} else {
 		tempClient := d.newDriveClient(legacyAuthMgr)
@@ -1339,9 +1530,10 @@ func (d *Daemon) migrateLegacyAccount(ctx context.Context, creds *auth.Credentia
 		return
 	}
 	if email != "" {
-		_ = rt.store.SetKV(ctx, kvAccountEmail, email)
+		_ = rt.setKV(ctx, kvAccountEmail, email)
 	}
 
+	d.configMu.Lock()
 	d.mu.Lock()
 	d.accounts[accountID] = rt
 	d.accountOrder = append(d.accountOrder, accountID)
@@ -1352,6 +1544,7 @@ func (d *Daemon) migrateLegacyAccount(ctx context.Context, creds *auth.Credentia
 	if err := config.Save(d.paths.ConfigFile, cfgCopy); err != nil {
 		log.Printf("daemon: erro ao salvar config após migração de conta: %v", err)
 	}
+	d.configMu.Unlock()
 }
 
 func (d *Daemon) copyFallbackDBTo(destPath string) error {
@@ -1361,62 +1554,84 @@ func (d *Daemon) copyFallbackDBTo(destPath string) error {
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
 		return err
 	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.fallbackMu.Lock()
+	defer d.fallbackMu.Unlock()
+
 	if d.fallbackStore != nil {
 		_ = d.fallbackStore.Close()
+		d.fallbackStore = nil
 	}
-	err := copyFileAtomic(d.paths.DBFile, destPath)
+
+	in, err := os.Open(d.paths.DBFile)
+	var copyErr error
+	if err != nil {
+		copyErr = err
+	} else {
+		_, _, copyErr = fsutil.WriteFileAtomic(destPath, in, 0o600)
+		_ = in.Close()
+	}
+
 	reopened, reopenErr := store.Open(d.paths.DBFile)
 	if reopenErr == nil {
 		d.fallbackStore = reopened
 		// Rebuild fallbackEngine so it holds the reopened fallbackStore if ever accessed.
-		d.mu.RLock()
 		cfgCopy := cloneConfig(d.cfg)
-		d.mu.RUnlock()
-		d.fallbackEngine = d.newAccountEngine("", "", cfgCopy, reopened)
+		d.fallbackEngine = d.newAccountEngine("", nil, cfgCopy, reopened)
 	}
-	return errors.Join(err, reopenErr)
+	return errors.Join(copyErr, reopenErr)
 }
 
 func (d *Daemon) attachAccountRuntimeAuth(ctx context.Context, rt *accountRuntime, hasCreds bool) {
-	if !rt.authMgr.HasToken() {
+	authMgr := rt.getAuthMgr()
+	if authMgr == nil || !authMgr.HasToken() {
 		return
 	}
 
 	if !hasCreds {
 		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_, err := rt.authMgr.AccessToken(probeCtx)
+		_, err := authMgr.AccessToken(probeCtx)
 		cancel()
 		if err != nil {
 			return
 		}
 	}
 
-	client := d.newDriveClient(rt.authMgr)
+	client := d.newDriveClient(authMgr)
 
-	cached := rt.email
+	cached := rt.getEmail()
 	if cached == "" {
-		if kvEmail, ok, err := rt.store.GetKV(ctx, kvAccountEmail); err == nil && ok && kvEmail != "" {
+		if kvEmail, ok, err := rt.getKV(ctx, kvAccountEmail); err == nil && ok && kvEmail != "" {
 			cached = kvEmail
 		}
 	}
 
 	if cached != "" {
-		d.mu.Lock()
-		rt.email = cached
-		d.mu.Unlock()
-		_ = rt.store.SetKV(ctx, kvAccountEmail, cached)
+		rt.setEmail(cached)
+		_ = rt.setKV(ctx, kvAccountEmail, cached)
 		rt.engine.SetDriveClient(client, cached)
 
-		d.wg.Add(1)
+		d.mu.Lock()
+		canSpawn := !d.stopping
+		if canSpawn {
+			d.wg.Add(1)
+		}
+		d.mu.Unlock()
+		if !canSpawn {
+			return
+		}
 		go func() {
 			defer d.wg.Done()
 			aboutCtx, cancel := context.WithTimeout(ctx, startupAboutTimeout)
 			email, err := client.AboutEmail(aboutCtx)
 			cancel()
-			if err == nil && email != "" && email != cached && rt.authMgr.HasToken() {
-				_ = rt.store.SetKV(ctx, kvAccountEmail, email)
+			if err == nil && email != "" && email != cached && authMgr.HasToken() {
+				_ = rt.setKV(ctx, kvAccountEmail, email)
+				d.configMu.Lock()
 				d.mu.Lock()
-				rt.email = email
+				rt.setEmail(email)
 				for i := range d.cfg.Accounts {
 					if d.cfg.Accounts[i].ID == rt.id {
 						d.cfg.Accounts[i].Email = email
@@ -1425,6 +1640,7 @@ func (d *Daemon) attachAccountRuntimeAuth(ctx context.Context, rt *accountRuntim
 				cfgCopy := cloneConfig(d.cfg)
 				d.mu.Unlock()
 				_ = config.Save(d.paths.ConfigFile, cfgCopy)
+				d.configMu.Unlock()
 				rt.engine.SetDriveClient(client, email)
 				d.broadcastStatusSnapshot()
 			}
@@ -1437,11 +1653,12 @@ func (d *Daemon) attachAccountRuntimeAuth(ctx context.Context, rt *accountRuntim
 	cancel()
 
 	if err == nil && email != "" {
-		if kvErr := rt.store.SetKV(ctx, kvAccountEmail, email); kvErr != nil {
+		if kvErr := rt.setKV(ctx, kvAccountEmail, email); kvErr != nil {
 			log.Printf("daemon: erro ao salvar account_email em cache: %v", kvErr)
 		}
+		d.configMu.Lock()
 		d.mu.Lock()
-		rt.email = email
+		rt.setEmail(email)
 		for i := range d.cfg.Accounts {
 			if d.cfg.Accounts[i].ID == rt.id {
 				d.cfg.Accounts[i].Email = email
@@ -1450,6 +1667,7 @@ func (d *Daemon) attachAccountRuntimeAuth(ctx context.Context, rt *accountRuntim
 		cfgCopy := cloneConfig(d.cfg)
 		d.mu.Unlock()
 		_ = config.Save(d.paths.ConfigFile, cfgCopy)
+		d.configMu.Unlock()
 	}
 	rt.engine.SetDriveClient(client, email)
 }
@@ -1507,7 +1725,7 @@ func (d *Daemon) buildStatusSnapshot(ctx context.Context, overrideID string, ove
 	}
 
 	if len(rts) == 0 {
-		if acts, err := d.fallbackStore.ListRecentActivity(ctx, recentActivityLimit); err == nil && acts != nil {
+		if acts, err := d.listFallbackRecentActivity(ctx, recentActivityLimit); err == nil && acts != nil {
 			snap.RecentActivity = acts
 		}
 		return snap
@@ -1552,7 +1770,7 @@ func (d *Daemon) buildStatusSnapshot(ctx context.Context, overrideID string, ove
 			}
 		}
 
-		if acts, err := rt.store.ListRecentActivity(ctx, recentActivityLimit); err == nil && len(acts) > 0 {
+		if acts, err := rt.listRecentActivity(ctx, recentActivityLimit); err == nil && len(acts) > 0 {
 			fillActivityAccountEmail(acts, acctStatus.Email)
 			recentAll = append(recentAll, acts...)
 		}
@@ -1643,6 +1861,9 @@ func (d *Daemon) resolveAccountEngine(accountID string) (*syncer.Engine, error) 
 }
 
 func (d *Daemon) setAccountsPaused(accountID string, paused bool) {
+	d.configMu.Lock()
+	defer d.configMu.Unlock()
+
 	d.mu.Lock()
 	changed := false
 	for i := range d.cfg.Accounts {
@@ -1698,20 +1919,72 @@ func (d *Daemon) closeStore() error {
 		}
 		d.mu.RUnlock()
 		for _, rt := range rts {
-			if rt.store != nil {
-				if e := rt.store.Close(); e != nil {
-					errs = append(errs, e)
-				}
-			}
-		}
-		if d.fallbackStore != nil {
-			if e := d.fallbackStore.Close(); e != nil {
+			if e := rt.closeStore(nil); e != nil {
 				errs = append(errs, e)
 			}
 		}
+		d.fallbackMu.Lock()
+		d.mu.Lock()
+		fbStore := d.fallbackStore
+		d.fallbackStore = nil
+		d.mu.Unlock()
+		if fbStore != nil {
+			if e := fbStore.Close(); e != nil {
+				errs = append(errs, e)
+			}
+		}
+		d.fallbackMu.Unlock()
 		err = errors.Join(errs...)
 	})
 	return err
+}
+
+func (d *Daemon) getFallbackEngine() *syncer.Engine {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.fallbackEngine
+}
+
+func (d *Daemon) queryFallbackActivity(ctx context.Context, filter store.ActivityFilter) ([]model.ActivityEntry, int, error) {
+	d.fallbackMu.RLock()
+	defer d.fallbackMu.RUnlock()
+	d.mu.RLock()
+	fb := d.fallbackStore
+	d.mu.RUnlock()
+	if fb == nil {
+		return nil, 0, nil
+	}
+	return fb.QueryActivity(ctx, filter)
+}
+
+func (d *Daemon) listFallbackRecentActivity(ctx context.Context, limit int) ([]model.ActivityEntry, error) {
+	d.fallbackMu.RLock()
+	defer d.fallbackMu.RUnlock()
+	d.mu.RLock()
+	fb := d.fallbackStore
+	d.mu.RUnlock()
+	if fb == nil {
+		return nil, nil
+	}
+	return fb.ListRecentActivity(ctx, limit)
+}
+
+func mapControllerErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var apiErr *ipc.APIError
+	if errors.As(err, &apiErr) {
+		return err
+	}
+	switch {
+	case errors.Is(err, syncer.ErrUnauthenticated):
+		return &ipc.APIError{StatusCode: http.StatusUnauthorized, Message: err.Error()}
+	case errors.Is(err, auth.ErrNoCredentials):
+		return &ipc.APIError{StatusCode: http.StatusConflict, Message: err.Error()}
+	default:
+		return err
+	}
 }
 
 func resolvePaths(p config.Paths) (config.Paths, error) {
@@ -1852,7 +2125,7 @@ func buildAccountStatus(rt *accountRuntime, acctCfg model.AccountConfig, engSnap
 
 	email := engSnap.AccountEmail
 	if email == "" {
-		email = rt.email
+		email = rt.getEmail()
 	}
 	if email == "" {
 		email = acctCfg.Email
@@ -1907,52 +2180,13 @@ func fillActivityAccountEmail(entries []model.ActivityEntry, email string) {
 }
 
 func sortActivityNewestFirst(entries []model.ActivityEntry) {
-	sort.SliceStable(entries, func(i, j int) bool {
-		if !entries[i].Timestamp.Equal(entries[j].Timestamp) {
-			return entries[i].Timestamp.After(entries[j].Timestamp)
+	slices.SortStableFunc(entries, func(a, b model.ActivityEntry) int {
+		if !a.Timestamp.Equal(b.Timestamp) {
+			if a.Timestamp.After(b.Timestamp) {
+				return -1
+			}
+			return 1
 		}
-		return entries[i].ID > entries[j].ID
+		return cmp.Compare(b.ID, a.ID)
 	})
-}
-
-func copyFileAtomic(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
-	dir := filepath.Dir(dst)
-	tmp, err := os.CreateTemp(dir, ".db-copy-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := io.Copy(tmp, in); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, dst); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
 }

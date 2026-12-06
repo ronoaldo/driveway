@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"sync"
 	"sync/atomic"
 
 	"github.com/ebitengine/purego"
@@ -16,6 +17,8 @@ const (
 
 	webkitPolicyDecisionTypeNavigationAction = 0
 	webkitPolicyDecisionTypeNewWindowAction  = 1
+
+	webkitCacheModelDocumentViewer = 0
 )
 
 type gtkWebKitLibs struct {
@@ -24,33 +27,47 @@ type gtkWebKitLibs struct {
 	glibHandle    uintptr
 	webkitHandle  uintptr
 
-	gtkInitCheck            func(argc *int32, argv *uintptr) int32
-	gtkWindowNew                 func(windowType int32) uintptr
-	gtkWindowSetTitle            func(window uintptr, title string)
-	gtkWindowSetDefaultSize      func(window uintptr, width, height int32)
-	gtkWindowSetDefaultIconName  func(name string)
-	gtkWindowSetIconName         func(window uintptr, name string)
-	gtkWindowSetIconFromFile     func(window uintptr, filename string, err uintptr) int32
-	gtkWindowPresent             func(window uintptr)
-	gtkWidgetSetSizeRequest      func(widget uintptr, width, height int32)
-	gtkContainerAdd              func(container uintptr, widget uintptr)
-	gtkWidgetShowAll             func(widget uintptr)
-	gtkMain                      func()
-	gtkMainQuit                  func()
+	gtkInitCheck                func(argc *int32, argv *uintptr) int32
+	gtkWindowNew                func(windowType int32) uintptr
+	gtkWindowSetTitle           func(window uintptr, title string)
+	gtkWindowSetDefaultSize     func(window uintptr, width, height int32)
+	gtkWindowSetDefaultIconName func(name string)
+	gtkWindowSetIconName        func(window uintptr, name string)
+	gtkWindowSetIconFromFile    func(window uintptr, filename string, err uintptr) int32
+	gtkWindowPresent            func(window uintptr)
+	gtkWidgetSetSizeRequest     func(widget uintptr, width, height int32)
+	gtkContainerAdd             func(container uintptr, widget uintptr)
+	gtkWidgetShowAll            func(widget uintptr)
+	gtkMain                     func()
+	gtkMainQuit                 func()
 
-	gSignalConnectData func(instance uintptr, detailedSignal string, cHandler uintptr, data uintptr, destroyData uintptr, connectFlags uint32) uint64
+	gSignalConnectData func(instance uintptr, detailedSignal string, cHandler uintptr, data uintptr, destroyData uintptr, connectFlags uint32) uint
 	gIdleAdd           func(function uintptr, data uintptr) uint32
 	gSetPrgname        func(prgname string)
 
 	gdkSetProgramClass func(programClass string)
 
-	webkitWebViewNew                                 func() uintptr
-	webkitWebViewLoadURI                             func(webView uintptr, uri string)
-	webkitPolicyDecisionIgnore                       func(decision uintptr)
+	webkitWebViewNew                                  func() uintptr
+	webkitWebViewLoadURI                              func(webView uintptr, uri string)
+	webkitPolicyDecisionIgnore                        func(decision uintptr)
 	webkitNavigationPolicyDecisionGetNavigationAction func(decision uintptr) uintptr
-	webkitNavigationActionGetRequest                 func(action uintptr) uintptr
-	webkitURIRequestGetURI                           func(request uintptr) string
+	webkitNavigationActionGetRequest                  func(action uintptr) uintptr
+	webkitURIRequestGetURI                            func(request uintptr) string
+
+	webkitWebViewGetContext                           func(webView uintptr) uintptr
+	webkitWebContextSetCacheModel                     func(ctx uintptr, model int32)
+	webkitWebViewGetSettings                          func(webView uintptr) uintptr
+	webkitSettingsSetEnableDNSPrefetching             func(settings uintptr, enabled int32)
+	webkitSettingsSetEnableHyperlinkAuditing          func(settings uintptr, enabled int32)
+	webkitSettingsSetAllowFileAccessFromFileURLs      func(settings uintptr, allowed int32)
+	webkitSettingsSetAllowUniversalAccessFromFileURLs func(settings uintptr, allowed int32)
 }
+
+var (
+	libsOnce      sync.Once
+	cachedLibs    *gtkWebKitLibs
+	cachedLibsErr error
+)
 
 func bindLibFunc(fptr any, handle uintptr, name string) error {
 	sym, err := purego.Dlsym(handle, name)
@@ -62,6 +79,13 @@ func bindLibFunc(fptr any, handle uintptr, name string) error {
 }
 
 func loadGTKWebKitLibs() (*gtkWebKitLibs, error) {
+	libsOnce.Do(func() {
+		cachedLibs, cachedLibsErr = initGTKWebKitLibs()
+	})
+	return cachedLibs, cachedLibsErr
+}
+
+func initGTKWebKitLibs() (*gtkWebKitLibs, error) {
 	const flags = purego.RTLD_LAZY | purego.RTLD_GLOBAL
 
 	glibHandle, err := purego.Dlopen("libglib-2.0.so.0", flags)
@@ -136,6 +160,15 @@ func loadGTKWebKitLibs() (*gtkWebKitLibs, error) {
 		_ = bindLibFunc(&libs.gdkSetProgramClass, gdkHandle, "gdk_set_program_class")
 	}
 
+	// Best-effort bindings for WebKit cache disabling and security hardening.
+	_ = bindLibFunc(&libs.webkitWebViewGetContext, webkitHandle, "webkit_web_view_get_context")
+	_ = bindLibFunc(&libs.webkitWebContextSetCacheModel, webkitHandle, "webkit_web_context_set_cache_model")
+	_ = bindLibFunc(&libs.webkitWebViewGetSettings, webkitHandle, "webkit_web_view_get_settings")
+	_ = bindLibFunc(&libs.webkitSettingsSetEnableDNSPrefetching, webkitHandle, "webkit_settings_set_enable_dns_prefetching")
+	_ = bindLibFunc(&libs.webkitSettingsSetEnableHyperlinkAuditing, webkitHandle, "webkit_settings_set_enable_hyperlink_auditing")
+	_ = bindLibFunc(&libs.webkitSettingsSetAllowFileAccessFromFileURLs, webkitHandle, "webkit_settings_set_allow_file_access_from_file_urls")
+	_ = bindLibFunc(&libs.webkitSettingsSetAllowUniversalAccessFromFileURLs, webkitHandle, "webkit_settings_set_allow_universal_access_from_file_urls")
+
 	return libs, nil
 }
 
@@ -159,11 +192,14 @@ func openNative(ctx context.Context, targetURL string, opts Options) error {
 			}
 		},
 	)
+	var cleanupOnce sync.Once
 	if instErr == nil {
 		if alreadyRunning {
 			return nil
 		}
-		defer cleanup()
+		defer func() {
+			cleanupOnce.Do(cleanup)
+		}()
 	}
 
 	runtime.LockOSThread()
@@ -210,6 +246,7 @@ func openNative(ctx context.Context, targetURL string, opts Options) error {
 	if wv == 0 {
 		return fmt.Errorf("%w: webkit_web_view_new returned null", errNativeUnavailable)
 	}
+	configureWebKitSecurity(libs, wv)
 	libs.gtkContainerAdd(win, wv)
 
 	var quitting atomic.Bool
@@ -224,7 +261,7 @@ func openNative(ctx context.Context, targetURL string, opts Options) error {
 		if uri == "" || uri == "about:blank" {
 			return
 		}
-		if !IsLocalWebUIURL(uri, targetURL) {
+		if !IsLocalWebUIURL(uri, targetURL) && isAllowedExternalURI(uri) {
 			go func() {
 				_ = opts.FallbackOpen(uri)
 			}()
@@ -293,8 +330,9 @@ func openNative(ctx context.Context, targetURL string, opts Options) error {
 	go func() {
 		select {
 		case <-ctx.Done():
-			quitting.Store(true)
-			libs.gIdleAdd(quitCb, 0)
+			if quitting.CompareAndSwap(false, true) {
+				libs.gIdleAdd(quitCb, 0)
+			}
 		case <-mainDone:
 		}
 	}()
@@ -305,6 +343,9 @@ func openNative(ctx context.Context, targetURL string, opts Options) error {
 
 	quitting.Store(true)
 	close(mainDone)
+	if cleanup != nil {
+		cleanupOnce.Do(cleanup)
+	}
 
 	runtime.KeepAlive(destroyCb)
 	runtime.KeepAlive(decidePolicyCb)
@@ -316,4 +357,31 @@ func openNative(ctx context.Context, targetURL string, opts Options) error {
 		return err
 	}
 	return nil
+}
+
+func configureWebKitSecurity(libs *gtkWebKitLibs, wv uintptr) {
+	if libs.webkitWebViewGetContext != nil && libs.webkitWebContextSetCacheModel != nil {
+		if wbCtx := libs.webkitWebViewGetContext(wv); wbCtx != 0 {
+			libs.webkitWebContextSetCacheModel(wbCtx, webkitCacheModelDocumentViewer)
+		}
+	}
+	if libs.webkitWebViewGetSettings == nil {
+		return
+	}
+	settings := libs.webkitWebViewGetSettings(wv)
+	if settings == 0 {
+		return
+	}
+	if libs.webkitSettingsSetEnableDNSPrefetching != nil {
+		libs.webkitSettingsSetEnableDNSPrefetching(settings, 0)
+	}
+	if libs.webkitSettingsSetEnableHyperlinkAuditing != nil {
+		libs.webkitSettingsSetEnableHyperlinkAuditing(settings, 0)
+	}
+	if libs.webkitSettingsSetAllowFileAccessFromFileURLs != nil {
+		libs.webkitSettingsSetAllowFileAccessFromFileURLs(settings, 0)
+	}
+	if libs.webkitSettingsSetAllowUniversalAccessFromFileURLs != nil {
+		libs.webkitSettingsSetAllowUniversalAccessFromFileURLs(settings, 0)
+	}
 }

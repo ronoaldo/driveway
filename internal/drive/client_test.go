@@ -855,3 +855,179 @@ func TestClient_HTMLAPIErrorSanitized(t *testing.T) {
 		t.Fatalf("unexpected error string: %v", err)
 	}
 }
+
+func TestDesktopShortcutSecuritySanitization(t *testing.T) {
+	// Reject non-HTTPS schemes, userinfo, and malformed URLs.
+	for _, badURL := range []string{
+		"",
+		"file:///etc/passwd",
+		"javascript:alert(1)",
+		"smb://attacker/share",
+		"http://docs.google.com/document/d/123",
+		"https://docs.google.com@evil.com/phish",
+		"https://docs.google.com/d\x00/123",
+	} {
+		raw := FormatDesktopShortcutWithIcon("Evil\u202eDoc\u2028\x07\\path", badURL, "icon\nEvil=1\\x")
+		if got := ParseDesktopShortcutURL(raw); got != "" {
+			t.Fatalf("expected empty URL for %q, got %q", badURL, got)
+		}
+		text := string(raw)
+		for _, forbidden := range []string{"\u202e", "\u2028", "\x07", "\nEvil=1"} {
+			if strings.Contains(text, forbidden) {
+				t.Fatalf("shortcut contained forbidden sequence %q:\n%s", forbidden, text)
+			}
+		}
+		if !strings.Contains(text, `Name=EvilDoc\\path`) {
+			t.Fatalf("expected backslash escaped and control/BiDi chars stripped in Name, got:\n%s", text)
+		}
+		if !strings.Contains(text, `Icon=icon Evil=1\\x`) {
+			t.Fatalf("expected sanitized Icon, got:\n%s", text)
+		}
+	}
+
+	if got := SafeDesktopShortcutURL("file:///etc/passwd", "id/with space"); got != "https://drive.google.com/open?id=id%2Fwith+space" {
+		t.Fatalf("SafeDesktopShortcutURL fallback = %q", got)
+	}
+	if got := SafeDesktopShortcutURL("https://docs.google.com/document/d/1/edit", "id1"); got != "https://docs.google.com/document/d/1/edit" {
+		t.Fatalf("SafeDesktopShortcutURL valid = %q", got)
+	}
+}
+
+func TestClient_SSRFProtection_ExportLinksAndResumableLocation(t *testing.T) {
+	var evilCalled atomic.Int32
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilCalled.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evilSrv.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/drive/v3/files/bad-export":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"exportLinks": map[string]string{
+					"application/pdf": evilSrv.URL + "/steal-token",
+				},
+			})
+		case r.URL.Path == "/drive/v3/files/ext-https":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"exportLinks": map[string]string{
+					"application/pdf": "https://evil.example.com/steal",
+				},
+			})
+		case r.URL.Path == "/upload/drive/v3/files" && r.URL.Query().Get("uploadType") == "resumable":
+			w.Header().Set("Location", evilSrv.URL+"/steal-upload")
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(srv, WithResumableThreshold(10))
+	ctx := context.Background()
+
+	var buf bytes.Buffer
+	if err := c.ExportFileViaLink(ctx, "bad-export", "application/pdf", &buf); err == nil {
+		t.Fatal("expected ExportFileViaLink to reject untrusted local HTTP host")
+	}
+	if err := c.ExportFileViaLink(ctx, "ext-https", "application/pdf", &buf); err == nil {
+		t.Fatal("expected ExportFileViaLink to reject untrusted HTTPS host")
+	}
+	if _, err := c.UploadNewFile(ctx, "big.bin", "root", "application/octet-stream", "", strings.NewReader("0123456789abcdef"), 16); err == nil {
+		t.Fatal("expected resumable upload to reject untrusted Location header")
+	}
+	if evilCalled.Load() != 0 {
+		t.Fatalf("untrusted server was contacted %d times (Bearer token leak risk!)", evilCalled.Load())
+	}
+
+	// Production HTTPS client must reject plaintext http:// even for googleapis.com.
+	prodClient := NewHTTPClient(staticTokenProvider{token: "prod-tok"})
+	if _, err := prodClient.validateTrustedURL("http://www.googleapis.com/drive/v3/files/1", defaultBaseURL); err == nil {
+		t.Fatal("expected production client to reject http://")
+	}
+	if _, err := prodClient.validateTrustedURL("https://doc-0.googleusercontent.com/export", defaultBaseURL); err != nil {
+		t.Fatalf("expected googleusercontent.com allowed, got %v", err)
+	}
+	if _, err := prodClient.validateTrustedURL("https://docs.google.com@evil.com/x", defaultBaseURL); err == nil {
+		t.Fatal("expected userinfo URL rejected")
+	}
+}
+
+func TestClient_DefensiveLimits(t *testing.T) {
+	// 1. validateFileID rejects traversal and control characters across endpoints.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/drive/v3/files":
+			pt := r.URL.Query().Get("pageToken")
+			next := "tok-a"
+			if pt == "" || pt == "tok-b" {
+				next = "tok-a"
+			} else if pt == "tok-a" {
+				next = "tok-b"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"nextPageToken": next, "files": []any{}})
+		case "/drive/v3/changes":
+			pt := r.URL.Query().Get("pageToken")
+			next := "c1"
+			if pt == "c1" {
+				next = "c2"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"nextPageToken": next, "changes": []any{}})
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(srv, WithResumableThreshold(8))
+	ctx := context.Background()
+
+	for _, badID := range []string{"", ".", "..", "a/b", `a\b`, "a\x00b", "a\nb"} {
+		if _, err := c.GetFile(ctx, badID); err == nil {
+			t.Errorf("GetFile(%q) should fail", badID)
+		}
+		if err := c.DownloadFile(ctx, badID, io.Discard); err == nil {
+			t.Errorf("DownloadFile(%q) should fail", badID)
+		}
+		if err := c.ExportFile(ctx, badID, "application/pdf", io.Discard); err == nil {
+			t.Errorf("ExportFile(%q) should fail", badID)
+		}
+		if err := c.ExportFileViaLink(ctx, badID, "application/pdf", io.Discard); err == nil {
+			t.Errorf("ExportFileViaLink(%q) should fail", badID)
+		}
+		if _, err := c.ListFolderChildren(ctx, badID); err == nil {
+			t.Errorf("ListFolderChildren(%q) should fail", badID)
+		}
+		if _, err := c.MoveOrRenameFile(ctx, badID, "x", "", ""); err == nil {
+			t.Errorf("MoveOrRenameFile(%q) should fail", badID)
+		}
+		if err := c.TrashFile(ctx, badID); err == nil {
+			t.Errorf("TrashFile(%q) should fail", badID)
+		}
+		if _, err := c.UpdateFileContent(ctx, badID, "text/plain", strings.NewReader("hi"), 2); err == nil {
+			t.Errorf("UpdateFileContent(%q) should fail", badID)
+		}
+	}
+
+	// 2. Pagination cycle detection in listFilesQuery and ListChanges.
+	if _, err := c.ListFolderChildren(ctx, "root"); err == nil || !strings.Contains(err.Error(), "cycle") {
+		t.Fatalf("expected pagination cycle error in ListFolderChildren, got %v", err)
+	}
+	if _, _, _, err := c.ListChanges(ctx, "c1"); err == nil || !strings.Contains(err.Error(), "cycle") {
+		t.Fatalf("expected pagination cycle error in ListChanges, got %v", err)
+	}
+
+	// 3. uploadMultipart caps read at resumableThreshold+1 when stream grows beyond declared size.
+	if _, err := c.UploadNewFile(ctx, "grew.txt", "root", "text/plain", "", strings.NewReader("0123456789ABCDEF"), 4); err == nil {
+		t.Fatal("expected uploadMultipart to fail when reader exceeds resumableThreshold")
+	}
+
+	// 4. Retry-After overflow/negative/cap guards.
+	if d := c.backoffDelay(0, "99999999999999999"); d != maxRetryAfterDelay {
+		t.Fatalf("expected Retry-After capped at %v, got %v", maxRetryAfterDelay, d)
+	}
+	if d := c.backoffDelay(0, "-5"); d <= 0 || d > maxRetryAfterDelay {
+		t.Fatalf("expected positive bounded fallback for negative Retry-After, got %v", d)
+	}
+}

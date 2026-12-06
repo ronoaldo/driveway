@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -27,6 +28,11 @@ func (c *HTTPClient) UploadNewFile(
 	r io.Reader,
 	size int64,
 ) (*RemoteFile, error) {
+	if parentID != "" {
+		if err := validateFileID(parentID); err != nil {
+			return nil, err
+		}
+	}
 	if contentMime == "" {
 		contentMime = defaultContentMime
 	}
@@ -54,6 +60,9 @@ func (c *HTTPClient) UpdateFileContent(
 	r io.Reader,
 	size int64,
 ) (*RemoteFile, error) {
+	if err := validateFileID(fileID); err != nil {
+		return nil, err
+	}
 	if contentMime == "" {
 		contentMime = defaultContentMime
 	}
@@ -80,9 +89,19 @@ func (c *HTTPClient) uploadMultipart(
 
 	var fileBytes []byte
 	if r != nil {
-		fileBytes, err = io.ReadAll(r)
+		limit := int64(math.MaxInt64)
+		if c.resumableThreshold < math.MaxInt64 {
+			limit = c.resumableThreshold + 1
+		}
+		if limit < 1 {
+			limit = 1
+		}
+		fileBytes, err = io.ReadAll(io.LimitReader(r, limit))
 		if err != nil {
 			return nil, fmt.Errorf("drive: read upload content: %w", err)
+		}
+		if int64(len(fileBytes)) > c.resumableThreshold {
+			return nil, fmt.Errorf("drive: upload content exceeds multipart threshold (%d bytes)", c.resumableThreshold)
 		}
 	}
 
@@ -286,7 +305,7 @@ func (c *HTTPClient) initiateResumableSession(
 	if err != nil {
 		return "", err
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
 	_ = resp.Body.Close()
 
 	location := resp.Header.Get("Location")
@@ -294,14 +313,21 @@ func (c *HTTPClient) initiateResumableSession(
 		return "", errors.New("drive: resumable upload initiation missing Location header")
 	}
 
-	// Resolve relative Location URIs against uploadURL if needed.
+	// Resolve relative Location URIs against uploadURL and validate scheme/host.
 	base, err := url.Parse(c.uploadURL)
-	if err == nil {
-		if locURL, err := url.Parse(location); err == nil {
-			location = base.ResolveReference(locURL).String()
-		}
+	if err != nil {
+		return "", fmt.Errorf("drive: parse uploadURL: %w", err)
 	}
-	return location, nil
+	locURL, err := url.Parse(location)
+	if err != nil {
+		return "", fmt.Errorf("drive: invalid resumable Location header: %w", err)
+	}
+	resolved := base.ResolveReference(locURL).String()
+	trustedLocation, err := c.validateTrustedURL(resolved, c.uploadURL)
+	if err != nil {
+		return "", fmt.Errorf("drive: untrusted resumable Location header: %w", err)
+	}
+	return trustedLocation, nil
 }
 
 func (c *HTTPClient) uploadChunk(
@@ -333,7 +359,7 @@ func (c *HTTPClient) uploadChunk(
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusPermanentRedirect {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
 		return nil, false, parseRangeEnd(resp.Header.Get("Range")), nil
 	}
 
@@ -365,7 +391,7 @@ func parseRangeEnd(rangeHdr string) int64 {
 
 func decodeRemoteFile(r io.Reader) (*RemoteFile, error) {
 	var af apiFile
-	if err := json.NewDecoder(r).Decode(&af); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r, maxJSONResponseBytes)).Decode(&af); err != nil {
 		return nil, fmt.Errorf("drive: decode remote file JSON: %w", err)
 	}
 	rf, err := af.toRemoteFile()

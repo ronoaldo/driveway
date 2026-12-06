@@ -9,11 +9,13 @@ import _ "embed"
 var DrivewayLogoSVG string
 
 // DrivewayLogoBytes is the canonical driveway project logo SVG bytes.
+// Callers must treat this slice as immutable.
 //
 //go:embed driveway.svg
 var DrivewayLogoBytes []byte
 
 // DrivewayLogo128PNG is the 128x128 PNG rendering of driveway.svg.
+// Callers must treat this slice as immutable.
 //
 //go:embed driveway-128.png
 var DrivewayLogo128PNG []byte

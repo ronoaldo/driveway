@@ -1,5 +1,7 @@
 #!/bin/sh
 set -e
+PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
 
 # Only act on package installation/upgrade configuration.
 if [ "$1" != "configure" ]; then

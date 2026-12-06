@@ -1,6 +1,9 @@
+// Package auth implements Google OAuth 2.0 PKCE authentication,
+// credential persistence, and thread-safe token refresh.
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -20,10 +23,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ronoaldo/driveway/internal/fsutil"
 )
 
 const (
-	defaultAuthURI = "https://accounts.google.com/o/oauth2/auth"
+	defaultAuthURI  = "https://accounts.google.com/o/oauth2/auth"
 	defaultTokenURI = "https://oauth2.googleapis.com/token"
 
 	// ScopeDrive grants full access to Google Drive files.
@@ -31,7 +36,8 @@ const (
 	// ScopeUserEmail grants read access to the authenticated user's email address.
 	ScopeUserEmail = "https://www.googleapis.com/auth/userinfo.email"
 
-	tokenExpiryLeeway = 60 * time.Second
+	tokenExpiryLeeway     = 60 * time.Second
+	maxTokenErrorBodySize = 512
 )
 
 var (
@@ -57,6 +63,40 @@ type Token struct {
 	RefreshToken string    `json:"refresh_token"`
 	TokenType    string    `json:"token_type"`
 	Expiry       time.Time `json:"expiry"`
+}
+
+// String returns a redacted representation of Credentials safe for logging.
+func (c Credentials) String() string {
+	secret := ""
+	if c.ClientSecret != "" {
+		secret = "[REDACTED]"
+	}
+	return fmt.Sprintf("Credentials{ClientID:%q ClientSecret:%q AuthURI:%q TokenURI:%q}",
+		c.ClientID, secret, c.AuthURI, c.TokenURI)
+}
+
+// GoString implements fmt.GoStringer with ClientSecret redacted.
+func (c Credentials) GoString() string {
+	return c.String()
+}
+
+// String returns a redacted representation of Token safe for logging.
+func (t Token) String() string {
+	access := ""
+	if t.AccessToken != "" {
+		access = "[REDACTED]"
+	}
+	refresh := ""
+	if t.RefreshToken != "" {
+		refresh = "[REDACTED]"
+	}
+	return fmt.Sprintf("Token{AccessToken:%q RefreshToken:%q TokenType:%q Expiry:%v}",
+		access, refresh, t.TokenType, t.Expiry)
+}
+
+// GoString implements fmt.GoStringer with AccessToken and RefreshToken redacted.
+func (t Token) GoString() string {
+	return t.String()
 }
 
 // credentialsEnvelope supports Google Cloud JSON exports using either "installed" or "web".
@@ -118,7 +158,21 @@ func validateHTTPURL(raw string) error {
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("must be an absolute http(s) URL: %q", raw)
 	}
+	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) && strings.TrimSpace(os.Getenv("DRIVEWAY_DRIVE_BASE_URL")) == "" {
+		return fmt.Errorf("insecure http URL %q is only allowed for loopback hosts", raw)
+	}
 	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }
 
 // LoadCredentials reads and validates Google Cloud OAuth credentials JSON from path.
@@ -136,7 +190,10 @@ func SaveCredentials(path string, raw []byte) (*Credentials, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := writeFileAtomic(path, raw, 0o600); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("auth: save credentials: %w", err)
+	}
+	if _, _, err := fsutil.WriteFileAtomic(path, bytes.NewReader(raw), 0o600); err != nil {
 		return nil, fmt.Errorf("auth: save credentials: %w", err)
 	}
 	return creds, nil
@@ -165,7 +222,10 @@ func SaveToken(path string, tok *Token) error {
 		return fmt.Errorf("auth: marshal token: %w", err)
 	}
 	data = append(data, '\n')
-	if err := writeFileAtomic(path, data, 0o600); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("auth: save token: %w", err)
+	}
+	if _, _, err := fsutil.WriteFileAtomic(path, bytes.NewReader(data), 0o600); err != nil {
 		return fmt.Errorf("auth: save token: %w", err)
 	}
 	return nil
@@ -179,46 +239,6 @@ func DeleteToken(path string) error {
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("auth: delete token %q: %w", path, err)
 	}
-	return nil
-}
-
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-
-	tmp, err := os.CreateTemp(dir, ".driveway-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	cleanup = false
 	return nil
 }
 
@@ -423,8 +443,14 @@ func (m *Manager) StartAuthFlow(ctx context.Context) (string, func(context.Conte
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /callback", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
+		gotState := q.Get("state")
+		if subtle.ConstantTimeCompare([]byte(gotState), []byte(state)) != 1 {
+			writeCallbackHTML(w, http.StatusBadRequest, "Estado inválido", "Parâmetro de segurança (state) inválido. Tente iniciar a autenticação novamente.")
+			return
+		}
+
 		if oauthErr := q.Get("error"); oauthErr != "" {
 			desc := q.Get("error_description")
 			msg := oauthErr
@@ -433,13 +459,6 @@ func (m *Manager) StartAuthFlow(ctx context.Context) (string, func(context.Conte
 			}
 			writeCallbackHTML(w, http.StatusBadRequest, "Falha na autenticação", "Não foi possível concluir a autenticação: "+msg)
 			deliver(callbackResult{err: fmt.Errorf("auth: provider returned error: %s", msg)})
-			return
-		}
-
-		gotState := q.Get("state")
-		if subtle.ConstantTimeCompare([]byte(gotState), []byte(state)) != 1 {
-			writeCallbackHTML(w, http.StatusBadRequest, "Estado inválido", "Parâmetro de segurança (state) inválido. Tente iniciar a autenticação novamente.")
-			deliver(callbackResult{err: ErrInvalidState})
 			return
 		}
 
@@ -457,6 +476,9 @@ func (m *Manager) StartAuthFlow(ctx context.Context) (string, func(context.Conte
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       15 * time.Second,
 	}
 
 	go func() {
@@ -474,7 +496,13 @@ func (m *Manager) StartAuthFlow(ctx context.Context) (string, func(context.Conte
 		})
 	}
 
+	stopAfter := context.AfterFunc(ctx, func() {
+		deliver(callbackResult{err: ctx.Err()})
+		shutdownServer()
+	})
+
 	waitFn := func(waitCtx context.Context) (*Token, error) {
+		defer stopAfter()
 		defer shutdownServer()
 
 		var res callbackResult
@@ -551,16 +579,23 @@ func (m *Manager) exchangeTokenForm(ctx context.Context, tokenURI string, form u
 	}
 
 	var tr tokenResponse
-	_ = json.Unmarshal(body, &tr)
+	unmarshalErr := json.Unmarshal(body, &tr)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if tr.Error != "" {
+		if unmarshalErr == nil && tr.Error != "" {
 			if tr.ErrorDescription != "" {
 				return nil, fmt.Errorf("token endpoint HTTP %d: %s (%s)", resp.StatusCode, tr.Error, tr.ErrorDescription)
 			}
 			return nil, fmt.Errorf("token endpoint HTTP %d: %s", resp.StatusCode, tr.Error)
 		}
-		return nil, fmt.Errorf("token endpoint HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		msg := strings.TrimSpace(string(body))
+		if len(msg) > maxTokenErrorBodySize {
+			msg = msg[:maxTokenErrorBodySize] + "..."
+		}
+		return nil, fmt.Errorf("token endpoint HTTP %d: %s", resp.StatusCode, msg)
+	}
+	if unmarshalErr != nil {
+		return nil, fmt.Errorf("token endpoint invalid JSON response: %w", unmarshalErr)
 	}
 
 	if tr.AccessToken == "" {
@@ -642,6 +677,9 @@ p { margin: 0; line-height: 1.5; color: #4b5563; }
 func writeCallbackHTML(w http.ResponseWriter, status int, title, message string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	escTitle := html.EscapeString(title)
 	escMsg := html.EscapeString(message)

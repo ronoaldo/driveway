@@ -437,7 +437,7 @@ func TestAuthFlowAndCookieAttributes(t *testing.T) {
 		t.Fatalf("expected no session cookie on invalid token, got %v", resp.Cookies())
 	}
 
-	// Valid /auth?token=... sets HttpOnly SameSite=Strict cookie and redirects 303 to /.
+	// Valid /auth?token=... sets HttpOnly SameSite=Strict cookie, no-store cache, and redirects 303 to /.
 	resp, err = noRedirectClient.Get(authURL)
 	if err != nil {
 		t.Fatalf("GET valid authURL failed: %v", err)
@@ -445,6 +445,12 @@ func TestAuthFlowAndCookieAttributes(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("expected 303 See Other, got %d", resp.StatusCode)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("expected Cache-Control=no-store on /auth redirect, got %q", cc)
+	}
+	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Fatalf("missing strict Content-Security-Policy header: %q", csp)
 	}
 	if loc := resp.Header.Get("Location"); loc != "/" {
 		t.Fatalf("expected Location=/, got %q", loc)
@@ -565,6 +571,13 @@ func TestOriginValidation(t *testing.T) {
 			wantStatus: http.StatusOK,
 		},
 		{
+			name:       "allow matching ::1 origin",
+			method:     http.MethodPost,
+			path:       "/api/v1/sync/now",
+			origin:     "http://[::1]:" + port,
+			wantStatus: http.StatusOK,
+		},
+		{
 			name:       "allow empty origin",
 			method:     http.MethodPost,
 			path:       "/api/v1/sync/now",
@@ -594,13 +607,58 @@ func TestOriginValidation(t *testing.T) {
 			}
 		})
 	}
+
+	// Reject Sec-Fetch-Site: cross-site on mutating requests.
+	reqCross, err := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/v1/sync/now", nil)
+	if err != nil {
+		t.Fatalf("NewRequest cross-site: %v", err)
+	}
+	reqCross.Header.Set(sessionHeaderName, srv.Token())
+	reqCross.Header.Set("Sec-Fetch-Site", "cross-site")
+	respCross, err := client.Do(reqCross)
+	if err != nil {
+		t.Fatalf("Do cross-site: %v", err)
+	}
+	_ = respCross.Body.Close()
+	if respCross.StatusCode != http.StatusForbidden {
+		t.Fatalf("Sec-Fetch-Site: cross-site status = %d, want 403", respCross.StatusCode)
+	}
+
+	// Reject invalid Host header (DNS rebinding protection) and allow [::1]:<port>.
+	for _, tc := range []struct {
+		name       string
+		host       string
+		wantStatus int
+	}{
+		{"reject evil host", "evil.example:" + port, http.StatusForbidden},
+		{"reject wrong port", "127.0.0.1:9999", http.StatusForbidden},
+		{"allow localhost", "localhost:" + port, http.StatusOK},
+		{"allow ipv6 loopback", "[::1]:" + port, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+"/api/v1/status", nil)
+			req.Host = tc.host
+			req.Header.Set(sessionHeaderName, srv.Token())
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("Do Host=%s: %v", tc.host, err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("Host=%s status = %d, want %d", tc.host, resp.StatusCode, tc.wantStatus)
+			}
+		})
+	}
 }
 
 func TestProxiedAPIRoutesAndSSE(t *testing.T) {
 	localRoot := t.TempDir()
 	ctrl := newFakeController(localRoot)
 	hub := ipc.NewBroadcaster()
-	srv, _ := startTestServer(t, ctrl, hub)
+	srv, authURL := startTestServer(t, ctrl, hub)
+	ctrl.mu.Lock()
+	ctrl.status.WebUIURL = authURL
+	ctrl.mu.Unlock()
 
 	doJSON := func(method, path string, body any) *http.Response {
 		t.Helper()
@@ -627,15 +685,25 @@ func TestProxiedAPIRoutesAndSSE(t *testing.T) {
 		return resp
 	}
 
-	// GET /api/v1/status
+	// GET /api/v1/status (and verify web_ui_url token is redacted)
 	resp := doJSON(http.MethodGet, "/api/v1/status", nil)
-	var snap model.StatusSnapshot
-	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
-		t.Fatalf("decode status: %v", err)
+	rawStatusBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read status body: %v", err)
 	}
 	_ = resp.Body.Close()
+	if strings.Contains(string(rawStatusBody), srv.Token()) || strings.Contains(string(rawStatusBody), "token=") {
+		t.Fatalf("/api/v1/status exposed session token in payload: %s", string(rawStatusBody))
+	}
+	var snap model.StatusSnapshot
+	if err := json.Unmarshal(rawStatusBody, &snap); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
 	if resp.StatusCode != http.StatusOK || snap.AccountEmail != "usuario@example.com" {
 		t.Fatalf("unexpected status response: code=%d snap=%+v", resp.StatusCode, snap)
+	}
+	if snap.WebUIURL != srv.BaseURL() {
+		t.Fatalf("redacted WebUIURL = %q, want %q", snap.WebUIURL, srv.BaseURL())
 	}
 
 	// GET /api/v1/config & PUT /api/v1/config
@@ -748,6 +816,30 @@ func TestProxiedAPIRoutesAndSSE(t *testing.T) {
 	if initialEv.Type != ipc.EventTypeStatus || initialEv.Status == nil {
 		t.Fatalf("expected initial status event, got %+v", initialEv)
 	}
+	if strings.Contains(initialEv.Status.WebUIURL, srv.Token()) || strings.Contains(initialEv.Status.WebUIURL, "token=") {
+		t.Fatalf("SSE initial status exposed token in WebUIURL: %q", initialEv.Status.WebUIURL)
+	}
+
+	// Publish a live status event with the tokenized WebUIURL and verify SSE redacts it
+	// without mutating the caller's StatusSnapshot.
+	liveSnap := model.StatusSnapshot{
+		State:    model.StateSyncing,
+		WebUIURL: authURL,
+	}
+	hub.Publish(ipc.Event{
+		Type:   ipc.EventTypeStatus,
+		Status: &liveSnap,
+	})
+	liveStatusEv := readEvent()
+	if liveStatusEv.Type != ipc.EventTypeStatus || liveStatusEv.Status == nil {
+		t.Fatalf("expected live status event, got %+v", liveStatusEv)
+	}
+	if liveStatusEv.Status.WebUIURL != srv.BaseURL() || strings.Contains(liveStatusEv.Status.WebUIURL, srv.Token()) {
+		t.Fatalf("SSE live status exposed token: got %q, want %q", liveStatusEv.Status.WebUIURL, srv.BaseURL())
+	}
+	if liveSnap.WebUIURL != authURL {
+		t.Fatalf("SSE redaction mutated shared StatusSnapshot: got %q, want %q", liveSnap.WebUIURL, authURL)
+	}
 
 	hub.Publish(ipc.Event{
 		Type: ipc.EventTypeActivity,
@@ -835,16 +927,35 @@ func TestBrowseLocalDirsAndOpenFolder(t *testing.T) {
 		t.Fatalf("unexpected /api/local-dirs response: code=%d res=%+v", resp.StatusCode, httpRes)
 	}
 
-	// Non-existent dir returns 404.
-	req404, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+"/api/local-dirs?path="+url.QueryEscape(filepath.Join(root, "nope")), nil)
+	// Non-existent dir returns 404 without leaking raw OS error strings.
+	missingDir := filepath.Join(root, "nope")
+	req404, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+"/api/local-dirs?path="+url.QueryEscape(missingDir), nil)
 	req404.Header.Set(sessionHeaderName, srv.Token())
 	resp404, err := http.DefaultClient.Do(req404)
 	if err != nil {
 		t.Fatalf("GET missing local-dirs failed: %v", err)
 	}
+	body404, _ := io.ReadAll(resp404.Body)
 	_ = resp404.Body.Close()
 	if resp404.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 for nonexistent dir, got %d", resp404.StatusCode)
+	}
+	if strings.Contains(string(body404), missingDir) || strings.Contains(string(body404), "no such file") {
+		t.Fatalf("404 response leaked raw OS path/error: %s", string(body404))
+	}
+
+	// Blocked system pseudo-filesystems and hidden dot-segments return 403.
+	for _, blocked := range []string{"/proc", "/proc/self", "/sys", "/dev", filepath.Join(root, ".hidden")} {
+		reqBlocked, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+"/api/local-dirs?path="+url.QueryEscape(blocked), nil)
+		reqBlocked.Header.Set(sessionHeaderName, srv.Token())
+		respBlocked, err := http.DefaultClient.Do(reqBlocked)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", blocked, err)
+		}
+		_ = respBlocked.Body.Close()
+		if respBlocked.StatusCode != http.StatusForbidden {
+			t.Fatalf("GET /api/local-dirs?path=%s status = %d, want 403", blocked, respBlocked.StatusCode)
+		}
 	}
 
 	// POST /api/local-dirs/open invokes injected OpenFolderFn.
@@ -1107,6 +1218,20 @@ func TestStaticAssetsPTBRAndZeroInlineStyles(t *testing.T) {
 		}
 		if strings.Contains(strings.ToLower(js), "style=") {
 			t.Errorf("%s must not contain inline style= attributes", jsPath)
+		}
+		if jsPath == "/js/views/folders.js" {
+			if strings.Contains(js, "btnReset") || strings.Contains(js, "syncAllNote") || strings.Contains(js, "sync-all-note") {
+				t.Errorf("folders.js still references dead identifiers (btnReset/syncAllNote)")
+			}
+			if !strings.Contains(js, "btnDiscard") {
+				t.Errorf("folders.js missing btnDiscard reference")
+			}
+		}
+		if jsPath == "/js/state.js" && !strings.Contains(js, "restarting: false") {
+			t.Errorf("state.js should initialize restarting: false")
+		}
+		if jsPath == "/js/views/settings.js" && !strings.Contains(js, `["http:", "https:"]`) {
+			t.Errorf("settings.js should validate http/https auth_url protocol")
 		}
 	}
 }

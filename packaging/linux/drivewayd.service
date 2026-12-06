@@ -9,6 +9,7 @@ Type=simple
 ExecStart=/usr/bin/driveway daemon
 Restart=on-failure
 RestartSec=5
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=default.target

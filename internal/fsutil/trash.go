@@ -27,6 +27,8 @@ func MoveToTrash(filePath string) (string, error) {
 			return "", fmt.Errorf("fsutil: resolve user home dir: %w", err)
 		}
 		dataHome = filepath.Join(home, ".local", "share")
+	} else if !filepath.IsAbs(dataHome) {
+		return "", fmt.Errorf("fsutil: XDG_DATA_HOME must be an absolute path, got %q", dataHome)
 	}
 	return MoveToTrashInDataHome(filePath, dataHome)
 }
@@ -44,10 +46,16 @@ func MoveToTrashInDataHome(filePath, xdgDataHome string) (string, error) {
 	if xdgDataHome == "" {
 		return "", errors.New("fsutil: xdgDataHome must not be empty")
 	}
+	if !filepath.IsAbs(xdgDataHome) {
+		return "", fmt.Errorf("fsutil: xdgDataHome must be an absolute path, got %q", xdgDataHome)
+	}
 
 	absPath, err := filepath.Abs(filePath)
 	if err != nil {
 		return "", fmt.Errorf("fsutil: resolve absolute path for %q: %w", filePath, err)
+	}
+	if absPath == "/" || absPath == filepath.VolumeName(absPath)+string(filepath.Separator) {
+		return "", errors.New("fsutil: refusing to trash filesystem root")
 	}
 	if _, err := os.Lstat(absPath); err != nil {
 		return "", fmt.Errorf("fsutil: stat %q: %w", absPath, err)
@@ -202,8 +210,8 @@ func copyRecursive(src, dst string) error {
 		_ = os.Chtimes(dst, info.ModTime(), info.ModTime())
 		return nil
 
-	default:
-		in, err := os.Open(src)
+	case mode.IsRegular():
+		in, err := OpenRegularNoFollow(src)
 		if err != nil {
 			return err
 		}
@@ -226,5 +234,8 @@ func copyRecursive(src, dst string) error {
 		}
 		_ = os.Chtimes(dst, info.ModTime(), info.ModTime())
 		return nil
+
+	default:
+		return fmt.Errorf("fsutil: refusing to copy non-regular file %q (mode %s)", src, mode.Type())
 	}
 }

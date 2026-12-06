@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1061,4 +1062,84 @@ func TestDaemonBinaryUpdateDetectionAndRestart(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatalf("timed out waiting for daemon exit after Restart")
 	}
+}
+
+func TestDaemonAPIErrorsAndConcurrency(t *testing.T) {
+	paths := tempPaths(t)
+	localRoot := filepath.Join(t.TempDir(), "Drive")
+	cfg := config.DefaultConfig()
+	cfg.LocalRoot = localRoot
+	cfg.PollIntervalSec = 60
+	if err := config.Save(paths.ConfigFile, cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	d, cancel, errCh := startTestDaemon(t, daemon.Options{
+		Paths:                     paths,
+		Debounce:                  50 * time.Millisecond,
+		DisableAutostartSystemctl: true,
+	})
+	defer func() {
+		cancel()
+		waitDaemonStop(t, errCh)
+	}()
+
+	ctx := context.Background()
+
+	assertAPIStatus := func(t *testing.T, name string, err error, wantStatus int) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: expected error status %d, got nil", name, wantStatus)
+		}
+		var apiErr *ipc.APIError
+		if !errors.As(err, &apiErr) {
+			t.Fatalf("%s: expected *ipc.APIError, got %T (%v)", name, err, err)
+		}
+		if apiErr.StatusCode != wantStatus {
+			t.Errorf("%s: StatusCode = %d, want %d (%v)", name, apiErr.StatusCode, wantStatus, err)
+		}
+	}
+
+	// Unauthenticated SyncNow -> 401
+	assertAPIStatus(t, "SyncNow unauth", d.SyncNow(ctx), http.StatusUnauthorized)
+
+	// StartAuth without credentials -> 409
+	_, err := d.StartAuth(ctx)
+	assertAPIStatus(t, "StartAuth no creds", err, http.StatusConflict)
+
+	// SaveCredentials invalid JSON -> 400
+	assertAPIStatus(t, "SaveCredentials invalid", d.SaveCredentials(ctx, []byte("{bad")), http.StatusBadRequest)
+
+	// UpdateConfig invalid poll interval -> 400
+	badCfg := cfg
+	badCfg.PollIntervalSec = 0
+	_, err = d.UpdateConfig(ctx, badCfg)
+	assertAPIStatus(t, "UpdateConfig invalid", err, http.StatusBadRequest)
+
+	// UpdateConfig nonexistent CredentialsPath -> 400
+	badCredsCfg := cfg
+	badCredsCfg.CredentialsPath = filepath.Join(t.TempDir(), "missing.json")
+	_, err = d.UpdateConfig(ctx, badCredsCfg)
+	assertAPIStatus(t, "UpdateConfig missing creds path", err, http.StatusBadRequest)
+
+	// Negative limit/offset -> 400
+	_, err = d.ListAccountActivity(ctx, "", "", "", -1, 0)
+	assertAPIStatus(t, "ListAccountActivity negative limit", err, http.StatusBadRequest)
+	_, err = d.ListAccountActivity(ctx, "", "", "", 10, -2)
+	assertAPIStatus(t, "ListAccountActivity negative offset", err, http.StatusBadRequest)
+
+	// Concurrent UpdateConfig + Status + ListActivity race check
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			c := cfg
+			c.PollIntervalSec = 30 + idx
+			_, _ = d.UpdateConfig(ctx, c)
+			_ = d.Status(ctx)
+			_, _ = d.ListAccountActivity(ctx, "", "", "", 50, 0)
+		}(i)
+	}
+	wg.Wait()
 }

@@ -553,8 +553,13 @@ func TestHandlerBadRequestsAndNilSlices(t *testing.T) {
 		t.Errorf("bad json status = %d, want 400", resp.StatusCode)
 	}
 
-	// Invalid limit and offset query parameters
-	for _, path := range []string{"/v1/activity?limit=abc", "/v1/activity?offset=xyz"} {
+	// Invalid limit and offset query parameters (non-numeric and negative)
+	for _, path := range []string{
+		"/v1/activity?limit=abc",
+		"/v1/activity?offset=xyz",
+		"/v1/activity?limit=-1",
+		"/v1/activity?offset=-5",
+	} {
 		resp, err := http.Get(ts.URL + path)
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)
@@ -563,6 +568,31 @@ func TestHandlerBadRequestsAndNilSlices(t *testing.T) {
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Errorf("%s status = %d, want 400", path, resp.StatusCode)
 		}
+	}
+
+	// Excessively large limit and offset are capped to safe bounds
+	resp, err = http.Get(ts.URL + "/v1/activity?limit=5000&offset=200000")
+	if err != nil {
+		t.Fatalf("GET /v1/activity capped: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/activity capped status = %d, want 200", resp.StatusCode)
+	}
+	if ctrl.lastActivityLimit != maxActivityLimit || ctrl.lastActivityOffset != maxActivityOffset {
+		t.Errorf("capped params = (limit=%d, offset=%d), want (%d, %d)",
+			ctrl.lastActivityLimit, ctrl.lastActivityOffset, maxActivityLimit, maxActivityOffset)
+	}
+
+	// Trailing tokens after JSON body are rejected
+	reqTrailing, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/autostart", strings.NewReader(`{"enabled":true} {"extra":1}`))
+	resp, err = http.DefaultClient.Do(reqTrailing)
+	if err != nil {
+		t.Fatalf("POST trailing JSON: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("trailing JSON status = %d, want 400", resp.StatusCode)
 	}
 
 	// Nil slices serialize as [] rather than null
@@ -853,16 +883,16 @@ func TestBroadcasterSlowConsumerAndConcurrency(t *testing.T) {
 type mockAccountController struct {
 	mockController
 
-	accounts            []model.AccountStatus
-	removedAccountID    string
-	syncedAccountID     string
-	pausedAccountID     string
-	resumedAccountID    string
-	lastSyncSettingsID  string
-	lastSyncAll         bool
-	lastSyncRoot        bool
-	lastAcctFolderID    string
-	lastAcctActivityID  string
+	accounts           []model.AccountStatus
+	removedAccountID   string
+	syncedAccountID    string
+	pausedAccountID    string
+	resumedAccountID   string
+	lastSyncSettingsID string
+	lastSyncAll        bool
+	lastSyncRoot       bool
+	lastAcctFolderID   string
+	lastAcctActivityID string
 }
 
 func (m *mockAccountController) ListAccounts(context.Context) []model.AccountStatus {
@@ -1087,4 +1117,37 @@ func TestMultiAccountEndpointsAndFallback(t *testing.T) {
 	if r.StatusCode != http.StatusNotImplemented {
 		t.Errorf("legacy ?account= status = %d, want 501", r.StatusCode)
 	}
+}
+
+func TestServerDoubleStartAndSymlinkSocketDirRejected(t *testing.T) {
+	t.Run("double start returns error", func(t *testing.T) {
+		sockPath := filepath.Join(t.TempDir(), "double.sock")
+		srv, cancel, errCh := startTestServer(t, sockPath, &mockController{}, NewBroadcaster())
+		defer func() {
+			cancel()
+			<-errCh
+		}()
+
+		if err := srv.Start(context.Background()); err == nil {
+			t.Fatal("expected second Server.Start call to fail")
+		}
+	})
+
+	t.Run("symlink socket parent dir is rejected", func(t *testing.T) {
+		base := t.TempDir()
+		realDir := filepath.Join(base, "real")
+		if err := os.Mkdir(realDir, 0o700); err != nil {
+			t.Fatalf("mkdir real: %v", err)
+		}
+		linkDir := filepath.Join(base, "link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+
+		srv := NewServer(filepath.Join(linkDir, "driveway.sock"), &mockController{}, NewBroadcaster())
+		if err := srv.Start(context.Background()); err == nil {
+			_ = srv.Close()
+			t.Fatal("expected Start to reject symlink socket parent directory")
+		}
+	})
 }

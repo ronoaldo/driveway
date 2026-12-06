@@ -63,3 +63,38 @@ func TestEnsureDesktopIconSkipsDesktopWhenSystemPresent(t *testing.T) {
 		t.Fatalf("expected user desktop entry not to be created when system entry exists, err=%v", err)
 	}
 }
+
+func TestResolveXDGDataDirs_IgnoresRelative(t *testing.T) {
+	t.Setenv("XDG_DATA_DIRS", "relative/dir:/usr/local/share:./other:/usr/share")
+	dirs := resolveXDGDataDirs()
+	if len(dirs) != 2 || dirs[0] != "/usr/local/share" || dirs[1] != "/usr/share" {
+		t.Fatalf("resolveXDGDataDirs() = %v, want [/usr/local/share /usr/share]", dirs)
+	}
+}
+
+func TestEnsureDesktopIconSkipsRewriteWhenIdentical(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	dataHome := filepath.Join(tmp, "data_home")
+	sysDir := filepath.Join(tmp, "sys_share")
+
+	iconPath := ensureDesktopIcon(dataHome, []string{sysDir})
+	info1, err := os.Stat(iconPath)
+	if err != nil {
+		t.Fatalf("stat first icon: %v", err)
+	}
+	// Set an older mtime so we can detect if a second call rewrites the file.
+	oldTime := info1.ModTime().Add(-10 * 1e9)
+	if err := os.Chtimes(iconPath, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	_ = ensureDesktopIcon(dataHome, []string{sysDir})
+	info2, err := os.Stat(iconPath)
+	if err != nil {
+		t.Fatalf("stat second icon: %v", err)
+	}
+	if !info2.ModTime().Equal(oldTime) {
+		t.Fatalf("expected icon not to be rewritten when content is identical (mtime %v != %v)", info2.ModTime(), oldTime)
+	}
+}

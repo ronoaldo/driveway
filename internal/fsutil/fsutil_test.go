@@ -861,3 +861,130 @@ func TestWatchOpString(t *testing.T) {
 		t.Errorf("errReader sanity failed: (%q, %v)", string(out), err)
 	}
 }
+
+func TestOpenRegularNoFollowAndHashRejectSpecialFiles(t *testing.T) {
+	dir := t.TempDir()
+
+	regPath := filepath.Join(dir, "regular.txt")
+	if err := os.WriteFile(regPath, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := OpenRegularNoFollow(regPath)
+	if err != nil {
+		t.Fatalf("OpenRegularNoFollow(regular) failed: %v", err)
+	}
+	_ = f.Close()
+
+	symPath := filepath.Join(dir, "sym.txt")
+	if err := os.Symlink(regPath, symPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenRegularNoFollow(symPath); err == nil {
+		t.Fatal("OpenRegularNoFollow should reject symlink")
+	}
+	if _, _, err := HashFileMD5(symPath); err == nil {
+		t.Fatal("HashFileMD5 should reject symlink")
+	}
+
+	subDir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenRegularNoFollow(subDir); err == nil {
+		t.Fatal("OpenRegularNoFollow should reject directory")
+	}
+
+	fifoPath := filepath.Join(dir, "pipe.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, _, hErr := HashFileMD5(fifoPath)
+		done <- hErr
+	}()
+	select {
+	case hErr := <-done:
+		if hErr == nil {
+			t.Fatal("HashFileMD5 should reject FIFO")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("HashFileMD5 blocked on FIFO")
+	}
+}
+
+func TestMoveToTrashSecurityGuards(t *testing.T) {
+	dir := t.TempDir()
+	xdg := t.TempDir()
+
+	// MoveToTrash rejects relative XDG_DATA_HOME.
+	p := filepath.Join(dir, "a.txt")
+	if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_DATA_HOME", "relative/share")
+	if _, err := MoveToTrash(p); err == nil {
+		t.Fatal("expected error for relative XDG_DATA_HOME")
+	}
+
+	// MoveToTrashInDataHome rejects relative xdgDataHome and filesystem root "/".
+	if _, err := MoveToTrashInDataHome(p, "relative/share"); err == nil {
+		t.Fatal("expected error for relative xdgDataHome")
+	}
+	if _, err := MoveToTrashInDataHome("/", xdg); err == nil {
+		t.Fatal("expected error when attempting to trash '/'")
+	}
+
+	// EXDEV copyRecursive rejects special files (FIFO) inside a directory.
+	origRename := renameFile
+	renameFile = func(oldpath, newpath string) error {
+		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
+	}
+	t.Cleanup(func() { renameFile = origRename })
+
+	fifoDir := filepath.Join(dir, "withfifo")
+	if err := os.Mkdir(fifoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(fifoDir, "named.pipe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MoveToTrashInDataHome(fifoDir, xdg); err == nil {
+		t.Fatal("expected EXDEV copyRecursive to reject FIFO")
+	}
+}
+
+func TestWatcher_SuppressSweepAndIN_DONT_FOLLOWAndENOSPC(t *testing.T) {
+	root := t.TempDir()
+	w, err := NewWatcher(root, 40*time.Millisecond, nil)
+	if err != nil {
+		t.Fatalf("NewWatcher: %v", err)
+	}
+	defer w.Close()
+
+	// Seed >1024 expired entries directly and confirm Suppress sweeps them.
+	w.suppressMu.Lock()
+	past := time.Now().Add(-time.Minute)
+	for i := 0; i < suppressedSweepThreshold+10; i++ {
+		w.suppressed[string(rune('a'+i%26))+"/"+string(rune('0'+i%10))+"/"+time.Duration(i).String()] = past
+	}
+	w.suppressMu.Unlock()
+
+	w.Suppress("fresh.txt", time.Second)
+	w.suppressMu.Lock()
+	remaining := len(w.suppressed)
+	w.suppressMu.Unlock()
+	if remaining != 1 {
+		t.Fatalf("expected expired suppressed entries swept leaving 1, got %d", remaining)
+	}
+
+	// Symlink directory inside root must not be watched even via direct addWatch.
+	outside := t.TempDir()
+	symSub := filepath.Join(root, "symdir")
+	if err := os.Symlink(outside, symSub); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.addWatch("symdir", symSub); err == nil {
+		t.Fatal("expected addWatch with IN_DONT_FOLLOW to reject symlink subdir")
+	}
+}

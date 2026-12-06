@@ -31,18 +31,38 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --project)
+      if [[ $# -lt 2 ]]; then
+        echo "Erro: --project requer um argumento" >&2
+        usage >&2
+        exit 1
+      fi
       PROJECT_ID="$2"
       shift 2
       ;;
     --project-name)
+      if [[ $# -lt 2 ]]; then
+        echo "Erro: --project-name requer um argumento" >&2
+        usage >&2
+        exit 1
+      fi
       PROJECT_NAME="$2"
       shift 2
       ;;
     --credentials)
+      if [[ $# -lt 2 ]]; then
+        echo "Erro: --credentials requer um argumento" >&2
+        usage >&2
+        exit 1
+      fi
       CREDENTIALS_SRC="$2"
       shift 2
       ;;
     --config-dir)
+      if [[ $# -lt 2 ]]; then
+        echo "Erro: --config-dir requer um argumento" >&2
+        usage >&2
+        exit 1
+      fi
       CONFIG_DIR="$2"
       shift 2
       ;;
@@ -70,6 +90,11 @@ info()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()    { printf '\033[1;32m[OK]\033[0m %s\n' "$*"; }
 warn()  { printf '\033[1;33m[!]\033[0m %s\n' "$*"; }
 err()   { printf '\033[1;31m[ERRO]\033[0m %s\n' "$*" >&2; }
+
+if [[ ! "$PROJECT_ID" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
+  err "PROJECT_ID inválido '${PROJECT_ID}': deve ter 6-30 caracteres [a-z0-9-], começar com letra minúscula e terminar com letra ou dígito."
+  exit 1
+fi
 
 validate_credentials_json() {
   local file="$1"
@@ -127,6 +152,7 @@ fi
 
 # 2. Obter e validar credentials.json (OAuth Desktop Client ID)
 mkdir -p -m 700 "$CONFIG_DIR"
+chmod 700 "$CONFIG_DIR"
 CREDENTIALS_DST="${CONFIG_DIR}/credentials.json"
 
 if [[ -n "$CREDENTIALS_SRC" ]]; then

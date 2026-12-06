@@ -1,7 +1,9 @@
 package tray
 
 import (
+	"context"
 	"fmt"
+	"html"
 	"os"
 	"sort"
 	"strings"
@@ -12,6 +14,8 @@ import (
 	"github.com/godbus/dbus/v5/prop"
 	"github.com/ronoaldo/driveway/internal/model"
 )
+
+const maxTooltipFieldRunes = 300
 
 const (
 	// SNIPath is the D-Bus object path for org.kde.StatusNotifierItem.
@@ -131,8 +135,11 @@ func (s *StatusNotifierItem) Register(conn *dbus.Conn) error {
 		s.mu.Unlock()
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), dbusCallTimeout)
+	defer cancel()
+
 	obj := conn.Object(WatcherBusName, WatcherPath)
-	call := obj.Call(WatcherInterface+".RegisterStatusNotifierItem", 0, busName)
+	call := obj.CallWithContext(ctx, WatcherInterface+".RegisterStatusNotifierItem", 0, busName)
 	if call.Err != nil {
 		return fmt.Errorf("tray: register StatusNotifierItem (%s): %w", busName, call.Err)
 	}
@@ -252,7 +259,8 @@ func FormatToolTip(snap model.StatusSnapshot) ToolTip {
 	}
 }
 
-// FormatStatusSubtitle returns the localized PT-BR tooltip subtitle for snap.
+// FormatStatusSubtitle returns the localized PT-BR tooltip subtitle for snap,
+// escaping HTML/RichText markup and truncating long untrusted fields.
 func FormatStatusSubtitle(snap model.StatusSnapshot) string {
 	switch snap.State {
 	case model.StateIdle:
@@ -260,16 +268,16 @@ func FormatStatusSubtitle(snap model.StatusSnapshot) string {
 			return fmt.Sprintf("Sincronizado (%d contas)", len(snap.Accounts))
 		}
 		if len(snap.Accounts) == 1 {
-			if email := strings.TrimSpace(snap.Accounts[0].Email); email != "" {
+			if email := escapeTooltipField(snap.Accounts[0].Email); email != "" {
 				return fmt.Sprintf("Sincronizado (%s)", email)
 			}
 		}
-		if email := strings.TrimSpace(snap.AccountEmail); email != "" {
+		if email := escapeTooltipField(snap.AccountEmail); email != "" {
 			return fmt.Sprintf("Sincronizado (%s)", email)
 		}
 		return "Sincronizado"
 	case model.StateSyncing:
-		file := strings.TrimSpace(snap.CurrentFile)
+		file := escapeTooltipField(snap.CurrentFile)
 		switch {
 		case file != "" && snap.ProgressTotal > 0:
 			return fmt.Sprintf("Sincronizando: %s (%d/%d)", file, snap.ProgressDone, snap.ProgressTotal)
@@ -283,18 +291,26 @@ func FormatStatusSubtitle(snap model.StatusSnapshot) string {
 	case model.StatePaused:
 		return "Pausado"
 	case model.StateError:
-		if msg := strings.TrimSpace(snap.LastError); msg != "" {
+		if msg := escapeTooltipField(snap.LastError); msg != "" {
 			return fmt.Sprintf("Erro: %s", msg)
 		}
 		return "Erro na sincronização"
 	case model.StateUnauth:
 		return "Não conectado"
 	default:
-		if msg := strings.TrimSpace(snap.LastError); msg != "" {
+		if msg := escapeTooltipField(snap.LastError); msg != "" {
 			return fmt.Sprintf("Desconectado: %s", msg)
 		}
 		return "Desconectado"
 	}
+}
+
+func escapeTooltipField(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return ""
+	}
+	return html.EscapeString(truncateRunes(trimmed, maxTooltipFieldRunes))
 }
 
 func (s *StatusNotifierItem) propSpec(pixmaps []IconPixmap, tip ToolTip) prop.Map {

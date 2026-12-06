@@ -279,3 +279,73 @@ func TestLogger_ConcurrentWritesAndRotation(t *testing.T) {
 		}
 	}
 }
+
+func TestLogger_EscapesBackslashesAndRecoversAfterRotationFailure(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "audit.log")
+	ts := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	l, err := NewLoggerWithLimits(logPath, 70, 2)
+	if err != nil {
+		t.Fatalf("NewLoggerWithLimits() error = %v", err)
+	}
+	defer l.Close()
+
+	// Backslashes must be escaped as \\ so literal \t cannot forge a column.
+	if err := l.Log(model.ActivityEntry{
+		Timestamp: ts,
+		Action:    "sync",
+		Path:      `dir\with\slash\tname`,
+		Detail:    `ok\\done`,
+	}); err != nil {
+		t.Fatalf("Log 1 error = %v", err)
+	}
+
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	line := strings.TrimSuffix(string(raw), "\n")
+	if cols := strings.Split(line, "\t"); len(cols) != 4 {
+		t.Fatalf("expected 4 columns, got %d: %q", len(cols), line)
+	}
+	if !strings.Contains(line, `dir\\with\\slash\\tname`) {
+		t.Fatalf("backslash was not escaped in %q", line)
+	}
+
+	// Block rotation by creating a non-empty directory at the oldest backup (logPath+".2")
+	// so os.Remove(oldest) inside rotateLocked fails transiently after closing l.file.
+	blocker := logPath + ".2"
+	if err := os.MkdirAll(filepath.Join(blocker, "keep"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rotErr := l.Log(model.ActivityEntry{
+		Timestamp: ts.Add(time.Second),
+		Action:    "upload",
+		Path:      "trigger-rotate.txt",
+		Detail:    "should fail rotation transiently",
+	})
+	if rotErr == nil || errors.Is(rotErr, ErrClosed) {
+		t.Fatalf("expected non-ErrClosed rotation error, got %v", rotErr)
+	}
+
+	// Remove blocker; subsequent Log must reopen and recover instead of returning ErrClosed.
+	if err := os.RemoveAll(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Log(model.ActivityEntry{
+		Timestamp: ts.Add(2 * time.Second),
+		Action:    "upload",
+		Path:      "recovered.txt",
+		Detail:    "ok",
+	}); err != nil {
+		t.Fatalf("expected recovery after transient rotation failure, got %v", err)
+	}
+	after, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read recovered log: %v", err)
+	}
+	if !strings.Contains(string(after), "recovered.txt") {
+		t.Fatalf("expected recovered.txt in active log, got %q", string(after))
+	}
+}

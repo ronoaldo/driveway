@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1635,6 +1636,95 @@ func TestShallowSelectiveSyncAndSyncRootFiles(t *testing.T) {
 		node, err := h.store.GetNodeByDriveID(ctx, childA.ID)
 		if err != nil || node == nil || node.ParentDriveID != parent.ID {
 			t.Fatalf("expected ChildA ParentDriveID=%q after expansion, got %+v err=%v", parent.ID, node, err)
+		}
+	})
+}
+
+func TestReconcile_SecurityAndIntegrityRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("symlink_escape_blocked_on_pull", func(t *testing.T) {
+		h := newHarness(t, nil)
+		outside := t.TempDir()
+
+		// Create a symlink directory inside LocalRoot/<email>/Drive pointing outside.
+		driveDir := filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("")))
+		if err := os.MkdirAll(driveDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(driveDir, "Escaped")); err != nil {
+			t.Fatal(err)
+		}
+
+		sub := h.srv.AddFolder("Escaped", "root")
+		h.srv.AddFile("pwned.txt", sub.ID, "text/plain", []byte("evil"))
+
+		if err := h.engine.SyncOnce(ctx); err == nil {
+			t.Fatal("expected SyncOnce to fail when encountering symlink folder under LocalRoot")
+		}
+		if _, statErr := os.Stat(filepath.Join(outside, "pwned.txt")); !os.IsNotExist(statErr) {
+			t.Fatalf("file was written outside LocalRoot through symlink!")
+		}
+	})
+
+	t.Run("scanLocalShallow_continues_on_disappearing_file_and_ignores_fifo", func(t *testing.T) {
+		h := newHarness(t, func(c *model.Config) {
+			c.SyncAllMyDrive = false
+			c.SyncRootFiles = true
+		})
+
+		// Seed two files in Drive root and sync them locally.
+		h.srv.AddFile("keep_a.txt", "root", "text/plain", []byte("alpha"))
+		h.srv.AddFile("keep_z.txt", "root", "text/plain", []byte("omega"))
+		h.syncOnce()
+
+		driveAbs := filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("")))
+		// Place a FIFO in the shallow directory; scanLocalShallow must ignore it without hanging.
+		fifoPath := filepath.Join(driveAbs, "00_pipe.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("Mkfifo: %v", err)
+		}
+
+		// Concurrently create and delete a transient file while running shallow scans;
+		// disappearing entries must continue (not abort and trash keep_z.txt!).
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			tmp := filepath.Join(driveAbs, "m_transient.tmp")
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = os.WriteFile(tmp, []byte("x"), 0o644)
+					_ = os.Remove(tmp)
+				}
+			}
+		}()
+
+		for i := 0; i < 5; i++ {
+			h.syncOnce()
+			if got := h.readLocal(myDriveRel("keep_z.txt")); got != "omega" {
+				close(stop)
+				<-done
+				t.Fatalf("keep_z.txt was lost on iteration %d", i)
+			}
+		}
+		close(stop)
+		<-done
+	})
+
+	t.Run("max_recursion_depth_enforced", func(t *testing.T) {
+		h := newHarness(t, nil)
+		parentID := "root"
+		for i := 0; i < 68; i++ {
+			f := h.srv.AddFolder(fmt.Sprintf("lvl-%02d", i), parentID)
+			parentID = f.ID
+		}
+		err := h.engine.SyncOnce(ctx)
+		if err == nil || !strings.Contains(err.Error(), "max depth") {
+			t.Fatalf("expected max depth error, got %v", err)
 		}
 	})
 }
