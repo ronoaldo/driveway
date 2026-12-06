@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,7 +62,8 @@ func Open(dbPath string) (*Store, error) {
 		}
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
+	dsn := buildSQLiteDSN(dbPath, inMemory)
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store: open sqlite: %w", err)
 	}
@@ -77,18 +79,6 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("store: ping sqlite: %w", err)
 	}
 
-	if !inMemory {
-		if _, err := db.Exec(`PRAGMA journal_mode=WAL;`); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("store: set WAL journal mode: %w", err)
-		}
-	}
-
-	if _, err := db.Exec(`PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;`); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("store: configure pragmas: %w", err)
-	}
-
 	if _, err := db.Exec(schemaSQL); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: apply schema: %w", err)
@@ -100,6 +90,34 @@ func Open(dbPath string) (*Store, error) {
 	}
 
 	return &Store{db: db}, nil
+}
+
+func buildSQLiteDSN(dbPath string, inMemory bool) string {
+	params := []string{
+		"_pragma=busy_timeout(10000)",
+		"_pragma=foreign_keys(1)",
+		"_txlock=immediate",
+	}
+	if !inMemory {
+		params = append(params, "_pragma=journal_mode(WAL)")
+	}
+	query := strings.Join(params, "&")
+
+	if strings.HasPrefix(strings.ToLower(dbPath), "file:") {
+		if strings.Contains(dbPath, "?") {
+			return dbPath + "&" + query
+		}
+		return dbPath + "?" + query
+	}
+	if inMemory {
+		return "file::memory:?" + query
+	}
+	u := url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(dbPath),
+		RawQuery: query,
+	}
+	return u.String()
 }
 
 func runMigrations(db *sql.DB) error {
