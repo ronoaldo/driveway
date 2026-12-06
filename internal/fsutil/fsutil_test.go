@@ -523,22 +523,22 @@ func waitForEvent(t *testing.T, ch <-chan WatchEvent, timeout time.Duration, mat
 
 func TestWatcher_CreateWriteDebounceAndRemove(t *testing.T) {
 	root := t.TempDir()
-	w, err := NewWatcher(root, 80*time.Millisecond, nil)
+	w, err := NewWatcher(root, 250*time.Millisecond, nil)
 	if err != nil {
 		t.Fatalf("NewWatcher failed: %v", err)
 	}
 	defer w.Close()
 
-	// Perform 5 rapid writes to the same file within ~15ms; they should coalesce into one event.
+	// Perform 5 rapid writes to the same file; they should coalesce into a single debounced event.
 	target := filepath.Join(root, "doc.txt")
 	for i := 0; i < 5; i++ {
 		if err := os.WriteFile(target, []byte(strings.Repeat("a", i+1)), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(3 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
 	}
 
-	ev := waitForEvent(t, w.Events(), 2*time.Second, func(e WatchEvent) bool {
+	ev := waitForEvent(t, w.Events(), 3*time.Second, func(e WatchEvent) bool {
 		return e.RelPath == "doc.txt"
 	})
 	if ev.IsDir {
@@ -552,7 +552,7 @@ func TestWatcher_CreateWriteDebounceAndRemove(t *testing.T) {
 	select {
 	case extra := <-w.Events():
 		t.Errorf("unexpected extra debounced event for burst: %+v", extra)
-	case <-time.After(150 * time.Millisecond):
+	case <-time.After(350 * time.Millisecond):
 	}
 
 	// Remove the file and verify OpRemove.

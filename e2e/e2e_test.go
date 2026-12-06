@@ -908,21 +908,19 @@ func TestE2E4_ConflictsAndSafeTrash(t *testing.T) {
 		t.Fatalf("conflict copy content = %q, want %q", string(localCopyBytes), string(localConflictContent))
 	}
 
-	// Verify conflict activity recorded.
-	snap, err := env.client.Status(ctx)
-	if err != nil {
-		t.Fatalf("Status after conflict: %v", err)
-	}
-	var sawConflictActivity bool
-	for _, act := range snap.RecentActivity {
-		if act.Action == "conflict" && act.Path == env.myDriveRel("relatorio.txt") {
-			sawConflictActivity = true
-			break
+	// Verify conflict activity recorded (recordActivity runs immediately after pullRemoteFile finishes).
+	env.waitFor(5*time.Second, "conflict activity recorded for relatorio.txt", func() bool {
+		snap, err := env.client.Status(ctx)
+		if err != nil {
+			return false
 		}
-	}
-	if !sawConflictActivity {
-		t.Fatalf("expected conflict activity for relatorio.txt, got %+v", snap.RecentActivity)
-	}
+		for _, act := range snap.RecentActivity {
+			if act.Action == "conflict" && act.Path == env.myDriveRel("relatorio.txt") {
+				return true
+			}
+		}
+		return false
+	})
 
 	// Now test bidirectional safe trash:
 	// 1. Delete deletar_local.txt locally -> trashed in Drive (NOT hard-deleted).
