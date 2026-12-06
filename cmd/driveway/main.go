@@ -227,7 +227,8 @@ func (a *cliApp) cmdDaemon(ctx context.Context, globalSocket string, args []stri
 	}
 	if errors.Is(err, daemon.ErrRestartRequested) {
 		logger.Printf("reiniciando daemon com o binário atualizado...")
-		return fsutil.ReexecSelf("", os.Args, os.Environ())
+		env := reexecDaemonEnv(os.Environ(), d.WebUIURL(), d.WebUIToken())
+		return fsutil.ReexecSelf("", os.Args, env)
 	}
 	if err != nil {
 		return err
@@ -1209,4 +1210,34 @@ func redactWebUIURL(raw string) string {
 		return raw
 	}
 	return fmt.Sprintf("%s://%s", u.Scheme, u.Host)
+}
+
+// reexecDaemonEnv preserves the active Web UI loopback address and session token
+// across an in-place daemon re-exec so any open UI window reconnects seamlessly.
+func reexecDaemonEnv(base []string, webUIURL, webUIToken string) []string {
+	overrides := map[string]string{}
+	if u, err := url.Parse(webUIURL); err == nil && u.Host != "" {
+		overrides["DRIVEWAY_WEBUI_ADDR"] = u.Host
+	}
+	if strings.TrimSpace(webUIToken) != "" {
+		overrides["DRIVEWAY_WEBUI_TOKEN"] = webUIToken
+	}
+	if len(overrides) == 0 {
+		return base
+	}
+
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok {
+			if _, replaced := overrides[k]; replaced {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	for k, v := range overrides {
+		out = append(out, k+"="+v)
+	}
+	return out
 }

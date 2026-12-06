@@ -660,3 +660,34 @@ func TestTrayUILauncher(t *testing.T) {
 		}
 	})
 }
+
+func TestReexecDaemonEnv(t *testing.T) {
+	base := []string{
+		"PATH=/usr/bin",
+		"DRIVEWAY_WEBUI_ADDR=127.0.0.1:9999",
+		"DRIVEWAY_WEBUI_TOKEN=old-token",
+	}
+	got := reexecDaemonEnv(base, "http://127.0.0.1:38337/auth?token=new-secret", "new-secret")
+
+	envMap := make(map[string]string, len(got))
+	for _, entry := range got {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			t.Fatalf("malformed env entry %q", entry)
+		}
+		if _, dup := envMap[k]; dup {
+			t.Fatalf("duplicate env key %q in %v", k, got)
+		}
+		envMap[k] = v
+	}
+
+	if envMap["PATH"] != "/usr/bin" {
+		t.Fatalf("PATH = %q, want /usr/bin", envMap["PATH"])
+	}
+	if envMap["DRIVEWAY_WEBUI_ADDR"] != "127.0.0.1:38337" {
+		t.Fatalf("DRIVEWAY_WEBUI_ADDR = %q, want 127.0.0.1:38337", envMap["DRIVEWAY_WEBUI_ADDR"])
+	}
+	if envMap["DRIVEWAY_WEBUI_TOKEN"] != "new-secret" {
+		t.Fatalf("DRIVEWAY_WEBUI_TOKEN = %q, want new-secret", envMap["DRIVEWAY_WEBUI_TOKEN"])
+	}
+}

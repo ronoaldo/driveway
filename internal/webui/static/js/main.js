@@ -94,13 +94,12 @@ function initUpdateBanner() {
   btn?.addEventListener("click", async () => {
     btn.disabled = true;
     btn.textContent = "Reiniciando...";
+    state.restarting = true;
     try {
       await apiRequest("/api/v1/restart", { method: "POST" });
-      showToast(
-        "Reiniciando o serviço driveway... Se o painel não reconectar automaticamente, reabra pela bandeja.",
-        "info"
-      );
+      showToast("Reiniciando o serviço driveway...", "info");
     } catch (err) {
+      state.restarting = false;
       btn.disabled = false;
       btn.textContent = "Reiniciar agora";
       showToast(`Erro ao reiniciar o serviço: ${err.message}`, "error");
@@ -250,6 +249,10 @@ function connectEvents() {
   es.onopen = () => {
     state.sseReconnectDelay = 1000;
     updateSseIndicator(true);
+    if (state.restarting) {
+      state.restarting = false;
+      window.location.reload();
+    }
   };
 
   es.onerror = () => {
