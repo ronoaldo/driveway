@@ -142,7 +142,8 @@ type StatusSnapshot struct {
 	PendingCount   int             `json:"pending_count"`
 	LastSyncAt     *time.Time      `json:"last_sync_at,omitempty"`
 	LastError      string          `json:"last_error,omitempty"`
-	AutostartOn    bool            `json:"autostart_on"`
-	Accounts       []AccountStatus `json:"accounts,omitempty"`
+	AutostartOn     bool            `json:"autostart_on"`
+	UpdateAvailable bool            `json:"update_available,omitempty"`
+	Accounts        []AccountStatus `json:"accounts,omitempty"`
 	RecentActivity []ActivityEntry `json:"recent_activity"`
 }

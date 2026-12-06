@@ -24,12 +24,14 @@ const (
 	MenuIDOpenFolder int32 = 4
 	MenuIDSeparator  int32 = 5
 	MenuIDQuit       int32 = 6
+	MenuIDRestart    int32 = 7
 
 	labelOpenUI     = "Abrir driveway (Painel)"
 	labelSyncNow    = "Sincronizar Agora"
 	labelPauseSync  = "Pausar Sincronização"
 	labelResumeSync = "Retomar Sincronização"
 	labelOpenFolder = "Abrir Pasta Local"
+	labelRestartApp = "Reiniciar para aplicar atualização"
 	labelQuitTray   = "Sair do Ícone"
 )
 
@@ -52,16 +54,18 @@ type MenuCallbacks struct {
 	OnSyncNow     func()
 	OnTogglePause func()
 	OnOpenFolder  func()
+	OnRestart     func()
 	OnQuit        func()
 }
 
 // Menu implements com.canonical.dbusmenu for the system tray context menu.
 type Menu struct {
-	mu       sync.RWMutex
-	conn     *dbus.Conn
-	cb       MenuCallbacks
-	paused   bool
-	revision uint32
+	mu              sync.RWMutex
+	conn            *dbus.Conn
+	cb              MenuCallbacks
+	paused          bool
+	updateAvailable bool
+	revision        uint32
 }
 
 // NewMenu creates a new Menu instance. conn may be nil for offline unit testing.
@@ -125,6 +129,33 @@ func (m *Menu) SetState(state model.SyncState) bool {
 	return m.SetPaused(state == model.StatePaused)
 }
 
+// SetUpdateAvailable toggles visibility of the "Restart to apply update" menu item.
+// When the flag changes, it increments the layout revision and emits LayoutUpdated.
+func (m *Menu) SetUpdateAvailable(available bool) bool {
+	m.mu.Lock()
+	if m.updateAvailable == available {
+		m.mu.Unlock()
+		return false
+	}
+	m.updateAvailable = available
+	m.revision++
+	rev := m.revision
+	conn := m.conn
+	m.mu.Unlock()
+
+	if conn != nil {
+		_ = conn.Emit(MenuPath, MenuInterface+".LayoutUpdated", rev, MenuIDRoot)
+	}
+	return true
+}
+
+// UpdateAvailable reports whether the restart-for-update menu item is currently shown.
+func (m *Menu) UpdateAvailable() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.updateAvailable
+}
+
 // IsPaused reports whether the menu currently displays the paused state.
 func (m *Menu) IsPaused() bool {
 	m.mu.RLock()
@@ -143,6 +174,7 @@ func (m *Menu) Revision() uint32 {
 func (m *Menu) GetLayout(parentId int32, recursionDepth int32, propertyNames []string) (uint32, MenuLayout, *dbus.Error) {
 	m.mu.RLock()
 	paused := m.paused
+	updateAvail := m.updateAvailable
 	rev := m.revision
 	m.mu.RUnlock()
 
@@ -150,7 +182,7 @@ func (m *Menu) GetLayout(parentId int32, recursionDepth int32, propertyNames []s
 		rootProps := filterProps(itemProps(MenuIDRoot, paused), propertyNames)
 		children := make([]dbus.Variant, 0)
 		if recursionDepth != 0 {
-			for _, id := range menuChildIDs() {
+			for _, id := range menuChildIDs(updateAvail) {
 				child := MenuLayout{
 					ID:       id,
 					Props:    filterProps(itemProps(id, paused), propertyNames),
@@ -182,11 +214,12 @@ func (m *Menu) GetLayout(parentId int32, recursionDepth int32, propertyNames []s
 func (m *Menu) GetGroupProperties(ids []int32, propertyNames []string) ([]MenuItemProps, *dbus.Error) {
 	m.mu.RLock()
 	paused := m.paused
+	updateAvail := m.updateAvailable
 	m.mu.RUnlock()
 
 	targetIDs := ids
 	if len(targetIDs) == 0 {
-		targetIDs = allMenuIDs()
+		targetIDs = allMenuIDs(updateAvail)
 	}
 
 	out := make([]MenuItemProps, 0, len(targetIDs))
@@ -240,6 +273,8 @@ func (m *Menu) Event(id int32, eventId string, data dbus.Variant, timestamp uint
 		fn = cb.OnTogglePause
 	case MenuIDOpenFolder:
 		fn = cb.OnOpenFolder
+	case MenuIDRestart:
+		fn = cb.OnRestart
 	case MenuIDQuit:
 		fn = cb.OnQuit
 	}
@@ -304,27 +339,23 @@ func (m *Menu) introspectNode(spec prop.Map) *introspect.Node {
 	}
 }
 
-func menuChildIDs() []int32 {
-	return []int32{
+func menuChildIDs(updateAvailable bool) []int32 {
+	ids := make([]int32, 0, 7)
+	if updateAvailable {
+		ids = append(ids, MenuIDRestart)
+	}
+	return append(ids,
 		MenuIDOpenUI,
 		MenuIDSyncNow,
 		MenuIDToggle,
 		MenuIDOpenFolder,
 		MenuIDSeparator,
 		MenuIDQuit,
-	}
+	)
 }
 
-func allMenuIDs() []int32 {
-	return []int32{
-		MenuIDRoot,
-		MenuIDOpenUI,
-		MenuIDSyncNow,
-		MenuIDToggle,
-		MenuIDOpenFolder,
-		MenuIDSeparator,
-		MenuIDQuit,
-	}
+func allMenuIDs(updateAvailable bool) []int32 {
+	return append([]int32{MenuIDRoot}, menuChildIDs(updateAvailable)...)
 }
 
 func itemProps(id int32, paused bool) map[string]dbus.Variant {
@@ -333,6 +364,8 @@ func itemProps(id int32, paused bool) map[string]dbus.Variant {
 		return map[string]dbus.Variant{
 			"children-display": dbus.MakeVariant("submenu"),
 		}
+	case MenuIDRestart:
+		return standardItemProps(labelRestartApp)
 	case MenuIDOpenUI:
 		return standardItemProps(labelOpenUI)
 	case MenuIDSyncNow:

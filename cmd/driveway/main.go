@@ -23,6 +23,7 @@ import (
 	"github.com/ronoaldo/driveway/internal/config"
 	"github.com/ronoaldo/driveway/internal/daemon"
 	"github.com/ronoaldo/driveway/internal/desktopui"
+	"github.com/ronoaldo/driveway/internal/fsutil"
 	"github.com/ronoaldo/driveway/internal/ipc"
 	"github.com/ronoaldo/driveway/internal/model"
 	"github.com/ronoaldo/driveway/internal/tray"
@@ -224,6 +225,10 @@ func (a *cliApp) cmdDaemon(ctx context.Context, globalSocket string, args []stri
 	if errors.Is(err, ipc.ErrAlreadyRunning) {
 		return fmt.Errorf("o daemon já está em execução no socket %s", d.SocketPath())
 	}
+	if errors.Is(err, daemon.ErrRestartRequested) {
+		logger.Printf("reiniciando daemon com o binário atualizado...")
+		return fsutil.ReexecSelf("", os.Args, os.Environ())
+	}
 	if err != nil {
 		return err
 	}
@@ -340,7 +345,11 @@ func (a *cliApp) cmdTray(ctx context.Context, globalSocket string, args []string
 		SocketPath: sock,
 		OpenURL:    newTrayUILauncher(sock, a.openURL),
 	})
-	return runner.Run(sigCtx)
+	err = runner.Run(sigCtx)
+	if errors.Is(err, tray.ErrRestartRequested) {
+		return fsutil.ReexecSelf("", os.Args, os.Environ())
+	}
+	return err
 }
 
 func (a *cliApp) cmdUI(ctx context.Context, globalSocket string, args []string) error {

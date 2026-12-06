@@ -7,12 +7,18 @@ import (
 	"log"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/godbus/dbus/v5"
+	"github.com/ronoaldo/driveway/internal/fsutil"
 	"github.com/ronoaldo/driveway/internal/ipc"
 	"github.com/ronoaldo/driveway/internal/model"
 )
+
+// ErrRestartRequested is returned by Runner.Run when the tray exited cleanly
+// to re-exec itself with an upgraded binary.
+var ErrRestartRequested = errors.New("tray: restart requested")
 
 const (
 	initialReconnectBackoff = 1 * time.Second
@@ -22,9 +28,11 @@ const (
 
 // Options configures the KDE Plasma system tray runner.
 type Options struct {
-	SocketPath string
-	OpenURL    func(string) error
-	OpenFolder func(string) error
+	SocketPath          string
+	ExecPath            string
+	BinaryWatchInterval time.Duration
+	OpenURL             func(string) error
+	OpenFolder          func(string) error
 }
 
 // Runner manages the KDE Plasma StatusNotifierItem tray icon, DBusMenu context menu,
@@ -33,13 +41,17 @@ type Runner struct {
 	opts     Options
 	notifier *NotificationTracker
 
-	mu         sync.RWMutex
-	lastStatus model.StatusSnapshot
-	sni        *StatusNotifierItem
-	menu       *Menu
-	client     *ipc.Client
-	conn       *dbus.Conn
-	notifyFn   func(summary, body string) error
+	mu                 sync.RWMutex
+	lastStatus         model.StatusSnapshot
+	sni                *StatusNotifierItem
+	menu               *Menu
+	client             *ipc.Client
+	conn               *dbus.Conn
+	runCancel          context.CancelFunc
+	notifyFn           func(summary, body string) error
+	updateNotified     atomic.Bool
+	localBinaryUpdated atomic.Bool
+	restartRequested   atomic.Bool
 }
 
 // New creates a new tray Runner with sensible defaults for OpenURL and OpenFolder.
@@ -88,6 +100,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		OnSyncNow:     func() { spawn(r.handleSyncNow) },
 		OnTogglePause: func() { spawn(r.handleTogglePause) },
 		OnOpenFolder:  func() { spawn(r.handleOpenFolder) },
+		OnRestart:     func() { spawn(r.handleRestart) },
 		OnQuit:        runCancel,
 	})
 
@@ -102,6 +115,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	r.client = client
 	r.menu = menu
 	r.sni = sni
+	r.runCancel = runCancel
 	r.lastStatus = initial
 	r.notifyFn = func(summary, body string) error {
 		return SendNotification(conn, summary, body)
@@ -125,7 +139,21 @@ func (r *Runner) Run(ctx context.Context) error {
 		watchStatusNotifierWatcher(runCtx, conn, sni)
 	}()
 
+	if watcher, wErr := fsutil.NewBinaryWatcher(r.opts.ExecPath); wErr == nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			watcher.Watch(runCtx, r.opts.BinaryWatchInterval, func() {
+				r.localBinaryUpdated.Store(true)
+				r.notifyUpdateAvailable(runCtx)
+			})
+		}()
+	}
+
 	r.ipcLoop(runCtx, client)
+	if r.restartRequested.Load() {
+		return ErrRestartRequested
+	}
 	return nil
 }
 
@@ -214,6 +242,15 @@ func (r *Runner) handleStatusEvent(ctx context.Context, snap model.StatusSnapsho
 	}
 	if menu != nil {
 		menu.SetState(snap.State)
+	}
+
+	if snap.UpdateAvailable {
+		r.notifyUpdateAvailable(ctx)
+	} else if r.localBinaryUpdated.Load() {
+		// Daemon already restarted with the upgraded binary (e.g., via Web UI);
+		// re-exec the tray process as well so both run the new version.
+		r.requestSelfRestart()
+		return
 	}
 
 	if !r.notifier.Seeded() {
@@ -335,6 +372,48 @@ func (r *Runner) handleOpenFolder(ctx context.Context) {
 	}
 	if err := r.opts.OpenFolder(snap.LocalRoot); err != nil {
 		log.Printf("tray: failed to open local folder (%s): %v", snap.LocalRoot, err)
+	}
+}
+
+func (r *Runner) notifyUpdateAvailable(ctx context.Context) {
+	r.mu.RLock()
+	menu := r.menu
+	r.mu.RUnlock()
+
+	if menu != nil {
+		menu.SetUpdateAvailable(true)
+	}
+	if r.updateNotified.CompareAndSwap(false, true) {
+		r.dispatchNotification(ctx, Notification{
+			Summary: "driveway: atualização instalada",
+			Body:    "Uma nova versão está disponível. Clique em \"Reiniciar para aplicar atualização\" no menu da bandeja ou no painel.",
+		})
+	}
+}
+
+func (r *Runner) handleRestart(ctx context.Context) {
+	r.mu.RLock()
+	client := r.client
+	r.mu.RUnlock()
+
+	if client != nil {
+		reqCtx, cancel := context.WithTimeout(ctx, ipcActionTimeout)
+		if err := client.Restart(reqCtx); err != nil {
+			log.Printf("tray: daemon restart request failed: %v", err)
+		}
+		cancel()
+	}
+
+	r.requestSelfRestart()
+}
+
+func (r *Runner) requestSelfRestart() {
+	r.restartRequested.Store(true)
+	r.mu.RLock()
+	cancel := r.runCancel
+	r.mu.RUnlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 

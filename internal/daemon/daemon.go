@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ronoaldo/driveway/internal/audit"
@@ -35,6 +36,10 @@ const (
 	kvAccountEmail       = "account_email"
 )
 
+// ErrRestartRequested is returned by Daemon.Start when the daemon exited cleanly
+// in response to a Restart() request and should be re-executed by the caller.
+var ErrRestartRequested = errors.New("daemon: restart requested")
+
 // Options configures a Daemon instance.
 type Options struct {
 	Paths                     config.Paths
@@ -48,6 +53,7 @@ type Options struct {
 	HTTPClient                *http.Client
 	TrashDataHome             string
 	Debounce                  time.Duration
+	BinaryWatchInterval       time.Duration
 	Now                       func() time.Time
 	DisableAutostartSystemctl bool
 }
@@ -90,13 +96,16 @@ type Daemon struct {
 	webUIToken   string
 	started      bool
 	runCtx       context.Context
-	runCancel    context.CancelFunc
-	authCancel   context.CancelFunc
+	runCancel        context.CancelFunc
+	authCancel       context.CancelFunc
+	updateAvailable  atomic.Bool
+	restartRequested atomic.Bool
 }
 
 var (
 	_ ipc.Controller        = (*Daemon)(nil)
 	_ ipc.AccountController = (*Daemon)(nil)
+	_ ipc.RestartController = (*Daemon)(nil)
 )
 
 // New constructs and wires a new Daemon without starting its background loops.
@@ -262,6 +271,20 @@ func (d *Daemon) Start(ctx context.Context) error {
 		d.startAccountEngine(rt)
 	}
 
+	// 3b. Monitor the running executable on disk so package upgrades can be applied safely.
+	if watcher, wErr := fsutil.NewBinaryWatcher(d.opts.ExecPath); wErr == nil {
+		d.wg.Add(1)
+		go func() {
+			defer d.wg.Done()
+			watcher.Watch(runCtx, d.opts.BinaryWatchInterval, func() {
+				if d.updateAvailable.CompareAndSwap(false, true) {
+					log.Printf("daemon: nova versão detectada em %s; aguardando reinício do usuário", watcher.Path())
+					d.broadcastStatusSnapshot()
+				}
+			})
+		}()
+	}
+
 	// Signal readiness once both Web UI and IPC are accepting connections.
 	d.readyOnce.Do(func() {
 		close(d.readyCh)
@@ -297,6 +320,10 @@ func (d *Daemon) Start(ctx context.Context) error {
 
 	if err := d.closeStore(); err != nil && runErr == nil {
 		runErr = err
+	}
+
+	if runErr == nil && d.restartRequested.Load() {
+		return ErrRestartRequested
 	}
 
 	return runErr
@@ -1115,6 +1142,13 @@ func (d *Daemon) SetAutostart(_ context.Context, enabled bool) error {
 	return nil
 }
 
+// Restart requests a clean, asynchronous termination of the running daemon so
+// the caller can re-exec the upgraded binary in-place.
+func (d *Daemon) Restart(ctx context.Context) error {
+	d.restartRequested.Store(true)
+	return d.Shutdown(ctx)
+}
+
 // Shutdown requests a clean, asynchronous termination of the running daemon so
 // in-flight IPC/HTTP responses can finish flushing cleanly.
 func (d *Daemon) Shutdown(_ context.Context) error {
@@ -1462,13 +1496,14 @@ func (d *Daemon) buildStatusSnapshot(ctx context.Context, overrideID string, ove
 	d.mu.RUnlock()
 
 	snap := model.StatusSnapshot{
-		State:          model.StateUnauth,
-		LocalRoot:      localRoot,
-		WebUIURL:       webURL,
-		HasCredentials: hasCreds,
-		AutostartOn:    d.autostartMgr.IsEnabled(),
-		Accounts:       make([]model.AccountStatus, 0, len(rts)),
-		RecentActivity: []model.ActivityEntry{},
+		State:           model.StateUnauth,
+		LocalRoot:       localRoot,
+		WebUIURL:        webURL,
+		HasCredentials:  hasCreds,
+		AutostartOn:     d.autostartMgr.IsEnabled(),
+		UpdateAvailable: d.updateAvailable.Load(),
+		Accounts:        make([]model.AccountStatus, 0, len(rts)),
+		RecentActivity:  []model.ActivityEntry{},
 	}
 
 	if len(rts) == 0 {

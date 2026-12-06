@@ -268,6 +268,11 @@ func (c *Client) SetAutostart(ctx context.Context, enabled bool) error {
 	return c.doJSON(ctx, http.MethodPost, "/v1/autostart", AutostartRequest{Enabled: enabled}, nil)
 }
 
+// Restart requests the daemon to gracefully shut down and re-exec itself.
+func (c *Client) Restart(ctx context.Context) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/restart", nil, nil)
+}
+
 // Shutdown requests the daemon to shut down cleanly.
 func (c *Client) Shutdown(ctx context.Context) error {
 	return c.doJSON(ctx, http.MethodPost, "/v1/shutdown", nil, nil)

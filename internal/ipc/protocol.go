@@ -48,6 +48,12 @@ type Controller interface {
 	Shutdown(ctx context.Context) error
 }
 
+// RestartController optionally extends Controller with a graceful restart action
+// (for example, to re-exec the daemon after the binary has been upgraded on disk).
+type RestartController interface {
+	Restart(ctx context.Context) error
+}
+
 // AccountController optionally extends Controller with per-account operations for multi-account support.
 type AccountController interface {
 	ListAccounts(ctx context.Context) []model.AccountStatus

@@ -84,6 +84,7 @@ O pacote `.deb` instala automaticamente:
 - Inicialização automática da bandeja (`/etc/xdg/autostart/driveway-tray.desktop`)
 - Ícone SVG (`/usr/share/icons/hicolor/scalable/apps/driveway.svg`)
 - Unidade de serviço do usuário (`/usr/lib/systemd/user/drivewayd.service`)
+- Atualização automática dos caches de ícones e menu no pós-instalação (e detecção automática de binário atualizado pelo próprio app, oferecendo reinício seguro na bandeja e na interface web)
 
 Em seguida, habilite e inicie o serviço do daemon para o seu usuário (sem `sudo`):
 

@@ -658,3 +658,64 @@ func TestDrivewayBrandingAndPalette(t *testing.T) {
 		t.Fatalf("ColorStateError = %+v, want #E74C3C", ColorStateError)
 	}
 }
+
+func TestTrayUpdateAvailableMenuAndNotification(t *testing.T) {
+	var restarted bool
+	menu := NewMenu(nil, MenuCallbacks{
+		OnRestart: func() { restarted = true },
+	})
+
+	// Before update is available, MenuIDRestart must not appear in layout.
+	_, layout, dbusErr := menu.GetLayout(MenuIDRoot, -1, nil)
+	if dbusErr != nil {
+		t.Fatalf("GetLayout error: %v", dbusErr)
+	}
+	for _, childVar := range layout.Children {
+		child := childVar.Value().(MenuLayout)
+		if child.ID == MenuIDRestart {
+			t.Fatalf("MenuIDRestart should not be present before update is available")
+		}
+	}
+
+	var notes []string
+	r := New(Options{})
+	r.menu = menu
+	r.sni = NewStatusNotifierItem(nil, disconnectedStatus("init"), SNICallbacks{})
+	r.notifyFn = func(summary, body string) error {
+		notes = append(notes, summary+": "+body)
+		return nil
+	}
+
+	// First status with UpdateAvailable=true should add menu item and send one notification.
+	r.handleStatusEvent(context.Background(), model.StatusSnapshot{
+		State:           model.StateIdle,
+		UpdateAvailable: true,
+	})
+	// Second status with UpdateAvailable=true should not duplicate the notification.
+	r.handleStatusEvent(context.Background(), model.StatusSnapshot{
+		State:           model.StateIdle,
+		UpdateAvailable: true,
+	})
+
+	if !menu.UpdateAvailable() {
+		t.Fatalf("menu.UpdateAvailable() = false, want true")
+	}
+	if len(notes) != 1 {
+		t.Fatalf("update notifications sent = %d, want 1 (%v)", len(notes), notes)
+	}
+
+	_, updatedLayout, dbusErr := menu.GetLayout(MenuIDRoot, -1, nil)
+	if dbusErr != nil {
+		t.Fatalf("GetLayout after update error: %v", dbusErr)
+	}
+	if len(updatedLayout.Children) == 0 || updatedLayout.Children[0].Value().(MenuLayout).ID != MenuIDRestart {
+		t.Fatalf("expected MenuIDRestart as first menu item when update is available")
+	}
+
+	if evErr := menu.Event(MenuIDRestart, "clicked", dbus.MakeVariant(int32(0)), 0); evErr != nil {
+		t.Fatalf("Event(MenuIDRestart) error: %v", evErr)
+	}
+	if !restarted {
+		t.Fatalf("expected OnRestart callback to be invoked")
+	}
+}

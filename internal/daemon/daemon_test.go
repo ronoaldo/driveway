@@ -3,6 +3,7 @@ package daemon_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -991,5 +992,73 @@ func TestDaemonQAOptionsWiring(t *testing.T) {
 	wantRedirect := "http://localhost:" + cbPort + "/callback"
 	if got := parsedAuth.Query().Get("redirect_uri"); got != wantRedirect {
 		t.Fatalf("StartAuth redirect_uri = %q, want %q", got, wantRedirect)
+	}
+}
+
+func TestDaemonBinaryUpdateDetectionAndRestart(t *testing.T) {
+	paths := tempPaths(t)
+	binDir := t.TempDir()
+	fakeBin := filepath.Join(binDir, "driveway")
+	if err := os.WriteFile(fakeBin, []byte("v1-binary"), 0o755); err != nil {
+		t.Fatalf("write fake binary v1: %v", err)
+	}
+
+	d, cancel, errCh := startTestDaemon(t, daemon.Options{
+		Paths:                     paths,
+		ExecPath:                  fakeBin,
+		BinaryWatchInterval:       20 * time.Millisecond,
+		DisableAutostartSystemctl: true,
+	})
+	defer cancel()
+
+	client := ipc.NewClient(d.SocketPath())
+	defer client.Close()
+
+	ctx, ctxCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer ctxCancel()
+
+	initial, err := client.Status(ctx)
+	if err != nil {
+		t.Fatalf("initial Status failed: %v", err)
+	}
+	if initial.UpdateAvailable {
+		t.Fatalf("initial UpdateAvailable = true, want false")
+	}
+
+	// Simulate dpkg atomic binary upgrade.
+	tmpBin := filepath.Join(binDir, "driveway.new")
+	if err := os.WriteFile(tmpBin, []byte("v2-binary-upgraded"), 0o755); err != nil {
+		t.Fatalf("write fake binary v2: %v", err)
+	}
+	if err := os.Rename(tmpBin, fakeBin); err != nil {
+		t.Fatalf("rename upgraded binary: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		snap, err := client.Status(ctx)
+		if err != nil {
+			t.Fatalf("Status while waiting for update failed: %v", err)
+		}
+		if snap.UpdateAvailable {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for UpdateAvailable=true after binary replacement")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	if err := client.Restart(ctx); err != nil {
+		t.Fatalf("client.Restart failed: %v", err)
+	}
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, daemon.ErrRestartRequested) {
+			t.Fatalf("daemon.Start returned %v, want ErrRestartRequested", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for daemon exit after Restart")
 	}
 }

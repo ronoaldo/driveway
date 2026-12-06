@@ -75,6 +75,39 @@ function initTheme() {
   });
 }
 
+function renderUpdateBanner(snapshot) {
+  const banner = document.getElementById("update-banner");
+  const btn = document.getElementById("btn-restart-daemon");
+  if (!banner) {
+    return;
+  }
+  const available = Boolean(snapshot && snapshot.update_available);
+  banner.classList.toggle("hidden", !available);
+  if (btn && !available) {
+    btn.disabled = false;
+    btn.textContent = "Reiniciar agora";
+  }
+}
+
+function initUpdateBanner() {
+  const btn = document.getElementById("btn-restart-daemon");
+  btn?.addEventListener("click", async () => {
+    btn.disabled = true;
+    btn.textContent = "Reiniciando...";
+    try {
+      await apiRequest("/api/v1/restart", { method: "POST" });
+      showToast(
+        "Reiniciando o serviço driveway... Se o painel não reconectar automaticamente, reabra pela bandeja.",
+        "info"
+      );
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = "Reiniciar agora";
+      showToast(`Erro ao reiniciar o serviço: ${err.message}`, "error");
+    }
+  });
+}
+
 function renderStatus(snapshot) {
   if (!snapshot) {
     return;
@@ -85,6 +118,7 @@ function renderStatus(snapshot) {
     state.activities = snapshot.recent_activity.slice(0, MAX_ACTIVITY_ROWS);
   }
 
+  renderUpdateBanner(snapshot);
   renderOverview(snapshot);
   renderActivityAccountFilter();
   renderFolderAccountPills();
@@ -243,6 +277,7 @@ function connectEvents() {
 
 async function init() {
   initTheme();
+  initUpdateBanner();
   initLocalPicker();
   initUnselectDialog();
   initOverview({

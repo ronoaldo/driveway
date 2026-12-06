@@ -68,6 +68,14 @@
     <main class="app-main">
       <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
+      <div id="update-banner" class="update-banner hidden" role="status" aria-live="polite">
+        <div class="update-banner-copy">
+          <strong>Atualização instalada</strong>
+          <span class="muted">Uma nova versão do driveway foi instalada em disco. Reinicie o serviço para aplicá-la com segurança.</span>
+        </div>
+        <button type="button" id="btn-restart-daemon" class="btn btn-primary btn-sm">Reiniciar agora</button>
+      </div>
+
       <!-- View 1: Visão Geral -->
       <section id="view-overview" class="view-panel" aria-labelledby="nav-overview">
         <article id="onboarding-card" class="card onboarding-card hidden">

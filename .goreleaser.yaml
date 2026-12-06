@@ -62,3 +62,5 @@ nfpms:
         dst: /usr/lib/systemd/user/drivewayd.service
         file_info:
           mode: 0644
+    scripts:
+      postinstall: packaging/linux/postinstall.sh

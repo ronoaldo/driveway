@@ -214,6 +214,7 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("PUT /v1/folders/selected", s.handleSetSelectedFolders)
 	mux.HandleFunc("GET /v1/activity", s.handleListActivity)
 	mux.HandleFunc("POST /v1/autostart", s.handleSetAutostart)
+	mux.HandleFunc("POST /v1/restart", s.handleRestart)
 	mux.HandleFunc("POST /v1/shutdown", s.handleShutdown)
 	return mux
 }
@@ -572,6 +573,19 @@ func (s *Server) handleSetAutostart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.ctrl.SetAutostart(r.Context(), req.Enabled); err != nil {
+		writeControllerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, OKResponse{OK: true})
+}
+
+func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
+	rc, ok := s.ctrl.(RestartController)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, errors.New("ipc: restart unsupported"))
+		return
+	}
+	if err := rc.Restart(r.Context()); err != nil {
 		writeControllerError(w, err)
 		return
 	}
