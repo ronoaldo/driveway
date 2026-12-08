@@ -44,10 +44,10 @@ const (
 )
 
 type cliApp struct {
-	stdout      io.Writer
-	stderr      io.Writer
-	openURL     func(string) error
-	openUI      func(context.Context, string, desktopui.Options) error
+	stdout        io.Writer
+	stderr        io.Writer
+	openURL       func(string) error
+	openUI        func(context.Context, string, desktopui.Options) error
 	spawnDaemon   func(socketPath string) error
 	spawnTray     func(socketPath string) error
 	isTrayRunning func() (bool, bool)
@@ -55,10 +55,10 @@ type cliApp struct {
 
 func defaultCLIApp() *cliApp {
 	return &cliApp{
-		stdout:      os.Stdout,
-		stderr:      os.Stderr,
-		openURL:     openWithXDG,
-		openUI:      desktopui.Open,
+		stdout:        os.Stdout,
+		stderr:        os.Stderr,
+		openURL:       openWithXDG,
+		openUI:        desktopui.Open,
 		spawnDaemon:   spawnDetachedDaemon,
 		spawnTray:     spawnDetachedTray,
 		isTrayRunning: tray.IsRunning,

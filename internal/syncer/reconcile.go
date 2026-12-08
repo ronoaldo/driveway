@@ -1,8 +1,12 @@
 package syncer
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -45,6 +49,7 @@ type reconcileResult struct {
 	SucceededKeys   []string
 	RemoteItemCount int
 	LocalItemCount  int
+	UpdatedScopes   []syncScope
 }
 
 type reconcileParams struct {
@@ -160,6 +165,8 @@ type reconciler struct {
 	remote     *remoteTree
 	localDirs  map[string]*localItem
 	localFiles map[string]*localItem
+	probeDirs  map[string]*localItem
+	probeFiles map[string]*localItem
 
 	pathToFolderID    map[string]string
 	handledDriveIDs   map[string]bool
@@ -169,6 +176,7 @@ type reconciler struct {
 	importAllowedDirs map[string]bool
 	itemErrors        []itemError
 	succeededKeys     map[string]bool
+	scopesModified    bool
 
 	progressDone  int
 	progressTotal int
@@ -268,6 +276,16 @@ func reconcileWithResult(ctx context.Context, params reconcileParams) (reconcile
 	r.localDirs = localDirs
 	r.localFiles = localFiles
 
+	if err := r.ensureRemotelyTrashedScopes(); err != nil {
+		return reconcileResult{}, err
+	}
+	if err := r.reconcileRemoteScopeRenames(); err != nil {
+		return reconcileResult{}, err
+	}
+	r.seedScopePathToFolderID()
+	if err := r.reconcileLocalFolderRenames(); err != nil {
+		return reconcileResult{}, err
+	}
 	if err := r.ensureScopeRoots(); err != nil {
 		return reconcileResult{}, err
 	}
@@ -282,11 +300,16 @@ func reconcileWithResult(ctx context.Context, params reconcileParams) (reconcile
 	for k := range r.succeededKeys {
 		succeeded = append(succeeded, k)
 	}
+	var updatedScopes []syncScope
+	if r.scopesModified {
+		updatedScopes = slices.Clone(r.scopes)
+	}
 	return reconcileResult{
 		ItemErrors:      r.itemErrors,
 		SucceededKeys:   succeeded,
 		RemoteItemCount: len(r.remote.filesByID) + len(r.remote.foldersByID),
 		LocalItemCount:  len(r.localFiles),
+		UpdatedScopes:   updatedScopes,
 	}, nil
 }
 
@@ -1293,7 +1316,85 @@ func (r *reconciler) scanLocal() (map[string]*localItem, map[string]*localItem, 
 		}
 	}
 
+	probeDirs, probeFiles, err := r.scanMissingScopeSiblingCandidates(dirs)
+	if err != nil {
+		return nil, nil, err
+	}
+	r.probeDirs = probeDirs
+	r.probeFiles = probeFiles
+
 	return dirs, files, nil
+}
+
+func (r *reconciler) scanMissingScopeSiblingCandidates(dirs map[string]*localItem) (map[string]*localItem, map[string]*localItem, error) {
+	missingParents := make(map[string]bool)
+	for _, scope := range r.scopes {
+		if scope.IsRoot || scope.RemotelyTrashed || scope.LocalSubdir == "" {
+			continue
+		}
+		if _, exists := dirs[scope.LocalSubdir]; exists {
+			continue
+		}
+		pRel := parentRel(scope.LocalSubdir)
+		if pRel != "" {
+			missingParents[pRel] = true
+		}
+	}
+	if len(missingParents) == 0 {
+		return nil, nil, nil
+	}
+
+	probeDirs := make(map[string]*localItem)
+	probeFiles := make(map[string]*localItem)
+	parentKeys := make([]string, 0, len(missingParents))
+	for pRel := range missingParents {
+		parentKeys = append(parentKeys, pRel)
+	}
+	sort.Strings(parentKeys)
+
+	for _, pRel := range parentKeys {
+		pAbs, err := r.safeAbsPath(pRel)
+		if err != nil {
+			return nil, nil, err
+		}
+		entries, err := os.ReadDir(pAbs)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, nil, fmt.Errorf("syncer: read sibling candidates in %q: %w", pRel, err)
+		}
+		for _, d := range entries {
+			if err := r.ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+			if d.Type()&os.ModeSymlink != 0 || !d.IsDir() {
+				continue
+			}
+			candRel := joinRel(pRel, d.Name())
+			if r.matcher.Match(candRel, true) {
+				continue
+			}
+			if _, known := dirs[candRel]; known {
+				continue
+			}
+			if r.remote != nil && r.remote.byPath[candRel] != nil {
+				continue
+			}
+			if r.baseByPath[candRel] != nil {
+				continue
+			}
+			candAbs, err := r.safeAbsPath(candRel)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := r.scanLocalDir(candAbs, probeDirs, probeFiles); err != nil {
+				return nil, nil, fmt.Errorf("syncer: scan sibling candidate %q: %w", candRel, err)
+			}
+		}
+	}
+
+	return probeDirs, probeFiles, nil
 }
 
 func (r *reconciler) scanLocalShallow(scopeRel, scopeAbs string, scopeInfo os.FileInfo, dirs, files map[string]*localItem) error {
@@ -1414,8 +1515,127 @@ func (r *reconciler) scanLocalDir(rootAbs string, dirs, files map[string]*localI
 
 // --- Step 1: Scope root folders ---
 
-func (r *reconciler) ensureScopeRoots() error {
+func (r *reconciler) isRootScopeID(driveID string) bool {
+	for _, s := range r.scopes {
+		if s.IsRoot && s.DriveID == driveID {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *reconciler) isScopeRootID(driveID string) bool {
+	for _, s := range r.scopes {
+		if !s.IsRoot && s.DriveID == driveID {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *reconciler) seedScopePathToFolderID() {
+	for _, scope := range r.scopes {
+		if scope.RemotelyTrashed {
+			continue
+		}
+		if scope.IsRoot {
+			r.pathToFolderID[scope.LocalSubdir] = scope.DriveID
+			continue
+		}
+		if scope.LocalSubdir == "" {
+			r.pathToFolderID[scope.LocalSubdir] = scope.DriveID
+			continue
+		}
+		if _, exists := r.localDirs[scope.LocalSubdir]; exists {
+			r.pathToFolderID[scope.LocalSubdir] = scope.DriveID
+		}
+	}
+}
+
+func (r *reconciler) promoteProbeSubtree(prefix string) {
+	if prefix == "" {
+		return
+	}
+	for rel, item := range r.probeDirs {
+		if isUnderPrefix(rel, prefix) {
+			r.localDirs[rel] = item
+			delete(r.probeDirs, rel)
+		}
+	}
+	for rel, item := range r.probeFiles {
+		if isUnderPrefix(rel, prefix) {
+			r.localFiles[rel] = item
+			delete(r.probeFiles, rel)
+		}
+	}
+}
+
+func (r *reconciler) updateSelectedFoldersAfterScopeRename(driveID, shortcutID, newName, newParentID, oldFullRel, newFullRel string, isShared bool) error {
+	selected, err := r.store.ListSelectedFolders(r.ctx)
+	if err != nil {
+		return fmt.Errorf("syncer: list selected folders after scope rename: %w", err)
+	}
+
+	oldRaw := stripOriginPrefix(oldFullRel, r.accountEmail, isShared)
+	newRaw := stripOriginPrefix(newFullRel, r.accountEmail, isShared)
+
+	updated := make([]model.SelectedFolder, len(selected))
+	changed := false
+	for i, sf := range selected {
+		cur := sf
+		sfRaw := normalizeScopeSubdir(sf.LocalSubdir, sf.Name)
+		if sf.DriveID == driveID || (shortcutID != "" && sf.ShortcutID == shortcutID) {
+			if newName != "" {
+				cur.Name = newName
+			}
+			cur.LocalSubdir = newRaw
+			if newParentID != "" {
+				cur.ParentID = newParentID
+			}
+			changed = true
+		} else if sf.IsShared == isShared && oldRaw != "" && newRaw != "" && isUnderPrefix(sfRaw, oldRaw) && sfRaw != oldRaw {
+			suffix := strings.TrimPrefix(sfRaw, oldRaw)
+			cur.LocalSubdir = newRaw + suffix
+			changed = true
+		}
+		updated[i] = cur
+	}
+	if changed {
+		if err := r.store.ReplaceSelectedFolders(r.ctx, updated); err != nil {
+			return fmt.Errorf("syncer: persist renamed selected folders: %w", err)
+		}
+		r.scopesModified = true
+	}
+
+	for i := range r.scopes {
+		sc := &r.scopes[i]
+		if sc.IsRoot {
+			continue
+		}
+		if sc.DriveID == driveID || (shortcutID != "" && sc.ShortcutID == shortcutID) {
+			if newName != "" {
+				sc.Name = newName
+				sc.RemoteName = newName
+			}
+			if newParentID != "" {
+				sc.RemoteParentID = newParentID
+			}
+			sc.LocalSubdir = newFullRel
+			sc.RawLocalSubdir = newRaw
+			r.scopesModified = true
+		} else if sc.IsShared == isShared && oldFullRel != "" && newFullRel != "" && isUnderPrefix(sc.LocalSubdir, oldFullRel) && sc.LocalSubdir != oldFullRel {
+			suffix := strings.TrimPrefix(sc.LocalSubdir, oldFullRel)
+			sc.LocalSubdir = newFullRel + suffix
+			sc.RawLocalSubdir = stripOriginPrefix(sc.LocalSubdir, r.accountEmail, sc.IsShared)
+			r.scopesModified = true
+		}
+	}
+	return nil
+}
+
+func (r *reconciler) ensureRemotelyTrashedScopes() error {
 	var removedSelectedIDs map[string]bool
+	var keptScopes []syncScope
 	for _, scope := range r.scopes {
 		if scope.LocalSubdir != "" && !scope.IsRoot && r.remote.trashedScopeIDs[scope.DriveID] {
 			hasLocalChanges, err := r.localSubtreeHasChanges(scope.LocalSubdir)
@@ -1449,7 +1669,282 @@ func (r *reconciler) ensureScopeRoots() error {
 				if scope.ShortcutID != "" {
 					removedSelectedIDs[scope.ShortcutID] = true
 				}
+				r.scopesModified = true
 				continue
+			}
+		}
+		keptScopes = append(keptScopes, scope)
+	}
+	if len(removedSelectedIDs) > 0 {
+		r.scopes = keptScopes
+		if err := r.removeSelectedFoldersByID(removedSelectedIDs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *reconciler) removeSelectedFoldersByID(removedIDs map[string]bool) error {
+	if len(removedIDs) == 0 {
+		return nil
+	}
+	selected, err := r.store.ListSelectedFolders(r.ctx)
+	if err != nil {
+		return fmt.Errorf("syncer: list selected folders after deletion: %w", err)
+	}
+	kept := make([]model.SelectedFolder, 0, len(selected))
+	for _, sf := range selected {
+		if removedIDs[sf.DriveID] || (sf.ShortcutID != "" && removedIDs[sf.ShortcutID]) {
+			continue
+		}
+		kept = append(kept, sf)
+	}
+	if err := r.store.ReplaceSelectedFolders(r.ctx, kept); err != nil {
+		return fmt.Errorf("syncer: update selected folders after deletion: %w", err)
+	}
+	r.scopesModified = true
+	return nil
+}
+
+func (r *reconciler) reconcileRemoteScopeRenames() error {
+	hasPotential := false
+	for _, scope := range r.scopes {
+		if scope.IsRoot || scope.RemotelyTrashed || scope.LocalSubdir == "" || scope.RemoteName == "" {
+			continue
+		}
+		if scope.Name != "" && scope.RemoteName != scope.Name {
+			hasPotential = true
+			break
+		}
+		if b := r.baseByID[scope.DriveID]; b != nil && b.ParentDriveID != "" && scope.RemoteParentID != "" && scope.RemoteParentID != b.ParentDriveID {
+			hasPotential = true
+			break
+		}
+	}
+	if !hasPotential {
+		// Also check if sf.ParentID in selected_folders differs from scope.RemoteParentID.
+		selected, err := r.store.ListSelectedFolders(r.ctx)
+		if err != nil {
+			return fmt.Errorf("syncer: list selected folders for remote scope rename: %w", err)
+		}
+		sfByID := make(map[string]model.SelectedFolder, len(selected))
+		for _, sf := range selected {
+			sfByID[sf.DriveID] = sf
+			if sf.ShortcutID != "" {
+				sfByID[sf.ShortcutID] = sf
+			}
+		}
+		for _, scope := range r.scopes {
+			if scope.IsRoot || scope.RemotelyTrashed || scope.LocalSubdir == "" || scope.RemoteName == "" {
+				continue
+			}
+			if sf, ok := sfByID[scope.DriveID]; ok {
+				if sf.ParentID != "" && scope.RemoteParentID != "" && scope.RemoteParentID != sf.ParentID {
+					hasPotential = true
+					break
+				}
+				if sf.Name == "" && fsutil.SanitizeFilename(scope.RemoteName) != filepath.Base(scope.LocalSubdir) {
+					hasPotential = true
+					break
+				}
+			}
+		}
+		if !hasPotential {
+			return nil
+		}
+	}
+
+	selected, err := r.store.ListSelectedFolders(r.ctx)
+	if err != nil {
+		return fmt.Errorf("syncer: list selected folders for remote scope rename: %w", err)
+	}
+	sfByID := make(map[string]model.SelectedFolder, len(selected))
+	for _, sf := range selected {
+		sfByID[sf.DriveID] = sf
+		if sf.ShortcutID != "" {
+			sfByID[sf.ShortcutID] = sf
+		}
+	}
+
+	// Process shallowest scopes first so parent renames remap child paths cleanly.
+	indices := make([]int, 0, len(r.scopes))
+	for i := range r.scopes {
+		sc := r.scopes[i]
+		if sc.IsRoot || sc.RemotelyTrashed || sc.LocalSubdir == "" || sc.RemoteName == "" {
+			continue
+		}
+		indices = append(indices, i)
+	}
+	sort.Slice(indices, func(a, b int) bool {
+		sa, sb := r.scopes[indices[a]], r.scopes[indices[b]]
+		da, db := pathDepth(sa.LocalSubdir), pathDepth(sb.LocalSubdir)
+		if da != db {
+			return da < db
+		}
+		return sa.LocalSubdir < sb.LocalSubdir
+	})
+
+	var cachedRootID string
+	var rootIDLoaded bool
+	for _, idx := range indices {
+		scope := r.scopes[idx]
+		sf, hasSF := sfByID[scope.DriveID]
+		if !hasSF && scope.ShortcutID != "" {
+			sf, hasSF = sfByID[scope.ShortcutID]
+		}
+		b := r.baseByID[scope.DriveID]
+
+		nameChanged := scope.Name != "" && scope.RemoteName != scope.Name
+		if !nameChanged && hasSF && sf.Name == "" && fsutil.SanitizeFilename(scope.RemoteName) != filepath.Base(scope.LocalSubdir) {
+			nameChanged = true
+		}
+		parentChanged := false
+		if scope.RemoteParentID != "" {
+			if hasSF && sf.ParentID != "" && scope.RemoteParentID != sf.ParentID {
+				parentChanged = true
+			} else if b != nil && b.ParentDriveID != "" && scope.RemoteParentID != b.ParentDriveID {
+				parentChanged = true
+			}
+		}
+		if !nameChanged && !parentChanged {
+			continue
+		}
+
+		oldRel := scope.LocalSubdir
+		_, oldExists := r.localDirs[oldRel]
+		if !oldExists && b != nil {
+			// Local copy vanished concurrently; let local-rename/deletion handle it safely.
+			continue
+		}
+
+		var newRawSubdir string
+		if parentChanged {
+			if !rootIDLoaded {
+				if rid, rErr := r.client.GetRootID(r.ctx); rErr == nil {
+					cachedRootID = rid
+				}
+				rootIDLoaded = true
+			}
+			hier, hErr := resolveRemoteHierarchyPath(r.ctx, r.client, model.SelectedFolder{
+				DriveID:    scope.DriveID,
+				ShortcutID: scope.ShortcutID,
+				Name:       scope.RemoteName,
+				IsShared:   scope.IsShared,
+			}, cachedRootID)
+			if hErr != nil {
+				return hErr
+			}
+			newRawSubdir = hier
+		} else {
+			curRaw := scope.RawLocalSubdir
+			if curRaw == "" {
+				curRaw = stripOriginPrefix(oldRel, r.accountEmail, scope.IsShared)
+			}
+			newRawSubdir = joinRel(parentRel(curRaw), fsutil.SanitizeFilename(scope.RemoteName))
+		}
+		if newRawSubdir == "" {
+			continue
+		}
+
+		// Disambiguate if another selected folder in the same origin already claims newRawSubdir.
+		curSelected, lErr := r.store.ListSelectedFolders(r.ctx)
+		if lErr != nil {
+			return fmt.Errorf("syncer: list selected folders for disambiguation: %w", lErr)
+		}
+		usedSubdirs := make(map[string]string, len(curSelected))
+		for _, other := range curSelected {
+			if other.DriveID == scope.DriveID || (scope.ShortcutID != "" && other.ShortcutID == scope.ShortcutID) {
+				continue
+			}
+			otherRaw := normalizeScopeSubdir(other.LocalSubdir, other.Name)
+			if otherRaw != "" {
+				usedSubdirs[originSubdirKey(other.IsShared, otherRaw)] = other.DriveID
+			}
+		}
+		if _, taken := usedSubdirs[originSubdirKey(scope.IsShared, newRawSubdir)]; taken {
+			shortID := shortSafeDriveID(scope.DriveID, "dup")
+			base := newRawSubdir
+			for i := 0; ; i++ {
+				cand := fmt.Sprintf("%s (%s)", base, shortID)
+				if i > 0 {
+					cand = fmt.Sprintf("%s (%s-%d)", base, shortID, i)
+				}
+				if _, used := usedSubdirs[originSubdirKey(scope.IsShared, cand)]; !used {
+					newRawSubdir = cand
+					break
+				}
+			}
+		}
+
+		newRel := scopePrefixedSubdir(r.accountEmail, scope.IsShared, newRawSubdir)
+		if newRel == oldRel {
+			if err := r.updateSelectedFoldersAfterScopeRename(scope.DriveID, scope.ShortcutID, scope.RemoteName, scope.RemoteParentID, oldRel, newRel, scope.IsShared); err != nil {
+				return err
+			}
+			continue
+		}
+
+		if oldExists {
+			if _, dstExists := r.localDirs[newRel]; !dstExists {
+				newAbs, pathErr := r.safeAbsPath(newRel)
+				if pathErr != nil {
+					return pathErr
+				}
+				if _, stErr := os.Lstat(newAbs); stErr == nil {
+					if err := r.mergeLocalFolder(oldRel, newRel); err != nil {
+						return err
+					}
+				} else if errors.Is(stErr, os.ErrNotExist) {
+					if err := r.ensureLocalDir(parentRel(newRel)); err != nil {
+						return err
+					}
+					oldAbs, err := r.safeAbsPath(oldRel)
+					if err != nil {
+						return err
+					}
+					r.suppress(oldRel)
+					r.suppressDirChain(newRel)
+					if err := os.Rename(oldAbs, newAbs); err != nil {
+						return fmt.Errorf("syncer: rename local scope %q -> %q: %w", oldRel, newRel, err)
+					}
+					r.remapLocalPrefix(oldRel, newRel)
+				} else {
+					return fmt.Errorf("syncer: stat destination scope %q: %w", newRel, stErr)
+				}
+			} else {
+				if err := r.mergeLocalFolder(oldRel, newRel); err != nil {
+					return err
+				}
+			}
+			if err := r.remapBaselinePrefix(oldRel, newRel); err != nil {
+				return err
+			}
+		}
+
+		r.remapRemotePrefix(oldRel, newRel)
+		if rf := r.remote.foldersByID[scope.DriveID]; rf != nil {
+			rf.File.Name = scope.RemoteName
+		}
+		if err := r.updateSelectedFoldersAfterScopeRename(scope.DriveID, scope.ShortcutID, scope.RemoteName, scope.RemoteParentID, oldRel, newRel, scope.IsShared); err != nil {
+			return err
+		}
+		if oldExists {
+			r.recordActivity("move", newRel, fmt.Sprintf("Pasta movida/renomeada localmente (de %q)", oldRel))
+		}
+	}
+
+	return nil
+}
+
+func (r *reconciler) ensureScopeRoots() error {
+	var removedSelectedIDs map[string]bool
+	for _, scope := range r.scopes {
+		if scope.LocalSubdir != "" && !scope.IsRoot && r.handledDriveIDs[scope.DriveID] {
+			if _, stillExists := r.localDirs[scope.LocalSubdir]; !stillExists {
+				if b := r.baseByID[scope.DriveID]; b != nil {
+					removedSelectedIDs = addRemovedScopeID(removedSelectedIDs, scope)
+					continue
+				}
 			}
 		}
 
@@ -1473,13 +1968,7 @@ func (r *reconciler) ensureScopeRoots() error {
 						}
 						r.markSubtreeHandled(scope.LocalSubdir)
 						r.recordActivity("trash_remote", scope.LocalSubdir, "Pasta movida para a lixeira do Google Drive")
-						if removedSelectedIDs == nil {
-							removedSelectedIDs = make(map[string]bool)
-						}
-						removedSelectedIDs[scope.DriveID] = true
-						if scope.ShortcutID != "" {
-							removedSelectedIDs[scope.ShortcutID] = true
-						}
+						removedSelectedIDs = addRemovedScopeID(removedSelectedIDs, scope)
 						continue
 					}
 				}
@@ -1500,6 +1989,9 @@ func (r *reconciler) ensureScopeRoots() error {
 		if existing, ok := r.baseByID[scope.DriveID]; ok && existing != nil {
 			parentDriveID = existing.ParentDriveID
 		}
+		if parentDriveID == "" {
+			parentDriveID = scope.RemoteParentID
+		}
 		node := model.SyncNode{
 			DriveID:        scope.DriveID,
 			ParentDriveID:  parentDriveID,
@@ -1513,6 +2005,9 @@ func (r *reconciler) ensureScopeRoots() error {
 		if rf := r.remote.foldersByID[scope.DriveID]; rf != nil {
 			node.RemoteMtime = rf.File.ModifiedTime
 			node.RemoteVersion = rf.File.Version
+			if node.ParentDriveID == "" {
+				node.ParentDriveID = firstParent(rf.File.Parents)
+			}
 		}
 		if err := r.upsertBaseline(node); err != nil {
 			return err
@@ -1520,31 +2015,27 @@ func (r *reconciler) ensureScopeRoots() error {
 	}
 
 	if len(removedSelectedIDs) > 0 {
-		selected, err := r.store.ListSelectedFolders(r.ctx)
-		if err != nil {
-			return fmt.Errorf("syncer: list selected folders after local deletion: %w", err)
-		}
-		kept := make([]model.SelectedFolder, 0, len(selected))
-		for _, sf := range selected {
-			if removedSelectedIDs[sf.DriveID] || (sf.ShortcutID != "" && removedSelectedIDs[sf.ShortcutID]) {
-				continue
-			}
-			kept = append(kept, sf)
-		}
-		if err := r.store.ReplaceSelectedFolders(r.ctx, kept); err != nil {
-			return fmt.Errorf("syncer: update selected folders after local deletion: %w", err)
+		if err := r.removeSelectedFoldersByID(removedSelectedIDs); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
+func addRemovedScopeID(m map[string]bool, scope syncScope) map[string]bool {
+	if m == nil {
+		m = make(map[string]bool)
+	}
+	m[scope.DriveID] = true
+	if scope.ShortcutID != "" {
+		m[scope.ShortcutID] = true
+	}
+	return m
+}
+
 // --- Step 2: Folder reconciliation ---
 
 func (r *reconciler) reconcileFolders() error {
-	// Detect local folder renames/moves before step 2a deletes vanished folders on Drive.
-	if err := r.reconcileLocalFolderRenames(); err != nil {
-		return err
-	}
 
 	// 2a. Remote folders present (top-down so parents exist before children).
 	remoteFolders := make([]*remoteItem, 0, len(r.remote.foldersByID))
@@ -1834,14 +2325,14 @@ type folderFileSig struct {
 func (r *reconciler) reconcileLocalFolderRenames() error {
 	vanishedIDs := make([]string, 0)
 	for _, b := range r.baseByID {
-		if !b.IsFolder || r.remote.scopeRootIDs[b.DriveID] || r.handledDriveIDs[b.DriveID] {
+		if !b.IsFolder || r.isRootScopeID(b.DriveID) || r.remote.trashedScopeIDs[b.DriveID] || r.handledDriveIDs[b.DriveID] {
 			continue
 		}
 		if _, localExists := r.localDirs[b.LocalRelPath]; localExists {
 			continue
 		}
 		rf, existsRemotely := r.remote.foldersByID[b.DriveID]
-		if !existsRemotely || rf.File.Trashed || rf.ScopeRoot {
+		if !existsRemotely || rf.File.Trashed {
 			continue
 		}
 		if rf.RelPath != b.LocalRelPath || r.remoteSubtreeChanged(b, rf) {
@@ -1964,33 +2455,82 @@ func (r *reconciler) reconcileLocalFolderRenames() error {
 		}
 
 		oldRel := cur.LocalRelPath
-		newParentID, err := r.ensureRemoteFolderID(parentRel(targetRel))
-		if err != nil {
-			return err
+		parentTarget := parentRel(targetRel)
+		isSharedInPlaceRename := false
+		if sc := r.findScopeByID(cur.DriveID); sc != nil && sc.IsShared && parentTarget == scopeBasePrefix(r.accountEmail, true) {
+			isSharedInPlaceRename = true
 		}
+
+		newParentID := r.pathToFolderID[parentTarget]
 		if newParentID == "" {
+			if parentTarget == scopeBasePrefix(r.accountEmail, false) {
+				rootID, rErr := r.client.GetRootID(r.ctx)
+				if rErr != nil {
+					return fmt.Errorf("syncer: resolve root ID for folder rename %q: %w", targetRel, rErr)
+				}
+				newParentID = rootID
+			} else if isSharedInPlaceRename {
+				newParentID = cur.ParentDriveID
+				if newParentID == "" && rf != nil {
+					newParentID = firstParent(rf.File.Parents)
+				}
+			} else {
+				var pErr error
+				newParentID, pErr = r.ensureRemoteFolderID(parentTarget)
+				if pErr != nil {
+					return pErr
+				}
+			}
+		}
+		if newParentID == "" && !isSharedInPlaceRename {
 			continue
 		}
 
+		oldParentID := cur.ParentDriveID
+		if oldParentID == "" && rf != nil {
+			oldParentID = firstParent(rf.File.Parents)
+		}
 		var addParent, removeParent string
-		if newParentID != cur.ParentDriveID {
+		if newParentID != "" && oldParentID != "" && newParentID != oldParentID {
 			addParent = newParentID
-			removeParent = cur.ParentDriveID
+			removeParent = oldParentID
 		}
 
-		updated, err := r.client.MoveOrRenameFile(r.ctx, cur.DriveID, filepath.Base(targetRel), addParent, removeParent)
+		moveID := cur.DriveID
+		if cur.ShortcutTarget != "" {
+			moveID = cur.ShortcutTarget
+		}
+		updated, err := r.client.MoveOrRenameFile(r.ctx, moveID, filepath.Base(targetRel), addParent, removeParent)
 		if err != nil {
 			return fmt.Errorf("syncer: rename/move remote folder %q -> %q: %w", oldRel, targetRel, err)
 		}
 
+		r.promoteProbeSubtree(targetRel)
 		if err := r.remapBaselinePrefix(oldRel, targetRel); err != nil {
 			return err
 		}
 		r.remapRemotePrefix(oldRel, targetRel)
 
+		if sc := r.findScopeByID(cur.DriveID); sc != nil && !sc.IsRoot {
+			if err := r.updateSelectedFoldersAfterScopeRename(cur.DriveID, cur.ShortcutTarget, updated.Name, newParentID, oldRel, targetRel, sc.IsShared); err != nil {
+				return err
+			}
+		} else {
+			for _, childScope := range r.scopes {
+				if !childScope.IsRoot && isUnderPrefix(childScope.LocalSubdir, oldRel) {
+					if err := r.updateSelectedFoldersAfterScopeRename("", "", "", "", oldRel, targetRel, childScope.IsShared); err != nil {
+						return err
+					}
+					break
+				}
+			}
+		}
+
 		node := *r.baseByID[cur.DriveID]
 		node.Name = updated.Name
-		node.ParentDriveID = newParentID
+		if newParentID != "" {
+			node.ParentDriveID = newParentID
+		}
 		node.LocalRelPath = targetRel
 		node.RemoteMtime = updated.ModifiedTime
 		node.RemoteVersion = updated.Version
@@ -2001,7 +2541,9 @@ func (r *reconciler) reconcileLocalFolderRenames() error {
 
 		if remFolder := r.remote.foldersByID[cur.DriveID]; remFolder != nil {
 			remFolder.File.Name = updated.Name
-			remFolder.ParentDriveID = newParentID
+			if newParentID != "" {
+				remFolder.ParentDriveID = newParentID
+			}
 			remFolder.RelPath = targetRel
 			remFolder.File.ModifiedTime = updated.ModifiedTime
 			remFolder.File.Version = updated.Version
@@ -2016,23 +2558,38 @@ func (r *reconciler) reconcileLocalFolderRenames() error {
 	return nil
 }
 
+func (r *reconciler) findScopeByID(driveID string) *syncScope {
+	for i := range r.scopes {
+		if r.scopes[i].DriveID == driveID {
+			return &r.scopes[i]
+		}
+	}
+	return nil
+}
+
 func (r *reconciler) candidateNewLocalDirs() []string {
 	cands := make([]string, 0)
-	for rel := range r.localDirs {
-		if r.handledLocalPaths[rel] {
-			continue
+	seen := make(map[string]bool)
+	addFrom := func(m map[string]*localItem) {
+		for rel := range m {
+			if seen[rel] || r.handledLocalPaths[rel] {
+				continue
+			}
+			if _, hasID := r.pathToFolderID[rel]; hasID {
+				continue
+			}
+			if _, hasBase := r.baseByPath[rel]; hasBase {
+				continue
+			}
+			if _, hasRemote := r.remote.byPath[rel]; hasRemote {
+				continue
+			}
+			seen[rel] = true
+			cands = append(cands, rel)
 		}
-		if _, hasID := r.pathToFolderID[rel]; hasID {
-			continue
-		}
-		if _, hasBase := r.baseByPath[rel]; hasBase {
-			continue
-		}
-		if _, hasRemote := r.remote.byPath[rel]; hasRemote {
-			continue
-		}
-		cands = append(cands, rel)
 	}
+	addFrom(r.localDirs)
+	addFrom(r.probeDirs)
 	sort.Slice(cands, func(i, j int) bool {
 		di, dj := pathDepth(cands[i]), pathDepth(cands[j])
 		if di != dj {
@@ -2059,7 +2616,11 @@ func (r *reconciler) baselineFolderFileSignature(folderPrefix string) map[string
 func (r *reconciler) countMatchingSignature(candRel string, sig map[string]folderFileSig, md5Cache map[string]string) (int, error) {
 	matched := 0
 	for subRel, want := range sig {
-		locFile := r.localFiles[candRel+"/"+subRel]
+		key := candRel + "/" + subRel
+		locFile := r.localFiles[key]
+		if locFile == nil && r.probeFiles != nil {
+			locFile = r.probeFiles[key]
+		}
 		if locFile == nil || locFile.Size != want.size {
 			continue
 		}
@@ -2082,6 +2643,11 @@ func (r *reconciler) countMatchingSignature(candRel string, sig map[string]folde
 func (r *reconciler) localDirHasDescendantFiles(dirRel string) bool {
 	prefixSlash := dirRel + "/"
 	for rel := range r.localFiles {
+		if strings.HasPrefix(rel, prefixSlash) {
+			return true
+		}
+	}
+	for rel := range r.probeFiles {
 		if strings.HasPrefix(rel, prefixSlash) {
 			return true
 		}
@@ -2447,36 +3013,19 @@ func (r *reconciler) reconcileFiles() error {
 		}
 		// Both new at same path!
 		r.handledLocalPaths[rem.RelPath] = true
-		if !rem.IsWorkspace && rem.File.MD5Checksum != "" {
-			localMD5, size, err := fsutil.HashFileMD5(loc.AbsPath)
-			if err != nil {
-				return err
-			}
-			if localMD5 == rem.File.MD5Checksum {
-				node := model.SyncNode{
-					DriveID:        rem.File.ID,
-					ParentDriveID:  rem.ParentDriveID,
-					LocalRelPath:   rem.RelPath,
-					Name:           rem.File.Name,
-					MimeType:       rem.File.MimeType,
-					IsFolder:       false,
-					IsWorkspace:    false,
-					RemoteMD5:      rem.File.MD5Checksum,
-					LocalMD5:       localMD5,
-					LocalSize:      size,
-					LocalMtimeUnix: loc.MtimeUnix,
-					RemoteMtime:    rem.File.ModifiedTime,
-					RemoteVersion:  rem.File.Version,
-					LastSyncedAt:   r.now(),
-				}
-				if err := r.upsertBaseline(node); err != nil {
+		if !rem.IsWorkspace {
+			if rem.File.MD5Checksum != "" {
+				localMD5, size, err := fsutil.HashFileMD5(loc.AbsPath)
+				if err != nil {
 					return err
 				}
-				r.recordActivity("sync", rem.RelPath, "Arquivo local já idêntico ao Drive (vinculado)")
-				return nil
+				if localMD5 == rem.File.MD5Checksum {
+					return r.adoptIdenticalLocalFile(rem, loc, localMD5, size)
+				}
 			}
+			return r.resolveConflict(loc, rem)
 		}
-		return r.resolveConflict(loc, rem)
+		return r.adoptOrResolveWorkspace(loc, rem)
 	}
 
 	var retryRemotes []*remoteItem
@@ -2925,27 +3474,7 @@ func (r *reconciler) reconcileBothPresent(b *model.SyncNode, loc *localItem, rem
 
 		// Download-only mode or non-bidirectional format (PDF, Drawing, etc.):
 		// NEVER overwrite Drive and NEVER lose the user's local edit!
-		locAbs, err := r.safeAbsPath(loc.RelPath)
-		if err != nil {
-			return err
-		}
-		savedAbs := fsutil.ConflictPath(locAbs, "edição local", r.now())
-		savedRel := r.relPath(savedAbs)
-		savedAbs, err = r.safeAbsPath(savedRel)
-		if err != nil {
-			return err
-		}
-		r.suppress(loc.RelPath)
-		r.suppress(savedRel)
-		if err := os.Rename(locAbs, savedAbs); err != nil {
-			return fmt.Errorf("syncer: preserve local workspace edit %q -> %q: %w", loc.RelPath, savedRel, err)
-		}
-		if err := r.pullRemoteFile(rem); err != nil {
-			return err
-		}
-		r.recordActivity("warning", loc.RelPath,
-			fmt.Sprintf("Arquivo do Google Workspace em modo somente leitura: edição local preservada em %q", filepath.Base(savedAbs)))
-		return nil
+		return r.resolveConflict(loc, rem)
 
 	default:
 		// Both changed (lChanged && rChanged).
@@ -3064,9 +3593,188 @@ func (r *reconciler) updateRegularRemote(b *model.SyncNode, loc *localItem, loca
 	return nil
 }
 
+func (r *reconciler) adoptIdenticalLocalFile(rem *remoteItem, loc *localItem, localMD5 string, size int64) error {
+	node := model.SyncNode{
+		DriveID:        rem.File.ID,
+		ParentDriveID:  rem.ParentDriveID,
+		LocalRelPath:   rem.RelPath,
+		Name:           rem.File.Name,
+		MimeType:       rem.File.MimeType,
+		IsFolder:       false,
+		IsWorkspace:    rem.IsWorkspace,
+		ExportedFormat: rem.ExportedFormat,
+		RemoteMD5:      rem.File.MD5Checksum,
+		LocalMD5:       localMD5,
+		LocalSize:      size,
+		LocalMtimeUnix: loc.MtimeUnix,
+		RemoteMtime:    rem.File.ModifiedTime,
+		RemoteVersion:  rem.File.Version,
+		LastSyncedAt:   r.now(),
+	}
+	if err := r.upsertBaseline(node); err != nil {
+		return err
+	}
+	r.recordActivity("sync", rem.RelPath, "Arquivo local já idêntico ao Drive (vinculado)")
+	return nil
+}
+
+func (r *reconciler) adoptOrResolveWorkspace(loc *localItem, rem *remoteItem) error {
+	localMD5, size, err := fsutil.HashFileMD5(loc.AbsPath)
+	if err != nil {
+		return err
+	}
+
+	if r.cfg.WorkspaceMode == model.WorkspaceShortcut || isDesktopExportFormat(rem.ExportedFormat) {
+		content := r.buildWorkspaceDesktopShortcutContent(rem)
+		sum := md5.Sum(content)
+		if localMD5 == hex.EncodeToString(sum[:]) {
+			return r.adoptIdenticalLocalFile(rem, loc, localMD5, size)
+		}
+		return r.resolveConflict(loc, rem)
+	}
+
+	spec, hasSpec := drive.ResolveExportSpec(rem.File.MimeType, r.cfg.ExportFormat)
+	if !hasSpec {
+		content := r.buildWorkspaceDesktopShortcutContent(rem)
+		sum := md5.Sum(content)
+		rem.ExportedFormat = "desktop"
+		if localMD5 == hex.EncodeToString(sum[:]) {
+			return r.adoptIdenticalLocalFile(rem, loc, localMD5, size)
+		}
+		return r.resolveConflict(loc, rem)
+	}
+
+	locAbs, err := r.safeAbsPath(loc.RelPath)
+	if err != nil {
+		return err
+	}
+	if err := r.ensureLocalDir(parentRel(rem.RelPath)); err != nil {
+		return err
+	}
+	tmpFile, err := os.CreateTemp(filepath.Dir(locAbs), ".driveway.tmp.cmp.*")
+	if err != nil {
+		return fmt.Errorf("syncer: create temp file for workspace comparison %q: %w", rem.RelPath, err)
+	}
+	tmpAbs := tmpFile.Name()
+	_ = tmpFile.Close()
+	keepTmp := false
+	defer func() {
+		if !keepTmp {
+			_ = os.Remove(tmpAbs)
+		}
+	}()
+
+	exportedMD5, exportedSize, exportErr := r.exportWorkspaceToPath(rem, spec, tmpAbs)
+	if exportErr != nil {
+		if r.ctx.Err() == nil && drive.IsPermanentExportError(exportErr) {
+			return r.resolveConflict(loc, rem)
+		}
+		return fmt.Errorf("syncer: pull remote file %q (%s): %w", rem.RelPath, rem.File.ID, exportErr)
+	}
+
+	sameContent := exportedMD5 == localMD5
+	if !sameContent && isZipWorkspaceFormat(rem.ExportedFormat) {
+		zipSame, zErr := zipContentEqual(locAbs, tmpAbs)
+		if zErr == nil && zipSame {
+			sameContent = true
+		}
+	}
+	if sameContent {
+		return r.adoptIdenticalLocalFile(rem, loc, localMD5, size)
+	}
+
+	keepTmp = true
+	return r.resolveConflictWithExportedTemp(loc, rem, tmpAbs, exportedMD5, exportedSize)
+}
+
+func isZipWorkspaceFormat(ext string) bool {
+	switch strings.ToLower(strings.TrimPrefix(ext, ".")) {
+	case "odt", "ods", "odp", "docx", "xlsx", "pptx":
+		return true
+	default:
+		return false
+	}
+}
+
+type zipEntryDigest struct {
+	name   string
+	isDir  bool
+	digest [32]byte
+}
+
+func zipContentEqual(pathA, pathB string) (bool, error) {
+	entriesA, okA, err := readZipEntryDigests(pathA)
+	if err != nil || !okA {
+		return false, err
+	}
+	entriesB, okB, err := readZipEntryDigests(pathB)
+	if err != nil || !okB {
+		return false, err
+	}
+	if len(entriesA) != len(entriesB) {
+		return false, nil
+	}
+	for i := range entriesA {
+		if entriesA[i] != entriesB[i] {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func readZipEntryDigests(path string) ([]zipEntryDigest, bool, error) {
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		return nil, false, nil
+	}
+	defer func() { _ = zr.Close() }()
+
+	out := make([]zipEntryDigest, 0, len(zr.File))
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() || strings.HasSuffix(f.Name, "/") {
+			out = append(out, zipEntryDigest{name: f.Name, isDir: true})
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return nil, false, err
+		}
+		h := sha256.New()
+		_, copyErr := io.Copy(h, rc)
+		closeErr := rc.Close()
+		if copyErr != nil {
+			return nil, false, copyErr
+		}
+		if closeErr != nil {
+			return nil, false, closeErr
+		}
+		var sum [32]byte
+		copy(sum[:], h.Sum(nil))
+		out = append(out, zipEntryDigest{name: f.Name, digest: sum})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].name != out[j].name {
+			return out[i].name < out[j].name
+		}
+		return !out[i].isDir && out[j].isDir
+	})
+	return out, true, nil
+}
+
 func (r *reconciler) resolveConflict(loc *localItem, rem *remoteItem) error {
+	return r.resolveConflictCore(loc, rem, "", "", 0)
+}
+
+func (r *reconciler) resolveConflictWithExportedTemp(loc *localItem, rem *remoteItem, tmpAbs, exportedMD5 string, exportedSize int64) error {
+	return r.resolveConflictCore(loc, rem, tmpAbs, exportedMD5, exportedSize)
+}
+
+func (r *reconciler) resolveConflictCore(loc *localItem, rem *remoteItem, preExportedTmp, preExportedMD5 string, preExportedSize int64) error {
 	srcAbs, err := r.safeAbsPath(loc.RelPath)
 	if err != nil {
+		if preExportedTmp != "" {
+			_ = os.Remove(preExportedTmp)
+		}
 		return err
 	}
 	now := r.now()
@@ -3074,6 +3782,9 @@ func (r *reconciler) resolveConflict(loc *localItem, rem *remoteItem) error {
 	conflictRel := r.relPath(conflictAbs)
 	conflictAbs, err = r.safeAbsPath(conflictRel)
 	if err != nil {
+		if preExportedTmp != "" {
+			_ = os.Remove(preExportedTmp)
+		}
 		return err
 	}
 
@@ -3082,12 +3793,57 @@ func (r *reconciler) resolveConflict(loc *localItem, rem *remoteItem) error {
 	r.suppress(conflictRel)
 
 	if err := os.Rename(srcAbs, conflictAbs); err != nil {
+		if preExportedTmp != "" {
+			_ = os.Remove(preExportedTmp)
+		}
 		return fmt.Errorf("syncer: move conflicted local file %q -> %q: %w", loc.RelPath, conflictRel, err)
 	}
 
-	// Pull the remote version into the canonical path and update baseline for rem.File.ID.
-	if err := r.pullRemoteFile(rem); err != nil {
-		return err
+	if preExportedTmp != "" {
+		dstAbs, pathErr := r.safeAbsPath(rem.RelPath)
+		if pathErr != nil {
+			_ = os.Remove(preExportedTmp)
+			return pathErr
+		}
+		if err := r.ensureLocalDir(parentRel(rem.RelPath)); err != nil {
+			_ = os.Remove(preExportedTmp)
+			return err
+		}
+		r.suppress(rem.RelPath)
+		if err := os.Rename(preExportedTmp, dstAbs); err != nil {
+			_ = os.Remove(preExportedTmp)
+			return fmt.Errorf("syncer: place exported workspace file %q: %w", rem.RelPath, err)
+		}
+		var mtimeUnix int64
+		if st, statErr := os.Lstat(dstAbs); statErr == nil {
+			mtimeUnix = st.ModTime().UnixNano()
+		}
+		node := model.SyncNode{
+			DriveID:        rem.File.ID,
+			ParentDriveID:  rem.ParentDriveID,
+			LocalRelPath:   rem.RelPath,
+			Name:           rem.File.Name,
+			MimeType:       rem.File.MimeType,
+			IsFolder:       false,
+			IsWorkspace:    rem.IsWorkspace,
+			ExportedFormat: rem.ExportedFormat,
+			RemoteMD5:      rem.File.MD5Checksum,
+			LocalMD5:       preExportedMD5,
+			LocalSize:      preExportedSize,
+			LocalMtimeUnix: mtimeUnix,
+			RemoteMtime:    rem.File.ModifiedTime,
+			RemoteVersion:  rem.File.Version,
+			LastSyncedAt:   r.now(),
+		}
+		if err := r.upsertBaseline(node); err != nil {
+			return err
+		}
+		r.recordActivity("export", rem.RelPath, fmt.Sprintf("Exportado como .%s", rem.ExportedFormat))
+	} else {
+		// Pull the remote version into the canonical path and update baseline for rem.File.ID.
+		if err := r.pullRemoteFile(rem); err != nil {
+			return err
+		}
 	}
 
 	// Upload the preserved local conflict copy as a new file in the same Drive folder.
@@ -3186,14 +3942,38 @@ func (r *reconciler) upgradeLegacyDesktopShortcutIcon(rem *remoteItem) (bool, er
 	return true, nil
 }
 
-func (r *reconciler) writeWorkspaceDesktopShortcut(rem *remoteItem, abs string) (string, int64, error) {
+func (r *reconciler) buildWorkspaceDesktopShortcutContent(rem *remoteItem) []byte {
 	webURL := r.resolveRemoteWebViewLink(rem)
 	icon := ""
 	if p, iconErr := fsutil.EnsureWorkspaceShortcutIcon(r.dataDir, rem.File.MimeType); iconErr == nil && p != "" {
 		icon = p
 	}
-	content := drive.FormatDesktopShortcutWithIcon(rem.File.Name, webURL, icon)
+	return drive.FormatDesktopShortcutWithIcon(rem.File.Name, webURL, icon)
+}
+
+func (r *reconciler) writeWorkspaceDesktopShortcut(rem *remoteItem, abs string) (string, int64, error) {
+	content := r.buildWorkspaceDesktopShortcutContent(rem)
 	return fsutil.WriteFileAtomic(abs, bytes.NewReader(content), 0o644)
+}
+
+func (r *reconciler) exportWorkspaceToPath(rem *remoteItem, spec drive.ExportSpec, abs string) (string, int64, error) {
+	localMD5, size, err := writeStreamAtomic(abs, 0o644, func(w io.Writer) error {
+		return r.client.ExportFile(r.ctx, rem.File.ID, spec.ExportMime, w)
+	})
+	if drive.IsExportLinkRetryableError(err) {
+		if linkClient, hasLinks := r.client.(drive.ExportLinkClient); hasLinks {
+			lMD5, lSize, lErr := writeStreamAtomic(abs, 0o644, func(w io.Writer) error {
+				return linkClient.ExportFileViaLink(r.ctx, rem.File.ID, spec.ExportMime, w)
+			})
+			if lErr == nil {
+				return lMD5, lSize, nil
+			} else if r.ctx.Err() == nil {
+				return "", 0, fmt.Errorf("%w (exportLinks: %w)", err, lErr)
+			}
+			return "", 0, r.ctx.Err()
+		}
+	}
+	return localMD5, size, err
 }
 
 func (r *reconciler) writeErrorDesktopShortcut(rem *remoteItem, targetFmt string) (string, int64, error) {
@@ -3252,23 +4032,7 @@ func (r *reconciler) pullRemoteFile(rem *remoteItem) error {
 				action = "export"
 				detail = "Atalho .desktop criado"
 			} else {
-				localMD5, size, err = writeStreamAtomic(abs, 0o644, func(w io.Writer) error {
-					return r.client.ExportFile(r.ctx, rem.File.ID, spec.ExportMime, w)
-				})
-				if drive.IsExportLinkRetryableError(err) {
-					if linkClient, hasLinks := r.client.(drive.ExportLinkClient); hasLinks {
-						lMD5, lSize, lErr := writeStreamAtomic(abs, 0o644, func(w io.Writer) error {
-							return linkClient.ExportFileViaLink(r.ctx, rem.File.ID, spec.ExportMime, w)
-						})
-						if lErr == nil {
-							localMD5, size, err = lMD5, lSize, nil
-						} else if r.ctx.Err() == nil {
-							err = fmt.Errorf("%w (exportLinks: %w)", err, lErr)
-						} else {
-							err = r.ctx.Err()
-						}
-					}
-				}
+				localMD5, size, err = r.exportWorkspaceToPath(rem, spec, abs)
 				if err != nil && r.ctx.Err() == nil && drive.IsPermanentExportError(err) {
 					targetFmt := rem.ExportedFormat
 					exportErr := err

@@ -572,6 +572,9 @@ func (e *Engine) runSyncPass(ctx context.Context, client drive.Client, cfg model
 			accountEmail, time.Since(scanStart).Round(time.Millisecond), res.RemoteItemCount, res.LocalItemCount)
 	}
 
+	if res.UpdatedScopes != nil {
+		scopeSig = computeScopeSignature(cfg, res.UpdatedScopes)
+	}
 	if newToken != "" {
 		if err := e.store.SetKV(ctx, kvStartPageToken, newToken); err != nil {
 			return reconcileResult{}, fmt.Errorf("syncer: save start_page_token: %w", err)

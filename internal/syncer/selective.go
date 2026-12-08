@@ -36,6 +36,9 @@ type syncScope struct {
 	ShortcutID      string // original shortcut ID when the selected folder is a Drive shortcut
 	Name            string
 	LocalSubdir     string // "" for SyncAllMyDrive root, otherwise slash-normalized relative path
+	RawLocalSubdir  string // unprefixed local_subdir from selected_folders
+	RemoteName      string // live folder/shortcut name on Drive (empty if unknown/root)
+	RemoteParentID  string // live parent folder ID on Drive (empty if unknown/root)
 	IsShared        bool
 	IsRoot          bool
 	Recursive       bool
@@ -490,7 +493,7 @@ func resolveScopes(ctx context.Context, client drive.Client, st *store.Store, cf
 		if cfg.SyncAllMyDrive && !sf.IsShared {
 			continue
 		}
-		targetID, shortcutID, err := resolveScopeTarget(ctx, client, sf)
+		targetID, shortcutID, remoteName, remoteParentID, err := resolveScopeTargetWithMeta(ctx, client, sf)
 		if err != nil {
 			return nil, err
 		}
@@ -507,6 +510,7 @@ func resolveScopes(ctx context.Context, client drive.Client, st *store.Store, cf
 					ShortcutID:      sf.ShortcutID,
 					Name:            name,
 					LocalSubdir:     fullSubdir,
+					RawLocalSubdir:  rawSubdir,
 					IsShared:        sf.IsShared,
 					Recursive:       sf.Recursive,
 					RemotelyTrashed: true,
@@ -515,12 +519,15 @@ func resolveScopes(ctx context.Context, client drive.Client, st *store.Store, cf
 			continue
 		}
 		scopes = append(scopes, syncScope{
-			DriveID:     targetID,
-			ShortcutID:  shortcutID,
-			Name:        name,
-			LocalSubdir: fullSubdir,
-			IsShared:    sf.IsShared,
-			Recursive:   sf.Recursive,
+			DriveID:        targetID,
+			ShortcutID:     shortcutID,
+			Name:           name,
+			LocalSubdir:    fullSubdir,
+			RawLocalSubdir: rawSubdir,
+			RemoteName:     remoteName,
+			RemoteParentID: remoteParentID,
+			IsShared:       sf.IsShared,
+			Recursive:      sf.Recursive,
 		})
 	}
 
@@ -588,10 +595,35 @@ func deduplicateScopes(scopes []syncScope) []syncScope {
 // resolveScopeTarget resolves Drive shortcuts on a SelectedFolder to its underlying target folder ID,
 // guarding against cyclic shortcut chains.
 func resolveScopeTarget(ctx context.Context, client drive.Client, sf model.SelectedFolder) (targetID string, shortcutID string, err error) {
+	targetID, shortcutID, _, _, err = resolveScopeTargetWithMeta(ctx, client, sf)
+	return targetID, shortcutID, err
+}
+
+func resolveScopeTargetWithMeta(ctx context.Context, client drive.Client, sf model.SelectedFolder) (targetID, shortcutID, remoteName, remoteParentID string, err error) {
 	curID := strings.TrimSpace(sf.DriveID)
 	shortcutID = strings.TrimSpace(sf.ShortcutID)
 	if curID == "" {
-		return "", "", nil
+		return "", "", "", "", nil
+	}
+
+	if shortcutID != "" && shortcutID != curID {
+		scFile, scErr := client.GetFile(ctx, shortcutID)
+		if scErr != nil {
+			if drive.IsNotFound(scErr) {
+				return "", shortcutID, "", "", nil
+			}
+			return "", "", "", "", fmt.Errorf("syncer: inspect selected shortcut %q: %w", shortcutID, scErr)
+		}
+		if scFile.Trashed {
+			return "", shortcutID, "", "", nil
+		}
+		if scFile.MimeType == drive.ShortcutMimeType {
+			remoteName = scFile.Name
+			remoteParentID = firstParent(scFile.Parents)
+			if scFile.ShortcutTarget != nil && scFile.ShortcutTarget.TargetID != "" {
+				curID = scFile.ShortcutTarget.TargetID
+			}
+		}
 	}
 
 	visited := map[string]bool{curID: true}
@@ -600,31 +632,39 @@ func resolveScopeTarget(ctx context.Context, client drive.Client, sf model.Selec
 		if err != nil {
 			if drive.IsNotFound(err) {
 				// Target folder is missing or inaccessible; skip cleanly without deleting local files.
-				return "", "", nil
+				return "", shortcutID, "", "", nil
 			}
-			return "", "", fmt.Errorf("syncer: inspect selected folder %q: %w", curID, err)
+			return "", "", "", "", fmt.Errorf("syncer: inspect selected folder %q: %w", curID, err)
 		}
 		if rf.Trashed {
-			return "", "", nil
+			return "", shortcutID, "", "", nil
 		}
 		if rf.MimeType != drive.ShortcutMimeType {
-			return rf.ID, shortcutID, nil
+			if remoteName == "" {
+				remoteName = rf.Name
+				remoteParentID = firstParent(rf.Parents)
+			}
+			return rf.ID, shortcutID, remoteName, remoteParentID, nil
 		}
 		if rf.ShortcutTarget == nil || rf.ShortcutTarget.TargetID == "" {
-			return "", "", nil
+			return "", shortcutID, "", "", nil
 		}
 		if shortcutID == "" {
 			shortcutID = rf.ID
 		}
+		if remoteName == "" {
+			remoteName = rf.Name
+			remoteParentID = firstParent(rf.Parents)
+		}
 		nextID := rf.ShortcutTarget.TargetID
 		if visited[nextID] {
-			return "", "", nil
+			return "", shortcutID, "", "", nil
 		}
 		visited[nextID] = true
 		curID = nextID
 	}
 
-	return "", "", nil
+	return "", shortcutID, "", "", nil
 }
 
 // resolveFolderShortcut follows a folder shortcut to its target folder ID, rejecting cycles or non-folder targets.

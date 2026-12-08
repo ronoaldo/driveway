@@ -771,7 +771,7 @@ func TestE2E3_GoogleWorkspaceThreeModes(t *testing.T) {
 
 	var preservedCopy string
 	env.waitFor(8*time.Second, "download-only local edit preserved and Carta.odt restored", func() bool {
-		matches, _ := filepath.Glob(filepath.Join(env.localPath(env.myDriveRel("")), "Carta (edição local *).odt"))
+		matches, _ := filepath.Glob(filepath.Join(env.localPath(env.myDriveRel("")), "Carta (conflito *).odt"))
 		if len(matches) != 1 {
 			return false
 		}

@@ -1,6 +1,8 @@
 package syncer_test
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/md5"
 	"fmt"
@@ -123,11 +125,16 @@ func (h *testHarness) syncOnce() {
 
 func (h *testHarness) writeLocal(rel string, data string) {
 	h.t.Helper()
+	h.writeLocalBytes(rel, []byte(data))
+}
+
+func (h *testHarness) writeLocalBytes(rel string, data []byte) {
+	h.t.Helper()
 	abs := filepath.Join(h.localRoot, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		h.t.Fatalf("mkdir %s: %v", abs, err)
 	}
-	if err := os.WriteFile(abs, []byte(data), 0o644); err != nil {
+	if err := os.WriteFile(abs, data, 0o644); err != nil {
 		h.t.Fatalf("write %s: %v", abs, err)
 	}
 }
@@ -460,9 +467,9 @@ func TestGoogleWorkspaceModes(t *testing.T) {
 		if got := h.readLocal(myDriveRel("Diagrama.svg")); got != "<svg>v1</svg>" {
 			t.Fatalf("expected original Diagrama.svg restored, got %q", got)
 		}
-		matches, _ := filepath.Glob(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Diagrama (edição local *).svg"))))
+		matches, _ := filepath.Glob(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Diagrama (conflito *).svg"))))
 		if len(matches) != 1 {
-			t.Fatalf("expected local edit backup for drawing, got %v", matches)
+			t.Fatalf("expected conflict backup for drawing, got %v", matches)
 		}
 		data, _ := os.ReadFile(matches[0])
 		if string(data) != "<svg>local-edit</svg>" {
@@ -497,26 +504,26 @@ func TestGoogleWorkspaceModes(t *testing.T) {
 		if got := h.readLocal(myDriveRel("Financeiro.ods")); got != "ODS-original" {
 			t.Fatalf("Financeiro.ods = %q, want ODS-original", got)
 		}
-		// User's edit is safely preserved as "(edição local ...)"
-		matches, _ := filepath.Glob(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Financeiro (edição local *).ods"))))
+		// User's edit is safely preserved as "(conflito ...)"
+		matches, _ := filepath.Glob(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Financeiro (conflito *).ods"))))
 		if len(matches) != 1 {
-			t.Fatalf("expected 1 local edit copy, got %v", matches)
+			t.Fatalf("expected 1 conflict copy, got %v", matches)
 		}
 		saved, _ := os.ReadFile(matches[0])
 		if string(saved) != "ODS-modificado-usuario" {
 			t.Fatalf("saved local edit = %q", string(saved))
 		}
 
-		// Verify warning activity recorded
+		// Verify conflict activity recorded
 		activities, _ := h.store.ListRecentActivity(context.Background(), 10)
-		var sawWarning bool
+		var sawConflict bool
 		for _, a := range activities {
-			if a.Action == "warning" && a.Path == myDriveRel("Financeiro.ods") {
-				sawWarning = true
+			if a.Action == "conflict" && a.Path == myDriveRel("Financeiro.ods") {
+				sawConflict = true
 			}
 		}
-		if !sawWarning {
-			t.Fatalf("expected warning activity for download_only local edit, got %+v", activities)
+		if !sawConflict {
+			t.Fatalf("expected conflict activity for download_only local edit, got %+v", activities)
 		}
 	})
 
@@ -988,6 +995,7 @@ func newCountingHarness(t *testing.T, cfgMod func(*model.Config)) (*testHarness,
 		Config:        cfg,
 		Drive:         cc,
 		Store:         h.store,
+		DataDir:       h.dataDir,
 		TrashDataHome: h.trashHome,
 		Debounce:      50 * time.Millisecond,
 		Now:           func() time.Time { return h.now },
@@ -1864,15 +1872,335 @@ func TestReconcile_RemoteRenamedAndRecreatedSameNameNoConflict(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSelectedFolders: %v", err)
 	}
-	if len(selected) != 1 || selected[0].DriveID != f1.ID {
-		t.Fatalf("expected selection to remain on F1 (%q), got %+v", f1.ID, selected)
+	if len(selected) != 1 || selected[0].DriveID != f1.ID || selected[0].Name != "Projetos Antigos" || selected[0].LocalSubdir != "Projetos Antigos" {
+		t.Fatalf("expected selection to remain on F1 (%q) updated to Projetos Antigos, got %+v", f1.ID, selected)
 	}
 
-	localDir := filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Projetos")))
-	if b, err := os.ReadFile(filepath.Join(localDir, "plano.txt")); err != nil || string(b) != "original" {
-		t.Fatalf("expected original plano.txt preserved, got=%q err=%v", b, err)
+	renamedDir := filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Projetos Antigos")))
+	if b, err := os.ReadFile(filepath.Join(renamedDir, "plano.txt")); err != nil || string(b) != "original" {
+		t.Fatalf("expected original plano.txt preserved in Projetos Antigos, got=%q err=%v", b, err)
 	}
-	if _, err := os.Stat(filepath.Join(localDir, "novo.txt")); !os.IsNotExist(err) {
+	oldDir := filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Projetos")))
+	if _, err := os.Stat(oldDir); !os.IsNotExist(err) {
+		t.Fatalf("expected old Projetos dir renamed away, stat err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(renamedDir, "novo.txt")); !os.IsNotExist(err) {
 		t.Fatalf("expected unselected F2 file novo.txt NOT to be synced, stat err = %v", err)
 	}
+}
+
+func TestReconcile_LocalRenameSelectedFolderAndChildScopes(t *testing.T) {
+	for _, syncRootFiles := range []bool{true, false} {
+		name := fmt.Sprintf("SyncRootFiles=%t", syncRootFiles)
+		t.Run(name, func(t *testing.T) {
+			h, cc := newCountingHarness(t, func(c *model.Config) {
+				c.SyncAllMyDrive = false
+				c.SyncRootFiles = syncRootFiles
+			})
+			ctx := context.Background()
+
+			imgs := h.srv.AddFolder("Imagens", "root")
+			ass := h.srv.AddFolder("Assinatura", imgs.ID)
+			jog := h.srv.AddFolder("Joganeiros", imgs.ID)
+			unselected := h.srv.AddFolder("Screenshots", imgs.ID)
+			h.srv.AddFile("logo.png", imgs.ID, "image/png", []byte("logo-bytes"))
+			h.srv.AddFile("ass.png", ass.ID, "image/png", []byte("assinatura-bytes"))
+			h.srv.AddFile("thumb.png", jog.ID, "image/png", []byte("thumb-bytes"))
+			h.srv.AddFile("sc.png", unselected.ID, "image/png", []byte("unselected-bytes"))
+
+			if err := h.engine.SetSelectedFolders(ctx, []model.SelectedFolder{
+				{DriveID: imgs.ID, Name: imgs.Name, ParentID: "root", LocalSubdir: "Imagens", Recursive: false},
+				{DriveID: ass.ID, Name: ass.Name, ParentID: imgs.ID, LocalSubdir: "Imagens/Assinatura", Recursive: true},
+				{DriveID: jog.ID, Name: jog.Name, ParentID: imgs.ID, LocalSubdir: "Imagens/Joganeiros", Recursive: true},
+			}, false); err != nil {
+				t.Fatalf("SetSelectedFolders: %v", err)
+			}
+			h.syncOnce()
+
+			oldDir := filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Imagens")))
+			newDir := filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Imagens@Drive")))
+			if err := os.Rename(oldDir, newDir); err != nil {
+				t.Fatalf("os.Rename(%q -> %q): %v", oldDir, newDir, err)
+			}
+			// Create an unrelated untracked sibling dir to ensure probe scanning does not upload it.
+			unrelatedDir := filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("PastaLocalNaoSelecionada")))
+			if err := os.MkdirAll(unrelatedDir, 0o755); err != nil {
+				t.Fatalf("mkdir unrelated: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(unrelatedDir, "ignorar.txt"), []byte("local-only"), 0o644); err != nil {
+				t.Fatalf("write unrelated file: %v", err)
+			}
+
+			cc.reset()
+			h.syncOnce()
+
+			if cc.trashes != 0 {
+				t.Fatalf("expected 0 TrashFile calls on local ScopeRoot rename, got %d", cc.trashes)
+			}
+			if cc.moves != 1 {
+				t.Fatalf("expected 1 MoveOrRenameFile call, got %d", cc.moves)
+			}
+			if cc.downloads != 0 || cc.exports != 0 {
+				t.Fatalf("expected 0 downloads/exports on rename, got downloads=%d exports=%d", cc.downloads, cc.exports)
+			}
+			if h.findRemoteByName("PastaLocalNaoSelecionada", false) != nil {
+				t.Fatalf("unrelated local sibling folder must NOT be uploaded in selective sync")
+			}
+
+			storedImgs, _ := h.srv.GetStoredFile(imgs.ID)
+			if storedImgs.Trashed || storedImgs.Name != "Imagens@Drive" {
+				t.Fatalf("expected Imagens renamed to Imagens@Drive on Drive, got %+v", storedImgs)
+			}
+			storedAss, _ := h.srv.GetStoredFile(ass.ID)
+			if storedAss.Trashed {
+				t.Fatalf("expected child Assinatura NOT trashed on Drive")
+			}
+
+			selected, err := h.engine.GetSelectedFolders(ctx)
+			if err != nil {
+				t.Fatalf("GetSelectedFolders: %v", err)
+			}
+			byID := make(map[string]model.SelectedFolder, len(selected))
+			for _, sf := range selected {
+				byID[sf.DriveID] = sf
+			}
+			if len(byID) != 3 ||
+				byID[imgs.ID].LocalSubdir != "Imagens@Drive" || byID[imgs.ID].Name != "Imagens@Drive" ||
+				byID[ass.ID].LocalSubdir != "Imagens@Drive/Assinatura" ||
+				byID[jog.ID].LocalSubdir != "Imagens@Drive/Joganeiros" {
+				t.Fatalf("unexpected selected_folders after rename: %+v", selected)
+			}
+
+			// Subsequent sync must be an absolute no-op.
+			cc.reset()
+			h.syncOnce()
+			if cc.trashes != 0 || cc.moves != 0 || cc.downloads != 0 || cc.uploads != 0 || cc.creates != 0 {
+				t.Fatalf("expected no-op second sync, got trashes=%d moves=%d downloads=%d uploads=%d creates=%d",
+					cc.trashes, cc.moves, cc.downloads, cc.uploads, cc.creates)
+			}
+		})
+	}
+}
+
+func TestReconcile_DeletedParentSelectedFolderWithChildScopesSingleTrash(t *testing.T) {
+	h, cc := newCountingHarness(t, func(c *model.Config) {
+		c.SyncAllMyDrive = false
+		c.SyncRootFiles = true
+	})
+	ctx := context.Background()
+
+	imgs := h.srv.AddFolder("Imagens", "root")
+	ass := h.srv.AddFolder("Assinatura", imgs.ID)
+	jog := h.srv.AddFolder("Joganeiros", imgs.ID)
+	h.srv.AddFile("ass.png", ass.ID, "image/png", []byte("ass"))
+	h.srv.AddFile("jog.png", jog.ID, "image/png", []byte("jog"))
+
+	if err := h.engine.SetSelectedFolders(ctx, []model.SelectedFolder{
+		{DriveID: imgs.ID, Name: imgs.Name, ParentID: "root", LocalSubdir: "Imagens", Recursive: false},
+		{DriveID: ass.ID, Name: ass.Name, ParentID: imgs.ID, LocalSubdir: "Imagens/Assinatura", Recursive: true},
+		{DriveID: jog.ID, Name: jog.Name, ParentID: imgs.ID, LocalSubdir: "Imagens/Joganeiros", Recursive: true},
+	}, false); err != nil {
+		t.Fatalf("SetSelectedFolders: %v", err)
+	}
+	h.syncOnce()
+
+	if err := os.RemoveAll(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Imagens")))); err != nil {
+		t.Fatalf("RemoveAll: %v", err)
+	}
+
+	cc.reset()
+	h.syncOnce()
+
+	if cc.trashes != 1 {
+		t.Fatalf("expected exactly 1 TrashFile call on parent deletion, got %d", cc.trashes)
+	}
+	storedImgs, _ := h.srv.GetStoredFile(imgs.ID)
+	if !storedImgs.Trashed {
+		t.Fatalf("expected Imagens trashed on Drive")
+	}
+	selected, err := h.engine.GetSelectedFolders(ctx)
+	if err != nil {
+		t.Fatalf("GetSelectedFolders: %v", err)
+	}
+	if len(selected) != 0 {
+		t.Fatalf("expected all 3 selections removed after parent deletion, got %+v", selected)
+	}
+}
+
+func TestReconcile_RemoteRenameSelectedFolderWithChildScopes(t *testing.T) {
+	h, cc := newCountingHarness(t, func(c *model.Config) {
+		c.SyncAllMyDrive = false
+		c.SyncRootFiles = true
+	})
+	ctx := context.Background()
+
+	imgs := h.srv.AddFolder("Imagens", "root")
+	ass := h.srv.AddFolder("Assinatura", imgs.ID)
+	h.srv.AddFile("logo.png", imgs.ID, "image/png", []byte("logo-v1"))
+	h.srv.AddFile("ass.png", ass.ID, "image/png", []byte("ass-v1"))
+
+	if err := h.engine.SetSelectedFolders(ctx, []model.SelectedFolder{
+		{DriveID: imgs.ID, Name: imgs.Name, ParentID: "root", LocalSubdir: "Imagens", Recursive: false},
+		{DriveID: ass.ID, Name: ass.Name, ParentID: imgs.ID, LocalSubdir: "Imagens/Assinatura", Recursive: true},
+	}, false); err != nil {
+		t.Fatalf("SetSelectedFolders: %v", err)
+	}
+	h.syncOnce()
+
+	if _, err := h.client.MoveOrRenameFile(ctx, imgs.ID, "Imagens Remotas", "", ""); err != nil {
+		t.Fatalf("MoveOrRenameFile: %v", err)
+	}
+
+	cc.reset()
+	h.syncOnce()
+
+	if cc.trashes != 0 || cc.downloads != 0 {
+		t.Fatalf("expected 0 trashes and 0 re-downloads on remote ScopeRoot rename, got trashes=%d downloads=%d", cc.trashes, cc.downloads)
+	}
+	h.assertNotExists(myDriveRel("Imagens"))
+	if got := h.readLocal(myDriveRel("Imagens Remotas/logo.png")); got != "logo-v1" {
+		t.Fatalf("logo.png = %q", got)
+	}
+	if got := h.readLocal(myDriveRel("Imagens Remotas/Assinatura/ass.png")); got != "ass-v1" {
+		t.Fatalf("ass.png = %q", got)
+	}
+
+	selected, err := h.engine.GetSelectedFolders(ctx)
+	if err != nil {
+		t.Fatalf("GetSelectedFolders: %v", err)
+	}
+	byID := make(map[string]model.SelectedFolder, len(selected))
+	for _, sf := range selected {
+		byID[sf.DriveID] = sf
+	}
+	if len(byID) != 2 ||
+		byID[imgs.ID].Name != "Imagens Remotas" || byID[imgs.ID].LocalSubdir != "Imagens Remotas" ||
+		byID[ass.ID].LocalSubdir != "Imagens Remotas/Assinatura" {
+		t.Fatalf("unexpected selected_folders after remote rename: %+v", selected)
+	}
+}
+
+func buildTestZipWithTime(t *testing.T, modTime time.Time, entries map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, content := range entries {
+		hdr := &zip.FileHeader{
+			Name:     name,
+			Method:   zip.Deflate,
+			Modified: modTime,
+		}
+		if strings.HasSuffix(name, "/") {
+			hdr.SetMode(0o755 | os.ModeDir)
+		} else {
+			hdr.SetMode(0o644)
+		}
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatalf("CreateHeader(%q): %v", name, err)
+		}
+		if !strings.HasSuffix(name, "/") {
+			if _, err := w.Write([]byte(content)); err != nil {
+				t.Fatalf("Write(%q): %v", name, err)
+			}
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip Close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestReconcile_WorkspaceBothNewNoFalseConflictAndNoRecursion(t *testing.T) {
+	t.Run("svg_and_ods_and_desktop_identical_adopted_without_conflict", func(t *testing.T) {
+		h, cc := newCountingHarness(t, func(c *model.Config) {
+			c.WorkspaceMode = model.WorkspaceBidirectional
+			c.ExportFormat = model.FormatODF
+		})
+
+		svgBytes := []byte("<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\"/></svg>")
+		h.srv.AddWorkspaceFile("Arena Battles", "root", drive.DrawingMime, map[string][]byte{
+			"image/svg+xml": svgBytes,
+		})
+		h.writeLocal(myDriveRel("Arena Battles.svg"), string(svgBytes))
+
+		zipEntries := map[string]string{
+			"Configurations2/menubar/": "",
+			"content.xml":              "<office:document-content>mesmo</office:document-content>",
+			"meta.xml":                 "<office:document-meta/>",
+		}
+		odsLocal := buildTestZipWithTime(t, time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC), zipEntries)
+		odsRemote := buildTestZipWithTime(t, time.Date(2026, 12, 8, 21, 17, 38, 0, time.UTC), zipEntries)
+		if bytes.Equal(odsLocal, odsRemote) {
+			t.Fatalf("expected test ZIPs with different timestamps to have different raw bytes")
+		}
+		h.srv.AddWorkspaceFile("Planilha", "root", drive.SheetMime, map[string][]byte{
+			"application/vnd.oasis.opendocument.spreadsheet": odsRemote,
+		})
+		h.writeLocalBytes(myDriveRel("Planilha.ods"), odsLocal)
+
+		form := h.srv.AddWorkspaceFile("Formulario", "root", "application/vnd.google-apps.form", nil)
+		formShortcut := drive.FormatDesktopShortcutWithIcon(form.Name, form.WebViewLink, "driveway-form")
+		h.writeLocalBytes(myDriveRel("Formulario.desktop"), formShortcut)
+
+		h.syncOnce()
+
+		if m, _ := filepath.Glob(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("*conflito*")))); len(m) != 0 {
+			t.Fatalf("expected 0 conflict files, got %v\nFormulario.desktop=%q\nwant=%q",
+				m, h.readLocal(myDriveRel("Formulario.desktop")), string(formShortcut))
+		}
+		if cc.uploads != 0 {
+			t.Fatalf("expected 0 uploads when identical Workspace files already exist locally, got %d", cc.uploads)
+		}
+		if got := h.readLocal(myDriveRel("Arena Battles.svg")); got != string(svgBytes) {
+			t.Fatalf("Arena Battles.svg modified: %q", got)
+		}
+
+		// Subsequent sync must remain idle with 0 exports/conflicts/uploads.
+		cc.reset()
+		h.syncOnce()
+		if cc.exports != 0 || cc.uploads != 0 || cc.updates != 0 {
+			t.Fatalf("expected no-op second sync, got exports=%d uploads=%d updates=%d", cc.exports, cc.uploads, cc.updates)
+		}
+	})
+
+	t.Run("divergent_svg_produces_single_conflict_without_recursion", func(t *testing.T) {
+		h, cc := newCountingHarness(t, func(c *model.Config) {
+			c.WorkspaceMode = model.WorkspaceBidirectional
+			c.ExportFormat = model.FormatODF
+		})
+
+		h.srv.AddWorkspaceFile("Diagrama", "root", drive.DrawingMime, map[string][]byte{
+			"image/svg+xml": []byte("<svg>remoto-v1</svg>"),
+		})
+		h.writeLocal(myDriveRel("Diagrama.svg"), "<svg>local-diferente</svg>")
+
+		h.syncOnce()
+
+		if got := h.readLocal(myDriveRel("Diagrama.svg")); got != "<svg>remoto-v1</svg>" {
+			t.Fatalf("canonical Diagrama.svg = %q, want remoto-v1", got)
+		}
+		matches, _ := filepath.Glob(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Diagrama (conflito *).svg"))))
+		if len(matches) != 1 {
+			t.Fatalf("expected 1 conflict copy, got %v", matches)
+		}
+		if gotBytes, _ := os.ReadFile(matches[0]); string(gotBytes) != "<svg>local-diferente</svg>" {
+			t.Fatalf("conflict copy = %q", string(gotBytes))
+		}
+		if cc.uploads != 1 {
+			t.Fatalf("expected 1 upload for conflict copy, got %d", cc.uploads)
+		}
+
+		// Run two more sync cycles to prove zero conflict recursion.
+		cc.reset()
+		h.syncOnce()
+		h.syncOnce()
+		if cc.uploads != 0 || cc.exports != 0 {
+			t.Fatalf("expected 0 uploads/exports on subsequent syncs, got uploads=%d exports=%d", cc.uploads, cc.exports)
+		}
+		matches2, _ := filepath.Glob(filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Diagrama (conflito *).svg"))))
+		if len(matches2) != 1 {
+			t.Fatalf("expected still 1 conflict copy (no recursion), got %v", matches2)
+		}
+	})
 }
