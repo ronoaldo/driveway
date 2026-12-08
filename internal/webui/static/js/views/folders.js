@@ -31,6 +31,7 @@ function getElements() {
     },
 
     searchInput: document.getElementById("folder-search-input"),
+    btnForceFullSync: document.getElementById("btn-force-full-sync"),
     btnReload: document.getElementById("btn-reload-folders"),
     myDriveTree: document.getElementById("mydrive-tree"),
     sharedTree: document.getElementById("shared-tree"),
@@ -821,6 +822,23 @@ export function initFolders(opts = {}) {
   el.searchInput?.addEventListener("input", () => {
     state.folderSearchQuery = el.searchInput.value;
     applyFolderSearch();
+  });
+
+  el.btnForceFullSync?.addEventListener("click", async () => {
+    const btn = el.btnForceFullSync;
+    const accountId = getActiveFoldersAccountId();
+    const url = accountId
+      ? `/api/v1/accounts/${encodeURIComponent(accountId)}/sync?full=true`
+      : "/api/v1/sync/now?full=true";
+    btn.disabled = true;
+    try {
+      await apiRequest(url, { method: "POST" });
+      showToast("Sincronização completa iniciada.", "success");
+    } catch (err) {
+      showToast(err.message || "Erro ao iniciar sincronização completa.", "error");
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   el.btnReload?.addEventListener("click", () => {

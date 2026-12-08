@@ -156,6 +156,18 @@ type Client interface {
 	ListChanges(ctx context.Context, pageToken string) (changes []Change, nextPageToken string, newStartToken string, err error)
 }
 
+// BulkLister is an optional extension of Client that lists all non-trashed
+// files and folders visible to the account in paginated batches.
+type BulkLister interface {
+	ListAllFiles(ctx context.Context, onPage func(loaded int)) ([]RemoteFile, error)
+}
+
+// BatchFolderLister is an optional extension of Client that lists non-trashed
+// children for multiple parent folders in a single batched OR query.
+type BatchFolderLister interface {
+	ListMultiFolderChildren(ctx context.Context, folderIDs []string) ([]RemoteFile, error)
+}
+
 // Option configures an HTTPClient.
 type Option func(*HTTPClient)
 
@@ -370,13 +382,44 @@ func (c *HTTPClient) ListFolderChildren(ctx context.Context, folderID string) ([
 	return c.listFilesQuery(ctx, query)
 }
 
+// ListMultiFolderChildren lists all non-trashed children inside any of folderIDs
+// using a batched OR query, handling pagination transparently.
+func (c *HTTPClient) ListMultiFolderChildren(ctx context.Context, folderIDs []string) ([]RemoteFile, error) {
+	if len(folderIDs) == 0 {
+		return nil, nil
+	}
+	if len(folderIDs) == 1 {
+		return c.ListFolderChildren(ctx, folderIDs[0])
+	}
+	clauses := make([]string, 0, len(folderIDs))
+	for _, id := range folderIDs {
+		if err := validateFileID(id); err != nil {
+			return nil, err
+		}
+		clauses = append(clauses, fmt.Sprintf("'%s' in parents", escapeQueryValue(id)))
+	}
+	query := fmt.Sprintf("(%s) and trashed = false", strings.Join(clauses, " or "))
+	return c.listFilesQuery(ctx, query)
+}
+
 // ListSharedWithMeFolders lists all non-trashed folders shared with the authenticated user.
 func (c *HTTPClient) ListSharedWithMeFolders(ctx context.Context) ([]RemoteFile, error) {
 	query := fmt.Sprintf("sharedWithMe = true and mimeType = '%s' and trashed = false", FolderMimeType)
 	return c.listFilesQuery(ctx, query)
 }
 
+// ListAllFiles lists all non-trashed files and folders visible to the account in
+// paginated batches, invoking onPage (if non-nil) after each page with the
+// cumulative item count.
+func (c *HTTPClient) ListAllFiles(ctx context.Context, onPage func(loaded int)) ([]RemoteFile, error) {
+	return c.listFilesQueryWithProgress(ctx, "trashed = false", onPage)
+}
+
 func (c *HTTPClient) listFilesQuery(ctx context.Context, query string) ([]RemoteFile, error) {
+	return c.listFilesQueryWithProgress(ctx, query, nil)
+}
+
+func (c *HTTPClient) listFilesQueryWithProgress(ctx context.Context, query string, onPage func(loaded int)) ([]RemoteFile, error) {
 	var all []RemoteFile
 	pageToken := ""
 	seenTokens := make(map[string]struct{})
@@ -414,6 +457,9 @@ func (c *HTTPClient) listFilesQuery(ctx context.Context, query string) ([]Remote
 				return nil, err
 			}
 			all = append(all, rf)
+		}
+		if onPage != nil {
+			onPage(len(all))
 		}
 
 		if resp.NextPageToken == "" {

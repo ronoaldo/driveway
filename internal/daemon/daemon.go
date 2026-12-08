@@ -607,12 +607,30 @@ func (d *Daemon) SyncNow(ctx context.Context) error {
 
 // SyncAccount triggers an immediate synchronization cycle for accountID (or all accounts when empty).
 func (d *Daemon) SyncAccount(_ context.Context, accountID string) error {
+	return d.triggerAccountSync(accountID, false)
+}
+
+// FullSyncAccount marks accountID (or all authenticated accounts when empty) for a
+// full remote+local scan and triggers an immediate synchronization cycle.
+func (d *Daemon) FullSyncAccount(_ context.Context, accountID string) error {
+	return d.triggerAccountSync(accountID, true)
+}
+
+func (d *Daemon) triggerAccountSync(accountID string, full bool) error {
+	trigger := func(eng *syncer.Engine) {
+		if full {
+			eng.TriggerFullSync()
+			return
+		}
+		eng.TriggerSync()
+	}
+
 	if accountID == "" {
 		rts := d.accountsSnapshot()
 		triggered := 0
 		for _, rt := range rts {
 			if rt.engine.Status().State != model.StateUnauth {
-				rt.engine.TriggerSync()
+				trigger(rt.engine)
 				triggered++
 			}
 		}
@@ -629,7 +647,7 @@ func (d *Daemon) SyncAccount(_ context.Context, accountID string) error {
 	if rt.engine.Status().State == model.StateUnauth {
 		return &ipc.APIError{StatusCode: http.StatusUnauthorized, Message: syncer.ErrUnauthenticated.Error()}
 	}
-	rt.engine.TriggerSync()
+	trigger(rt.engine)
 	return nil
 }
 
@@ -1759,6 +1777,13 @@ func (d *Daemon) buildStatusSnapshot(ctx context.Context, overrideID string, ove
 		if snap.LastError == "" && acctStatus.LastError != "" {
 			snap.LastError = acctStatus.LastError
 		}
+		if acctStatus.DiskSpaceWarning {
+			snap.DiskSpaceWarning = true
+		}
+		snap.EstimatedDownloadBytes += acctStatus.EstimatedDownloadBytes
+		if acctStatus.AvailableDiskBytes > 0 && (snap.AvailableDiskBytes == 0 || acctStatus.AvailableDiskBytes < snap.AvailableDiskBytes) {
+			snap.AvailableDiskBytes = acctStatus.AvailableDiskBytes
+		}
 		snap.ProgressDone += acctStatus.ProgressDone
 		snap.ProgressTotal += acctStatus.ProgressTotal
 		snap.PendingCount += acctStatus.PendingCount
@@ -2137,17 +2162,20 @@ func buildAccountStatus(rt *accountRuntime, acctCfg model.AccountConfig, engSnap
 	}
 
 	return model.AccountStatus{
-		ID:             rt.id,
-		Email:          email,
-		State:          state,
-		CurrentFile:    engSnap.CurrentFile,
-		ProgressDone:   engSnap.ProgressDone,
-		ProgressTotal:  engSnap.ProgressTotal,
-		PendingCount:   engSnap.PendingCount,
-		LastSyncAt:     engSnap.LastSyncAt,
-		LastError:      engSnap.LastError,
-		SyncAllMyDrive: acctCfg.SyncAllMyDrive,
-		SyncRootFiles:  acctCfg.SyncRootFiles,
+		ID:                     rt.id,
+		Email:                  email,
+		State:                  state,
+		CurrentFile:            engSnap.CurrentFile,
+		ProgressDone:           engSnap.ProgressDone,
+		ProgressTotal:          engSnap.ProgressTotal,
+		PendingCount:           engSnap.PendingCount,
+		LastSyncAt:             engSnap.LastSyncAt,
+		LastError:              engSnap.LastError,
+		DiskSpaceWarning:       engSnap.DiskSpaceWarning,
+		EstimatedDownloadBytes: engSnap.EstimatedDownloadBytes,
+		AvailableDiskBytes:     engSnap.AvailableDiskBytes,
+		SyncAllMyDrive:         acctCfg.SyncAllMyDrive,
+		SyncRootFiles:          acctCfg.SyncRootFiles,
 	}
 }
 

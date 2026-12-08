@@ -36,8 +36,10 @@ type syncScope struct {
 	ShortcutID  string // original shortcut ID when the selected folder is a Drive shortcut
 	Name        string
 	LocalSubdir string // "" for SyncAllMyDrive root, otherwise slash-normalized relative path
-	IsShared    bool
-	Recursive   bool
+	IsShared        bool
+	IsRoot          bool
+	Recursive       bool
+	RemotelyTrashed bool
 }
 
 // ListRemoteFolders lists remote Drive folders for selective sync browsing.
@@ -461,6 +463,7 @@ func resolveScopes(ctx context.Context, client drive.Client, st *store.Store, cf
 			Name:        myDriveFolderName,
 			LocalSubdir: myDrivePrefix,
 			IsShared:    false,
+			IsRoot:      true,
 			Recursive:   true,
 		})
 	} else if cfg.SyncRootFiles {
@@ -476,6 +479,7 @@ func resolveScopes(ctx context.Context, client drive.Client, st *store.Store, cf
 			Name:        myDriveFolderName,
 			LocalSubdir: myDrivePrefix,
 			IsShared:    false,
+			IsRoot:      true,
 			Recursive:   false,
 		})
 	}
@@ -488,14 +492,25 @@ func resolveScopes(ctx context.Context, client drive.Client, st *store.Store, cf
 		if err != nil {
 			return nil, err
 		}
-		if targetID == "" {
-			continue
-		}
 		rawSubdir := normalizeScopeSubdir(sf.LocalSubdir, sf.Name)
 		fullSubdir := scopePrefixedSubdir(accountEmail, sf.IsShared, rawSubdir)
 		name := sf.Name
 		if name == "" && fullSubdir != "" {
 			name = path.Base(fullSubdir)
+		}
+		if targetID == "" {
+			if sf.DriveID != "" {
+				scopes = append(scopes, syncScope{
+					DriveID:         sf.DriveID,
+					ShortcutID:      sf.ShortcutID,
+					Name:            name,
+					LocalSubdir:     fullSubdir,
+					IsShared:        sf.IsShared,
+					Recursive:       sf.Recursive,
+					RemotelyTrashed: true,
+				})
+			}
+			continue
 		}
 		scopes = append(scopes, syncScope{
 			DriveID:     targetID,

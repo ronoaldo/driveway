@@ -56,6 +56,7 @@ type StatusNotifierItem struct {
 	cb      SNICallbacks
 	busName string
 	state   model.SyncState
+	warning bool
 	pixmaps []IconPixmap
 	tooltip ToolTip
 }
@@ -70,7 +71,8 @@ func NewStatusNotifierItem(conn *dbus.Conn, initial model.StatusSnapshot, cb SNI
 		conn:    conn,
 		cb:      cb,
 		state:   initial.State,
-		pixmaps: StateIconPixmaps(initial.State),
+		warning: initial.DiskSpaceWarning,
+		pixmaps: SnapshotIconPixmaps(initial),
 		tooltip: FormatToolTip(initial),
 	}
 }
@@ -152,12 +154,13 @@ func (s *StatusNotifierItem) UpdateStatus(snap model.StatusSnapshot) {
 	newTip := FormatToolTip(snap)
 
 	s.mu.Lock()
-	iconChanged := snap.State != s.state
+	iconChanged := snap.State != s.state || snap.DiskSpaceWarning != s.warning
 	tipChanged := newTip.Title != s.tooltip.Title || newTip.Description != s.tooltip.Description
 	s.state = snap.State
+	s.warning = snap.DiskSpaceWarning
 	var newPixmaps []IconPixmap
 	if iconChanged {
-		newPixmaps = StateIconPixmaps(snap.State)
+		newPixmaps = SnapshotIconPixmaps(snap)
 		s.pixmaps = newPixmaps
 	}
 	s.tooltip = newTip
@@ -289,6 +292,12 @@ func FormatStatusSubtitle(snap model.StatusSnapshot) string {
 			return "Sincronizando..."
 		}
 	case model.StatePaused:
+		if snap.DiskSpaceWarning {
+			if msg := escapeTooltipField(snap.LastError); msg != "" {
+				return fmt.Sprintf("Alerta: %s", msg)
+			}
+			return "Alerta: espaço em disco insuficiente"
+		}
 		return "Pausado"
 	case model.StateError:
 		if msg := escapeTooltipField(snap.LastError); msg != "" {

@@ -1728,3 +1728,151 @@ func TestReconcile_SecurityAndIntegrityRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestReconcile_DeletedSelectedFolderTrashesRemoteAndDeselects(t *testing.T) {
+	h := newHarness(t, func(c *model.Config) {
+		c.SyncAllMyDrive = false
+		c.SyncRootFiles = true
+	})
+
+	ctx := context.Background()
+	driveTest := h.srv.AddFolder("DrivewayTest", "root")
+	sub := h.srv.AddFolder("Sub", driveTest.ID)
+	h.srv.AddFile("doc.txt", sub.ID, "text/plain", []byte("hello"))
+
+	if err := h.engine.SetSelectedFolders(ctx, []model.SelectedFolder{
+		{DriveID: driveTest.ID, Name: driveTest.Name, Recursive: true},
+	}, false); err != nil {
+		t.Fatalf("SetSelectedFolders: %v", err)
+	}
+	h.syncOnce()
+
+	localDir := filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("DrivewayTest")))
+	if _, err := os.Stat(filepath.Join(localDir, "Sub", "doc.txt")); err != nil {
+		t.Fatalf("expected synced file before deletion: %v", err)
+	}
+
+	// Simulate moving DrivewayTest to the local trash (removing it locally).
+	if err := os.RemoveAll(localDir); err != nil {
+		t.Fatalf("RemoveAll(%q): %v", localDir, err)
+	}
+	h.syncOnce()
+
+	// DrivewayTest must NOT be recreated locally, must be trashed on Drive, and must be deselected.
+	if _, err := os.Stat(localDir); !os.IsNotExist(err) {
+		t.Fatalf("expected %q NOT to be recreated locally, stat err = %v", localDir, err)
+	}
+	rf, err := h.client.GetFile(ctx, driveTest.ID)
+	if err != nil {
+		t.Fatalf("GetFile(DrivewayTest): %v", err)
+	}
+	if !rf.Trashed {
+		t.Fatalf("expected DrivewayTest to be trashed on Drive after local deletion")
+	}
+	selected, err := h.engine.GetSelectedFolders(ctx)
+	if err != nil {
+		t.Fatalf("GetSelectedFolders: %v", err)
+	}
+	if len(selected) != 0 {
+		t.Fatalf("expected DrivewayTest to be removed from selected_folders, got %+v", selected)
+	}
+}
+
+func TestReconcile_RemoteDeletedSelectedFolderTrashesLocalAndDeselects(t *testing.T) {
+	h := newHarness(t, func(c *model.Config) {
+		c.SyncAllMyDrive = false
+		c.SyncRootFiles = true
+	})
+
+	ctx := context.Background()
+	driveTest := h.srv.AddFolder("DrivewayTest", "root")
+	sub := h.srv.AddFolder("Sub", driveTest.ID)
+	h.srv.AddFile("doc.txt", sub.ID, "text/plain", []byte("hello"))
+
+	if err := h.engine.SetSelectedFolders(ctx, []model.SelectedFolder{
+		{DriveID: driveTest.ID, Name: driveTest.Name, Recursive: true},
+	}, false); err != nil {
+		t.Fatalf("SetSelectedFolders: %v", err)
+	}
+	h.syncOnce()
+
+	localDir := filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("DrivewayTest")))
+	if _, err := os.Stat(filepath.Join(localDir, "Sub", "doc.txt")); err != nil {
+		t.Fatalf("expected synced file before remote deletion: %v", err)
+	}
+
+	// Trash DrivewayTest remotely on Drive.
+	if err := h.client.TrashFile(ctx, driveTest.ID); err != nil {
+		t.Fatalf("TrashFile(DrivewayTest): %v", err)
+	}
+	h.syncOnce()
+
+	if _, err := os.Stat(localDir); !os.IsNotExist(err) {
+		t.Fatalf("expected %q to be moved to local trash after remote deletion, stat err = %v", localDir, err)
+	}
+	selected, err := h.engine.GetSelectedFolders(ctx)
+	if err != nil {
+		t.Fatalf("GetSelectedFolders: %v", err)
+	}
+	if len(selected) != 0 {
+		t.Fatalf("expected DrivewayTest to be removed from selected_folders, got %+v", selected)
+	}
+
+	// Recreating a new folder with the same name can be selected and synced cleanly.
+	recreated := h.srv.AddFolder("DrivewayTest", "root")
+	h.srv.AddFile("new.txt", recreated.ID, "text/plain", []byte("recreated"))
+	if err := h.engine.SetSelectedFolders(ctx, []model.SelectedFolder{
+		{DriveID: recreated.ID, Name: recreated.Name, Recursive: true},
+	}, false); err != nil {
+		t.Fatalf("SetSelectedFolders(recreated): %v", err)
+	}
+	h.syncOnce()
+
+	got, err := os.ReadFile(filepath.Join(localDir, "new.txt"))
+	if err != nil || string(got) != "recreated" {
+		t.Fatalf("expected recreated folder file new.txt, got=%q err=%v", got, err)
+	}
+}
+
+func TestReconcile_RemoteRenamedAndRecreatedSameNameNoConflict(t *testing.T) {
+	h := newHarness(t, func(c *model.Config) {
+		c.SyncAllMyDrive = false
+		c.SyncRootFiles = true
+	})
+
+	ctx := context.Background()
+	f1 := h.srv.AddFolder("Projetos", "root")
+	h.srv.AddFile("plano.txt", f1.ID, "text/plain", []byte("original"))
+
+	if err := h.engine.SetSelectedFolders(ctx, []model.SelectedFolder{
+		{DriveID: f1.ID, Name: f1.Name, Recursive: true},
+	}, false); err != nil {
+		t.Fatalf("SetSelectedFolders: %v", err)
+	}
+	h.syncOnce()
+
+	// Rename F1 remotely and create a brand new folder F2 with the old name "Projetos".
+	if _, err := h.client.MoveOrRenameFile(ctx, f1.ID, "Projetos Antigos", "", ""); err != nil {
+		t.Fatalf("MoveOrRenameFile(F1): %v", err)
+	}
+	f2 := h.srv.AddFolder("Projetos", "root")
+	h.srv.AddFile("novo.txt", f2.ID, "text/plain", []byte("nao-selecionado"))
+
+	h.syncOnce()
+
+	selected, err := h.engine.GetSelectedFolders(ctx)
+	if err != nil {
+		t.Fatalf("GetSelectedFolders: %v", err)
+	}
+	if len(selected) != 1 || selected[0].DriveID != f1.ID {
+		t.Fatalf("expected selection to remain on F1 (%q), got %+v", f1.ID, selected)
+	}
+
+	localDir := filepath.Join(h.localRoot, filepath.FromSlash(myDriveRel("Projetos")))
+	if b, err := os.ReadFile(filepath.Join(localDir, "plano.txt")); err != nil || string(b) != "original" {
+		t.Fatalf("expected original plano.txt preserved, got=%q err=%v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(localDir, "novo.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected unselected F2 file novo.txt NOT to be synced, stat err = %v", err)
+	}
+}

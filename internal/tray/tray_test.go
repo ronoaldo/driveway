@@ -79,15 +79,36 @@ func TestRenderStateIconAndPixmaps(t *testing.T) {
 			t.Fatalf("state %q corner pixel = %v, want [0 0 0 0]", state, corner)
 		}
 
-		// Verify ARGB32 byte order by sampling:
-		// 1) A known interior base hexagon pixel (x=22, y=10) in the brand blue-cyan gradient.
+		// Verify ARGB32 byte order and state tinting by sampling:
+		// 1) A known interior base hexagon pixel (x=22, y=10).
 		// 2) The corner status badge center pixel (x=37, y=37 -> nx≈+0.56, ny≈+0.56) in StateBadgeColor(state).
 		hexPx, hexPy := 22, 10
 		hexOff := (hexPy*48 + hexPx) * 4
 		gotHexA, gotHexR, gotHexG, gotHexB := pm48.Data[hexOff], pm48.Data[hexOff+1], pm48.Data[hexOff+2], pm48.Data[hexOff+3]
-		if gotHexA != 0xff || gotHexR > 0x25 || gotHexG < 0x90 || gotHexB < 0xd0 {
-			t.Fatalf("state %q base hexagon pixel ARGB = [%#02x %#02x %#02x %#02x], want opaque brand blue-cyan",
-				state, gotHexA, gotHexR, gotHexG, gotHexB)
+		if gotHexA != 0xff {
+			t.Fatalf("state %q base hexagon pixel alpha = %#02x, want 0xff", state, gotHexA)
+		}
+		switch state {
+		case model.StateIdle:
+			if gotHexR > 0x25 || gotHexG < 0x90 || gotHexB < 0xd0 {
+				t.Fatalf("state %q base hexagon pixel ARGB = [%#02x %#02x %#02x %#02x], want opaque brand blue-cyan",
+					state, gotHexA, gotHexR, gotHexG, gotHexB)
+			}
+		case model.StateSyncing:
+			if gotHexB <= gotHexR || gotHexB < 0x90 {
+				t.Fatalf("state %q expected blue-tinted hexagon pixel, got ARGB = [%#02x %#02x %#02x %#02x]",
+					state, gotHexA, gotHexR, gotHexG, gotHexB)
+			}
+		case model.StatePaused:
+			if gotHexR == 0 || gotHexR > gotHexG+15 || gotHexG > gotHexR+15 || gotHexB > gotHexG+15 {
+				t.Fatalf("state %q expected gray-tinted hexagon pixel, got ARGB = [%#02x %#02x %#02x %#02x]",
+					state, gotHexA, gotHexR, gotHexG, gotHexB)
+			}
+		case model.StateError, model.StateUnauth:
+			if gotHexR <= gotHexG || gotHexR <= gotHexB {
+				t.Fatalf("state %q expected red-tinted hexagon pixel, got ARGB = [%#02x %#02x %#02x %#02x]",
+					state, gotHexA, gotHexR, gotHexG, gotHexB)
+			}
 		}
 
 		badgePx, badgePy := 37, 37
@@ -835,5 +856,30 @@ func TestMenuGetGroupPropertiesLimit(t *testing.T) {
 	tooMany := make([]int32, maxGroupPropertyIDs+1)
 	if _, err := menu.GetGroupProperties(tooMany, nil); err == nil {
 		t.Fatal("expected error when GetGroupProperties receives excessive IDs")
+	}
+}
+
+func TestTrayWarningIconTintingAndTooltip(t *testing.T) {
+	pausedIcon := RenderVisualIcon(model.StatePaused, false, 48)
+	warningIcon := RenderVisualIcon(model.StatePaused, true, 48)
+	if bytes.Equal(pausedIcon.Data, warningIcon.Data) {
+		t.Fatal("expected warning=true icon pixels to differ from normal StatePaused pixels")
+	}
+
+	sni := NewStatusNotifierItem(nil, model.StatusSnapshot{State: model.StatePaused}, SNICallbacks{})
+	before := sni.IconPixmaps()[1].Data
+
+	sni.UpdateStatus(model.StatusSnapshot{
+		State:            model.StatePaused,
+		DiskSpaceWarning: true,
+		LastError:        "espaço em disco insuficiente: estimado 10.0 GiB, disponível 2.0 GiB",
+	})
+	after := sni.IconPixmaps()[1].Data
+	if bytes.Equal(before, after) {
+		t.Fatal("expected StatusNotifierItem to refresh IconPixmap when DiskSpaceWarning toggles true")
+	}
+	tip := sni.ToolTip()
+	if !strings.Contains(tip.Description, "Alerta:") || !strings.Contains(tip.Description, "espaço em disco insuficiente") {
+		t.Fatalf("unexpected warning tooltip description: %q", tip.Description)
 	}
 }

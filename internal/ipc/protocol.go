@@ -70,6 +70,12 @@ type AccountController interface {
 	ListAccountActivity(ctx context.Context, accountID, action, query string, limit, offset int) (ActivityListResponse, error)
 }
 
+// FullSyncController optionally extends Controller/AccountController to force a
+// full remote+local synchronization scan for an account (or all accounts when empty).
+type FullSyncController interface {
+	FullSyncAccount(ctx context.Context, accountID string) error
+}
+
 // AccountSyncSettingsRequest is the JSON request body for PUT /v1/accounts/{id}/sync-settings.
 type AccountSyncSettingsRequest struct {
 	SyncAllMyDrive bool `json:"sync_all_my_drive"`

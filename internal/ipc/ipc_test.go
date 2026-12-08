@@ -1151,3 +1151,35 @@ func TestServerDoubleStartAndSymlinkSocketDirRejected(t *testing.T) {
 		}
 	})
 }
+
+type mockFullSyncController struct {
+	mockAccountController
+	fullCalls []string
+}
+
+func (m *mockFullSyncController) FullSyncAccount(_ context.Context, accountID string) error {
+	m.fullCalls = append(m.fullCalls, accountID)
+	return nil
+}
+
+func TestServerFullSyncQueryDispatch(t *testing.T) {
+	ctrl := &mockFullSyncController{}
+	srv := NewServer(filepath.Join(t.TempDir(), "s.sock"), ctrl, NewBroadcaster())
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	for _, path := range []string{"/v1/sync/now?full=true", "/v1/accounts/alice/sync?full=true"} {
+		resp, err := http.Post(ts.URL+path, "application/json", nil)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s status = %d, want 200", path, resp.StatusCode)
+		}
+	}
+
+	if len(ctrl.fullCalls) != 2 || ctrl.fullCalls[0] != "" || ctrl.fullCalls[1] != "alice" {
+		t.Fatalf("unexpected FullSyncAccount calls: %v", ctrl.fullCalls)
+	}
+}

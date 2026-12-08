@@ -1031,3 +1031,87 @@ func TestClient_DefensiveLimits(t *testing.T) {
 		t.Fatalf("expected positive bounded fallback for negative Retry-After, got %v", d)
 	}
 }
+
+func TestHTTPClient_ListAllFilesPaginationAndProgress(t *testing.T) {
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/drive/v3/files" {
+			http.NotFound(w, r)
+			return
+		}
+		q := r.URL.Query()
+		queries = append(queries, q.Get("q"))
+		w.Header().Set("Content-Type", "application/json")
+		switch q.Get("pageToken") {
+		case "":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"nextPageToken": "p2",
+				"files": []map[string]any{
+					{"id": "f1", "name": "Doc1", "mimeType": "text/plain", "parents": []string{"root"}},
+					{"id": "d1", "name": "Dir1", "mimeType": FolderMimeType, "parents": []string{"root"}},
+				},
+			})
+		case "p2":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"files": []map[string]any{
+					{"id": "f2", "name": "Doc2", "mimeType": "text/plain", "parents": []string{"d1"}},
+				},
+			})
+		default:
+			http.Error(w, "unexpected pageToken", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(srv)
+	var pages []int
+	files, err := c.ListAllFiles(context.Background(), func(loaded int) {
+		pages = append(pages, loaded)
+	})
+	if err != nil {
+		t.Fatalf("ListAllFiles: %v", err)
+	}
+	if len(files) != 3 {
+		t.Fatalf("got %d files, want 3", len(files))
+	}
+	if len(pages) != 2 || pages[0] != 2 || pages[1] != 3 {
+		t.Fatalf("onPage progress = %v, want [2 3]", pages)
+	}
+	for _, q := range queries {
+		if q != "trashed = false" {
+			t.Fatalf("query = %q, want %q", q, "trashed = false")
+		}
+	}
+}
+
+func TestHTTPClient_ListMultiFolderChildren(t *testing.T) {
+	var gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/drive/v3/files" {
+			http.NotFound(w, r)
+			return
+		}
+		gotQuery = r.URL.Query().Get("q")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"files": []map[string]any{
+				{"id": "f1", "name": "A.txt", "mimeType": "text/plain", "parents": []string{"d1"}},
+				{"id": "f2", "name": "B.txt", "mimeType": "text/plain", "parents": []string{"d2"}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	c := newTestClient(srv)
+	files, err := c.ListMultiFolderChildren(context.Background(), []string{"d1", "d2"})
+	if err != nil {
+		t.Fatalf("ListMultiFolderChildren: %v", err)
+	}
+	if len(files) != 2 {
+		t.Fatalf("got %d files, want 2", len(files))
+	}
+	wantQ := "('d1' in parents or 'd2' in parents) and trashed = false"
+	if gotQuery != wantQ {
+		t.Fatalf("query = %q, want %q", gotQuery, wantQ)
+	}
+}

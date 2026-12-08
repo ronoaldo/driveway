@@ -1413,3 +1413,107 @@ func TestQA_WebUIAndInteractiveOAuth(t *testing.T) {
 		return err == nil && string(b) == "sync ok apos oauth"
 	})
 }
+
+// 10. TestQA_ManySelectedFoldersSimultaneousSync verifies that selecting many
+// folders simultaneously with nested hierarchies completes quickly via bulk
+// listing and syncs all selected subtrees without getting stuck at 0/0.
+func TestQA_ManySelectedFoldersSimultaneousSync(t *testing.T) {
+	h := newQAHarness(t, qaHarnessOptions{})
+	h.waitState(model.StateIdle)
+
+	const folderCount = 30
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	accts, err := h.ipcClient.ListAccounts(ctx)
+	if err != nil || len(accts) == 0 {
+		t.Fatalf("ListAccounts: %v (len=%d)", err, len(accts))
+	}
+	acct := accts[0]
+	if acct.SyncAllMyDrive || acct.SyncRootFiles {
+		if _, err := h.ipcClient.UpdateAccountSyncSettings(ctx, acct.ID, false, false); err != nil {
+			t.Fatalf("UpdateAccountSyncSettings(false, false): %v", err)
+		}
+		h.waitState(model.StateIdle)
+		t.Cleanup(func() {
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cleanCancel()
+			_, _ = h.ipcClient.UpdateAccountSyncSettings(cleanCtx, acct.ID, acct.SyncAllMyDrive, acct.SyncRootFiles)
+		})
+	}
+
+	// Create an unselected folder that must stay out of local sync.
+	unselected := h.adminCreateFile(qaCreateFileReq{
+		Account:  h.account,
+		Name:     "NaoSelecionada",
+		ParentID: "root",
+		MimeType: drive.FolderMimeType,
+	})
+	h.adminCreateFile(qaCreateFileReq{
+		Account:  h.account,
+		Name:     "ignorado.txt",
+		ParentID: unselected.ID,
+		MimeType: "text/plain",
+		Content:  "nao deve baixar",
+	})
+
+	// Seed 30 folders with 2 levels of subfolders and files each (90+ folders total).
+	var selections []model.SelectedFolder
+	for i := 0; i < folderCount; i++ {
+		topName := fmt.Sprintf("Lote_%02d", i)
+		top := h.adminCreateFile(qaCreateFileReq{
+			Account:  h.account,
+			Name:     topName,
+			ParentID: "root",
+			MimeType: drive.FolderMimeType,
+		})
+		mid := h.adminCreateFile(qaCreateFileReq{
+			Account:  h.account,
+			Name:     "Nivel1",
+			ParentID: top.ID,
+			MimeType: drive.FolderMimeType,
+		})
+		leaf := h.adminCreateFile(qaCreateFileReq{
+			Account:  h.account,
+			Name:     "Nivel2",
+			ParentID: mid.ID,
+			MimeType: drive.FolderMimeType,
+		})
+		h.adminCreateFile(qaCreateFileReq{
+			Account:  h.account,
+			Name:     "item.txt",
+			ParentID: leaf.ID,
+			MimeType: "text/plain",
+			Content:  fmt.Sprintf("conteudo-%02d", i),
+		})
+		selections = append(selections, model.SelectedFolder{
+			DriveID:   top.ID,
+			Name:      top.Name,
+			Recursive: true,
+		})
+	}
+
+	if err := h.ipcClient.SetSelectedFolders(ctx, selections, false); err != nil {
+		t.Fatalf("SetSelectedFolders(%d folders): %v", folderCount, err)
+	}
+
+	h.waitFor(20*time.Second, "all 30 selected folders synced to disk", func() bool {
+		for i := 0; i < folderCount; i++ {
+			p := h.accountDrivePath(h.account, fmt.Sprintf("Lote_%02d/Nivel1/Nivel2/item.txt", i))
+			b, err := os.ReadFile(p)
+			if err != nil || string(b) != fmt.Sprintf("conteudo-%02d", i) {
+				return false
+			}
+		}
+		return true
+	})
+
+	h.waitFor(10*time.Second, "daemon returns to idle after multi-folder sync", func() bool {
+		snap, err := h.ipcClient.Status(ctx)
+		return err == nil && snap.State == model.StateIdle
+	})
+
+	if _, err := os.Stat(h.accountDrivePath(h.account, "NaoSelecionada")); !os.IsNotExist(err) {
+		t.Fatalf("expected NaoSelecionada not to be synced, stat err = %v", err)
+	}
+}

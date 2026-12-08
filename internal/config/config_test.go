@@ -109,8 +109,8 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.PollIntervalSec != 30 {
 		t.Errorf("PollIntervalSec = %d, want 30", cfg.PollIntervalSec)
 	}
-	if cfg.FullScanIntervalMin != 15 {
-		t.Errorf("FullScanIntervalMin = %d, want 15", cfg.FullScanIntervalMin)
+	if cfg.FullScanIntervalMin != 360 {
+		t.Errorf("FullScanIntervalMin = %d, want 360", cfg.FullScanIntervalMin)
 	}
 	if cfg.WorkspaceMode != model.WorkspaceDownloadOnly {
 		t.Errorf("WorkspaceMode = %q, want %q", cfg.WorkspaceMode, model.WorkspaceDownloadOnly)
@@ -217,8 +217,8 @@ func TestLoad_PartialJSONAndBooleans(t *testing.T) {
 		if cfg.PollIntervalSec != 30 {
 			t.Errorf("PollIntervalSec = %d, want 30", cfg.PollIntervalSec)
 		}
-		if cfg.FullScanIntervalMin != 15 {
-			t.Errorf("FullScanIntervalMin = %d, want 15", cfg.FullScanIntervalMin)
+		if cfg.FullScanIntervalMin != 360 {
+			t.Errorf("FullScanIntervalMin = %d, want 360", cfg.FullScanIntervalMin)
 		}
 		if cfg.WorkspaceMode != model.WorkspaceDownloadOnly {
 			t.Errorf("WorkspaceMode = %q, want %q", cfg.WorkspaceMode, model.WorkspaceDownloadOnly)

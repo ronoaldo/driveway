@@ -3,6 +3,7 @@ package syncer_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -1343,4 +1344,570 @@ func waitFor(t *testing.T, timeout time.Duration, desc string, cond func() bool)
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", desc)
+}
+
+type slowListClient struct {
+	drive.Client
+	delay       time.Duration
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+}
+
+func (c *slowListClient) ListFolderChildren(ctx context.Context, folderID string) ([]drive.RemoteFile, error) {
+	cur := c.inFlight.Add(1)
+	for {
+		prev := c.maxInFlight.Load()
+		if cur <= prev || c.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer c.inFlight.Add(-1)
+
+	select {
+	case <-time.After(c.delay):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return c.Client.ListFolderChildren(ctx, folderID)
+}
+
+type countingGetFileClient struct {
+	drive.Client
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (c *countingGetFileClient) GetFile(ctx context.Context, fileID string) (*drive.RemoteFile, error) {
+	c.mu.Lock()
+	if c.counts == nil {
+		c.counts = make(map[string]int)
+	}
+	c.counts[fileID]++
+	c.mu.Unlock()
+	return c.Client.GetFile(ctx, fileID)
+}
+
+func (c *countingGetFileClient) count(fileID string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.counts[fileID]
+}
+
+func TestEngine_ConcurrentFolderScanAndProgress(t *testing.T) {
+	srv := fakedrive.NewServer()
+	t.Cleanup(srv.Close)
+
+	email := "scan@example.com"
+	srv.SetAccountEmail(email)
+
+	var selections []model.SelectedFolder
+	for i := 0; i < 8; i++ {
+		name := fmt.Sprintf("Folder%02d", i)
+		top := srv.AddFolder(name, "root")
+		sub := srv.AddFolder("Sub", top.ID)
+		srv.AddFile("note.txt", sub.ID, "text/plain", []byte(name))
+		selections = append(selections, model.SelectedFolder{
+			DriveID:     top.ID,
+			Name:        top.Name,
+			LocalSubdir: top.Name,
+			Recursive:   true,
+		})
+	}
+
+	httpClient := drive.NewHTTPClient(nil,
+		drive.WithBaseURL(srv.URL()+"/drive/v3"),
+		drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+		drive.WithRetryBaseDelay(time.Millisecond),
+	)
+	client := &slowListClient{
+		Client: httpClient,
+		delay:  25 * time.Millisecond,
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	var (
+		snapsMu sync.Mutex
+		snaps   []model.StatusSnapshot
+	)
+	localRoot := t.TempDir()
+	eng := syncer.NewEngine(syncer.Options{
+		Config: model.Config{
+			LocalRoot:           localRoot,
+			PollIntervalSec:     30,
+			FullScanIntervalMin: 15,
+			WorkspaceMode:       model.WorkspaceDownloadOnly,
+			ExportFormat:        model.FormatODF,
+			SyncAllMyDrive:      false,
+		},
+		Drive:         client,
+		Store:         st,
+		TrashDataHome: t.TempDir(),
+		OnStatus: func(snap model.StatusSnapshot) {
+			snapsMu.Lock()
+			snaps = append(snaps, snap)
+			snapsMu.Unlock()
+		},
+	})
+	eng.SetDriveClient(client, email)
+
+	if err := eng.SetSelectedFolders(context.Background(), selections, false); err != nil {
+		t.Fatalf("SetSelectedFolders: %v", err)
+	}
+	if err := eng.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce: %v", err)
+	}
+
+	if gotMax := client.maxInFlight.Load(); gotMax < 2 {
+		t.Fatalf("expected concurrent ListFolderChildren (maxInFlight >= 2), got %d", gotMax)
+	}
+
+	snapsMu.Lock()
+	sawScanProgress := false
+	for _, s := range snaps {
+		if s.State == model.StateSyncing && s.ProgressTotal > 0 && strings.HasPrefix(s.CurrentFile, "Verificando pasta") {
+			sawScanProgress = true
+			break
+		}
+	}
+	snapsMu.Unlock()
+	if !sawScanProgress {
+		t.Fatalf("expected non-zero folder-scan progress snapshot during SyncOnce, got none")
+	}
+
+	for i := 0; i < 8; i++ {
+		p := filepath.Join(localRoot, email, "Drive", fmt.Sprintf("Folder%02d", i), "Sub", "note.txt")
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected synced file %q: %v", p, err)
+		}
+	}
+}
+
+func TestEngine_SetSelectedFoldersCachesSharedAncestors(t *testing.T) {
+	srv := fakedrive.NewServer()
+	t.Cleanup(srv.Close)
+
+	email := "cache@example.com"
+	srv.SetAccountEmail(email)
+
+	sharedParent := srv.AddFolder("SharedParent", "root")
+	var selections []model.SelectedFolder
+	for i := 0; i < 10; i++ {
+		child := srv.AddFolder(fmt.Sprintf("Child%02d", i), sharedParent.ID)
+		selections = append(selections, model.SelectedFolder{
+			DriveID:   child.ID,
+			Name:      child.Name,
+			Recursive: true,
+		})
+	}
+
+	httpClient := drive.NewHTTPClient(nil,
+		drive.WithBaseURL(srv.URL()+"/drive/v3"),
+		drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+		drive.WithRetryBaseDelay(time.Millisecond),
+	)
+	client := &countingGetFileClient{Client: httpClient}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	eng := syncer.NewEngine(syncer.Options{
+		Config: model.Config{
+			LocalRoot: t.TempDir(),
+		},
+		Drive:         client,
+		Store:         st,
+		TrashDataHome: t.TempDir(),
+	})
+	eng.SetDriveClient(client, email)
+
+	if err := eng.SetSelectedFolders(context.Background(), selections, false); err != nil {
+		t.Fatalf("SetSelectedFolders: %v", err)
+	}
+
+	if got := client.count(sharedParent.ID); got != 1 {
+		t.Fatalf("expected GetFile(%q) to be called once due to caching, got %d", sharedParent.ID, got)
+	}
+
+	stored, err := eng.GetSelectedFolders(context.Background())
+	if err != nil {
+		t.Fatalf("GetSelectedFolders: %v", err)
+	}
+	if len(stored) != 10 {
+		t.Fatalf("expected 10 stored folders, got %d", len(stored))
+	}
+	for i, sf := range stored {
+		want := fmt.Sprintf("SharedParent/Child%02d", i)
+		if sf.LocalSubdir != want {
+			t.Fatalf("stored[%d].LocalSubdir = %q, want %q", i, sf.LocalSubdir, want)
+		}
+	}
+}
+
+type bulkTrackingClient struct {
+	drive.Client
+	listAllCalls   atomic.Int32
+	listBatchCalls atomic.Int32
+	listChildCalls atomic.Int32
+}
+
+func (c *bulkTrackingClient) ListFolderChildren(ctx context.Context, folderID string) ([]drive.RemoteFile, error) {
+	c.listChildCalls.Add(1)
+	return c.Client.ListFolderChildren(ctx, folderID)
+}
+
+func (c *bulkTrackingClient) ListMultiFolderChildren(ctx context.Context, folderIDs []string) ([]drive.RemoteFile, error) {
+	c.listBatchCalls.Add(1)
+	if bl, ok := c.Client.(drive.BatchFolderLister); ok {
+		return bl.ListMultiFolderChildren(ctx, folderIDs)
+	}
+	return nil, errors.New("underlying client does not implement BatchFolderLister")
+}
+
+func (c *bulkTrackingClient) ListAllFiles(ctx context.Context, onPage func(loaded int)) ([]drive.RemoteFile, error) {
+	c.listAllCalls.Add(1)
+	if bl, ok := c.Client.(drive.BulkLister); ok {
+		return bl.ListAllFiles(ctx, onPage)
+	}
+	return nil, errors.New("underlying client does not implement BulkLister")
+}
+
+func TestEngine_BulkListTriggeredOnManySelectedFolders(t *testing.T) {
+	srv := fakedrive.NewServer()
+	t.Cleanup(srv.Close)
+
+	email := "bulk@example.com"
+	srv.SetAccountEmail(email)
+
+	// Create 155 top-level folders (>= bulkListFolderThreshold) each with a nested subfolder and file,
+	// plus an unselected folder that must NOT be synced.
+	unselected := srv.AddFolder("Unselected", "root")
+	srv.AddFile("secret.txt", unselected.ID, "text/plain", []byte("skip"))
+
+	var selections []model.SelectedFolder
+	for i := 0; i < 155; i++ {
+		name := fmt.Sprintf("Bulk%03d", i)
+		top := srv.AddFolder(name, "root")
+		sub := srv.AddFolder("Nested", top.ID)
+		srv.AddFile("data.txt", sub.ID, "text/plain", []byte(name))
+		selections = append(selections, model.SelectedFolder{
+			DriveID:     top.ID,
+			Name:        top.Name,
+			LocalSubdir: top.Name,
+			Recursive:   true,
+		})
+	}
+
+	httpClient := drive.NewHTTPClient(nil,
+		drive.WithBaseURL(srv.URL()+"/drive/v3"),
+		drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+		drive.WithRetryBaseDelay(time.Millisecond),
+	)
+	client := &bulkTrackingClient{Client: httpClient}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	localRoot := t.TempDir()
+	eng := syncer.NewEngine(syncer.Options{
+		Config: model.Config{
+			LocalRoot:           localRoot,
+			PollIntervalSec:     30,
+			FullScanIntervalMin: 15,
+			WorkspaceMode:       model.WorkspaceDownloadOnly,
+			ExportFormat:        model.FormatODF,
+			SyncAllMyDrive:      false,
+		},
+		Drive:         client,
+		Store:         st,
+		TrashDataHome: t.TempDir(),
+	})
+	eng.SetDriveClient(client, email)
+
+	if err := eng.SetSelectedFolders(context.Background(), selections, false); err != nil {
+		t.Fatalf("SetSelectedFolders: %v", err)
+	}
+	if err := eng.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce: %v", err)
+	}
+
+	if gotAll := client.listAllCalls.Load(); gotAll != 1 {
+		t.Fatalf("expected ListAllFiles to be called once, got %d", gotAll)
+	}
+	if gotChild := client.listChildCalls.Load(); gotChild != 0 {
+		t.Fatalf("expected 0 ListFolderChildren calls when bulk listing triggers, got %d", gotChild)
+	}
+
+	for i := 0; i < 155; i++ {
+		p := filepath.Join(localRoot, email, "Drive", fmt.Sprintf("Bulk%03d", i), "Nested", "data.txt")
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("expected synced file %q: %v", p, err)
+		}
+		if string(b) != fmt.Sprintf("Bulk%03d", i) {
+			t.Fatalf("file %q content = %q", p, string(b))
+		}
+	}
+	if _, err := os.Stat(filepath.Join(localRoot, email, "Drive", "Unselected")); !os.IsNotExist(err) {
+		t.Fatalf("expected Unselected folder not to be synced, stat err = %v", err)
+	}
+}
+
+func TestEngine_BatchParentListingForMediumFolderCount(t *testing.T) {
+	srv := fakedrive.NewServer()
+	t.Cleanup(srv.Close)
+
+	email := "batch@example.com"
+	srv.SetAccountEmail(email)
+
+	// 25 selected folders (< bulkListFolderThreshold=150) should use batched OR queries
+	// instead of ListAllFiles or 50 individual ListFolderChildren calls.
+	var selections []model.SelectedFolder
+	for i := 0; i < 25; i++ {
+		name := fmt.Sprintf("Batch%02d", i)
+		top := srv.AddFolder(name, "root")
+		sub := srv.AddFolder("Sub", top.ID)
+		srv.AddFile("item.txt", sub.ID, "text/plain", []byte(name))
+		selections = append(selections, model.SelectedFolder{
+			DriveID:     top.ID,
+			Name:        top.Name,
+			LocalSubdir: top.Name,
+			Recursive:   true,
+		})
+	}
+
+	httpClient := drive.NewHTTPClient(nil,
+		drive.WithBaseURL(srv.URL()+"/drive/v3"),
+		drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+		drive.WithRetryBaseDelay(time.Millisecond),
+	)
+	client := &bulkTrackingClient{Client: httpClient}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	localRoot := t.TempDir()
+	eng := syncer.NewEngine(syncer.Options{
+		Config: model.Config{
+			LocalRoot:           localRoot,
+			PollIntervalSec:     30,
+			FullScanIntervalMin: 360,
+			WorkspaceMode:       model.WorkspaceDownloadOnly,
+			ExportFormat:        model.FormatODF,
+			SyncAllMyDrive:      false,
+		},
+		Drive:         client,
+		Store:         st,
+		TrashDataHome: t.TempDir(),
+	})
+	eng.SetDriveClient(client, email)
+
+	if err := eng.SetSelectedFolders(context.Background(), selections, false); err != nil {
+		t.Fatalf("SetSelectedFolders: %v", err)
+	}
+	if err := eng.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce: %v", err)
+	}
+
+	if gotAll := client.listAllCalls.Load(); gotAll != 0 {
+		t.Fatalf("expected 0 ListAllFiles calls for 25 folders, got %d", gotAll)
+	}
+	if gotBatch := client.listBatchCalls.Load(); gotBatch == 0 || gotBatch > 6 {
+		t.Fatalf("expected batched ListMultiFolderChildren calls in [1..6], got %d", gotBatch)
+	}
+	if gotChild := client.listChildCalls.Load(); gotChild != 0 {
+		t.Fatalf("expected 0 single-folder ListFolderChildren calls, got %d", gotChild)
+	}
+	for i := 0; i < 25; i++ {
+		p := filepath.Join(localRoot, email, "Drive", fmt.Sprintf("Batch%02d", i), "Sub", "item.txt")
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected synced file %q: %v", p, err)
+		}
+	}
+}
+
+func TestEngine_DiskSpaceWarningPausesBeforeDownload(t *testing.T) {
+	srv := fakedrive.NewServer()
+	t.Cleanup(srv.Close)
+
+	email := "disk@example.com"
+	srv.SetAccountEmail(email)
+	payload := make([]byte, 4096)
+	srv.AddFile("grande.bin", "root", "application/octet-stream", payload)
+
+	httpClient := drive.NewHTTPClient(nil,
+		drive.WithBaseURL(srv.URL()+"/drive/v3"),
+		drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+		drive.WithRetryBaseDelay(time.Millisecond),
+	)
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	var avail atomic.Int64
+	avail.Store(1024) // 1 KiB available < 4 KiB required
+
+	localRoot := t.TempDir()
+	eng := syncer.NewEngine(syncer.Options{
+		Config: model.Config{
+			LocalRoot:           localRoot,
+			PollIntervalSec:     30,
+			FullScanIntervalMin: 15,
+			WorkspaceMode:       model.WorkspaceDownloadOnly,
+			ExportFormat:        model.FormatODF,
+			SyncAllMyDrive:      true,
+		},
+		Drive:         httpClient,
+		Store:         st,
+		TrashDataHome: t.TempDir(),
+		DiskSpaceFn: func(string) (int64, error) {
+			return avail.Load(), nil
+		},
+	})
+	eng.SetDriveClient(httpClient, email)
+
+	err = eng.SyncOnce(context.Background())
+	var diskErr *syncer.InsufficientDiskSpaceError
+	if !errors.As(err, &diskErr) {
+		t.Fatalf("expected InsufficientDiskSpaceError, got %v", err)
+	}
+
+	snap := eng.Status()
+	if snap.State != model.StatePaused || !snap.DiskSpaceWarning {
+		t.Fatalf("expected StatePaused with DiskSpaceWarning=true, got state=%q warning=%v", snap.State, snap.DiskSpaceWarning)
+	}
+	if snap.EstimatedDownloadBytes != 4096 || snap.AvailableDiskBytes != 1024 {
+		t.Fatalf("unexpected byte counts: est=%d avail=%d", snap.EstimatedDownloadBytes, snap.AvailableDiskBytes)
+	}
+	if _, statErr := os.Stat(filepath.Join(localRoot, email, "Drive", "grande.bin")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected grande.bin NOT to be downloaded when disk space is insufficient, statErr=%v", statErr)
+	}
+
+	// Free disk space and resume -> warning clears and file downloads cleanly.
+	avail.Store(1 << 20)
+	eng.Resume()
+	if err := eng.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce after Resume: %v", err)
+	}
+	snap = eng.Status()
+	if snap.State != model.StateIdle || snap.DiskSpaceWarning {
+		t.Fatalf("expected StateIdle with DiskSpaceWarning=false after Resume, got state=%q warning=%v", snap.State, snap.DiskSpaceWarning)
+	}
+	if _, statErr := os.Stat(filepath.Join(localRoot, email, "Drive", "grande.bin")); statErr != nil {
+		t.Fatalf("expected grande.bin to be downloaded after Resume: %v", statErr)
+	}
+}
+
+func TestEngine_RestartUsesIncrementalWhenTokenAndScopeExist(t *testing.T) {
+	srv := fakedrive.NewServer()
+	t.Cleanup(srv.Close)
+
+	email := "inc@example.com"
+	srv.SetAccountEmail(email)
+	srv.AddFile("hello.txt", "root", "text/plain", []byte("hi"))
+
+	httpClient := drive.NewHTTPClient(nil,
+		drive.WithBaseURL(srv.URL()+"/drive/v3"),
+		drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+		drive.WithRetryBaseDelay(time.Millisecond),
+	)
+	client := &bulkTrackingClient{Client: httpClient}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	localRoot := t.TempDir()
+	cfg := model.Config{
+		LocalRoot:           localRoot,
+		PollIntervalSec:     30,
+		FullScanIntervalMin: 360,
+		WorkspaceMode:       model.WorkspaceDownloadOnly,
+		ExportFormat:        model.FormatODF,
+		SyncAllMyDrive:      true,
+	}
+
+	eng1 := syncer.NewEngine(syncer.Options{
+		Config:        cfg,
+		Drive:         client,
+		Store:         st,
+		TrashDataHome: t.TempDir(),
+	})
+	eng1.SetDriveClient(client, email)
+	if err := eng1.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("initial SyncOnce: %v", err)
+	}
+	if client.listAllCalls.Load() != 1 {
+		t.Fatalf("expected 1 ListAllFiles on initial sync, got %d", client.listAllCalls.Load())
+	}
+
+	// Simulate daemon restart with a fresh Engine sharing the persisted Store.
+	client.listAllCalls.Store(0)
+	client.listChildCalls.Store(0)
+	eng2 := syncer.NewEngine(syncer.Options{
+		Config:        cfg,
+		Drive:         client,
+		Store:         st,
+		TrashDataHome: t.TempDir(),
+	})
+	eng2.SetDriveClient(client, email)
+	if err := eng2.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("restarted SyncOnce: %v", err)
+	}
+	if client.listAllCalls.Load() != 0 || client.listChildCalls.Load() != 0 {
+		t.Fatalf("expected restarted SyncOnce to use incremental changes only, got listAll=%d listChild=%d",
+			client.listAllCalls.Load(), client.listChildCalls.Load())
+	}
+
+	// Second explicit full scan must reuse persisted last_bulk_item_count for progressTotal.
+	var (
+		snapsMu sync.Mutex
+		snaps   []model.StatusSnapshot
+	)
+	eng3 := syncer.NewEngine(syncer.Options{
+		Config:        cfg,
+		Drive:         client,
+		Store:         st,
+		TrashDataHome: t.TempDir(),
+		OnStatus: func(snap model.StatusSnapshot) {
+			snapsMu.Lock()
+			snaps = append(snaps, snap)
+			snapsMu.Unlock()
+		},
+	})
+	eng3.SetDriveClient(client, email)
+	eng3.TriggerFullSync()
+	if err := eng3.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("second full SyncOnce: %v", err)
+	}
+	snapsMu.Lock()
+	sawRetainedTotal := false
+	for _, s := range snaps {
+		if strings.HasPrefix(s.CurrentFile, "Listando Drive") && s.ProgressTotal >= 1 && s.ProgressDone <= s.ProgressTotal {
+			sawRetainedTotal = true
+			break
+		}
+	}
+	snapsMu.Unlock()
+	if !sawRetainedTotal {
+		t.Fatalf("expected second full scan to report progress against retained last_bulk_item_count")
+	}
 }

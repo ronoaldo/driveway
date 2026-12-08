@@ -125,10 +125,13 @@ type AccountStatus struct {
 	ProgressDone   int        `json:"progress_done"`
 	ProgressTotal  int        `json:"progress_total"`
 	PendingCount   int        `json:"pending_count"`
-	LastSyncAt     *time.Time `json:"last_sync_at,omitempty"`
-	LastError      string     `json:"last_error,omitempty"`
-	SyncAllMyDrive bool       `json:"sync_all_my_drive"`
-	SyncRootFiles  bool       `json:"sync_root_files"`
+	LastSyncAt             *time.Time `json:"last_sync_at,omitempty"`
+	LastError              string     `json:"last_error,omitempty"`
+	DiskSpaceWarning       bool       `json:"disk_space_warning,omitempty"`
+	EstimatedDownloadBytes int64      `json:"estimated_download_bytes,omitempty"`
+	AvailableDiskBytes     int64      `json:"available_disk_bytes,omitempty"`
+	SyncAllMyDrive         bool       `json:"sync_all_my_drive"`
+	SyncRootFiles          bool       `json:"sync_root_files"`
 }
 
 // StatusSnapshot is the point-in-time daemon status broadcast to CLI, Tray, and Web UI.
@@ -142,9 +145,12 @@ type StatusSnapshot struct {
 	ProgressDone    int             `json:"progress_done"`
 	ProgressTotal   int             `json:"progress_total"`
 	PendingCount    int             `json:"pending_count"`
-	LastSyncAt      *time.Time      `json:"last_sync_at,omitempty"`
-	LastError       string          `json:"last_error,omitempty"`
-	AutostartOn     bool            `json:"autostart_on"`
+	LastSyncAt             *time.Time      `json:"last_sync_at,omitempty"`
+	LastError              string          `json:"last_error,omitempty"`
+	DiskSpaceWarning       bool            `json:"disk_space_warning,omitempty"`
+	EstimatedDownloadBytes int64           `json:"estimated_download_bytes,omitempty"`
+	AvailableDiskBytes     int64           `json:"available_disk_bytes,omitempty"`
+	AutostartOn            bool            `json:"autostart_on"`
 	UpdateAvailable bool            `json:"update_available,omitempty"`
 	Accounts        []AccountStatus `json:"accounts,omitempty"`
 	RecentActivity  []ActivityEntry `json:"recent_activity"`

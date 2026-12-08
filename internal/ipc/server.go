@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -333,6 +334,17 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSyncNow(w http.ResponseWriter, r *http.Request) {
+	if isFullSyncQuery(r) {
+		if fc, ok := s.ctrl.(FullSyncController); ok {
+			account := strings.TrimSpace(r.URL.Query().Get("account"))
+			if err := fc.FullSyncAccount(r.Context(), account); err != nil {
+				writeControllerError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+			return
+		}
+	}
 	s.handleAccountOrGlobalAction(w, r, s.ctrl.SyncNow, AccountController.SyncAccount)
 }
 
@@ -436,9 +448,24 @@ func (s *Server) handleRemoveAccount(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSyncAccount(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if isFullSyncQuery(r) {
+		if fc, ok := s.ctrl.(FullSyncController); ok {
+			if err := fc.FullSyncAccount(r.Context(), id); err != nil {
+				writeControllerError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+			return
+		}
+	}
 	s.withAccountController(w, func(ac AccountController) error {
 		return ac.SyncAccount(r.Context(), id)
 	})
+}
+
+func isFullSyncQuery(r *http.Request) bool {
+	v := strings.TrimSpace(r.URL.Query().Get("full"))
+	return v == "true" || v == "1"
 }
 
 func (s *Server) handlePauseAccount(w http.ResponseWriter, r *http.Request) {

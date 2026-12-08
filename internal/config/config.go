@@ -156,7 +156,7 @@ func DefaultConfig() model.Config {
 	return model.Config{
 		LocalRoot:           localRoot,
 		PollIntervalSec:     30,
-		FullScanIntervalMin: 15,
+		FullScanIntervalMin: 360,
 		WorkspaceMode:       model.WorkspaceDownloadOnly,
 		ExportFormat:        model.FormatODF,
 		SyncAllMyDrive:      false,

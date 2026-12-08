@@ -12,7 +12,10 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/ronoaldo/driveway/internal/config"
@@ -22,7 +25,14 @@ import (
 	"github.com/ronoaldo/driveway/internal/store"
 )
 
-const racyLocalWindow = 2 * time.Second
+const (
+	racyLocalWindow          = 2 * time.Second
+	remoteWalkConcurrency    = 8
+	batchParentChunkSize     = 15
+	bulkListFolderThreshold  = 150
+	scanProgressEmitInterval = 200 * time.Millisecond
+	kvLastBulkItemCount      = "last_bulk_item_count"
+)
 
 type itemError struct {
 	Key     string
@@ -31,8 +41,10 @@ type itemError struct {
 }
 
 type reconcileResult struct {
-	ItemErrors    []itemError
-	SucceededKeys []string
+	ItemErrors      []itemError
+	SucceededKeys   []string
+	RemoteItemCount int
+	LocalItemCount  int
 }
 
 type reconcileParams struct {
@@ -50,6 +62,52 @@ type reconcileParams struct {
 	Suppress      func(relPath string)
 	OnActivity    func(model.ActivityEntry)
 	OnProgress    func(currentFile string, done, total int)
+	DiskSpaceFn   func(dir string) (int64, error)
+}
+
+// InsufficientDiskSpaceError is returned before downloading when the estimated
+// download size exceeds the available space on the destination filesystem.
+type InsufficientDiskSpaceError struct {
+	Estimated int64
+	Available int64
+}
+
+func (e *InsufficientDiskSpaceError) Error() string {
+	return fmt.Sprintf("espaço em disco insuficiente para sincronizar: estimado %s, disponível %s", formatBytesIEC(e.Estimated), formatBytesIEC(e.Available))
+}
+
+func formatBytesIEC(b int64) string {
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	div, exp := int64(unit), 0
+	for n := b / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	suffixes := []string{"KiB", "MiB", "GiB", "TiB", "PiB"}
+	if exp >= len(suffixes) {
+		exp = len(suffixes) - 1
+	}
+	return fmt.Sprintf("%.1f %s", float64(b)/float64(div), suffixes[exp])
+}
+
+func availableDiskBytes(dir string) (int64, error) {
+	cur := filepath.Clean(dir)
+	for {
+		var stat syscall.Statfs_t
+		if err := syscall.Statfs(cur, &stat); err == nil {
+			return int64(stat.Bavail) * int64(stat.Bsize), nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return 0, err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return 0, os.ErrNotExist
+		}
+		cur = parent
+	}
 }
 
 type remoteItem struct {
@@ -64,10 +122,11 @@ type remoteItem struct {
 }
 
 type remoteTree struct {
-	foldersByID  map[string]*remoteItem
-	filesByID    map[string]*remoteItem
-	byPath       map[string]*remoteItem
-	scopeRootIDs map[string]bool
+	foldersByID     map[string]*remoteItem
+	filesByID       map[string]*remoteItem
+	byPath          map[string]*remoteItem
+	scopeRootIDs    map[string]bool
+	trashedScopeIDs map[string]bool
 }
 
 type localItem struct {
@@ -91,6 +150,7 @@ type reconciler struct {
 	suppressFn   func(relPath string)
 	activityFn   func(model.ActivityEntry)
 	progressFn   func(currentFile string, done, total int)
+	diskSpaceFn  func(dir string) (int64, error)
 
 	matcher *config.IgnoreMatcher
 
@@ -166,6 +226,10 @@ func reconcileWithResult(ctx context.Context, params reconcileParams) (reconcile
 		}
 	}
 
+	diskSpaceFn := params.DiskSpaceFn
+	if diskSpaceFn == nil {
+		diskSpaceFn = availableDiskBytes
+	}
 	r := &reconciler{
 		ctx:               ctx,
 		client:            params.Client,
@@ -179,6 +243,7 @@ func reconcileWithResult(ctx context.Context, params reconcileParams) (reconcile
 		suppressFn:        params.Suppress,
 		activityFn:        params.OnActivity,
 		progressFn:        params.OnProgress,
+		diskSpaceFn:       diskSpaceFn,
 		matcher:           matcher,
 		baseByID:          baseByID,
 		baseByPath:        baseByPath,
@@ -217,8 +282,10 @@ func reconcileWithResult(ctx context.Context, params reconcileParams) (reconcile
 		succeeded = append(succeeded, k)
 	}
 	return reconcileResult{
-		ItemErrors:    r.itemErrors,
-		SucceededKeys: succeeded,
+		ItemErrors:      r.itemErrors,
+		SucceededKeys:   succeeded,
+		RemoteItemCount: len(r.remote.filesByID) + len(r.remote.foldersByID),
+		LocalItemCount:  len(r.localFiles),
 	}, nil
 }
 
@@ -368,16 +435,22 @@ type rawRemoteNode struct {
 
 func (r *reconciler) buildRemoteTree(changes []drive.Change, fullScan bool) (*remoteTree, error) {
 	tree := &remoteTree{
-		foldersByID:  make(map[string]*remoteItem),
-		filesByID:    make(map[string]*remoteItem),
-		byPath:       make(map[string]*remoteItem),
-		scopeRootIDs: make(map[string]bool, len(r.scopes)),
+		foldersByID:     make(map[string]*remoteItem),
+		filesByID:       make(map[string]*remoteItem),
+		byPath:          make(map[string]*remoteItem),
+		scopeRootIDs:    make(map[string]bool, len(r.scopes)),
+		trashedScopeIDs: make(map[string]bool),
 	}
 
 	if fullScan {
 		visited := make(map[string]bool)
+		queue := make([]remoteWalkTask, 0, len(r.scopes))
 		for _, scope := range r.scopes {
 			tree.scopeRootIDs[scope.DriveID] = true
+			if scope.RemotelyTrashed {
+				tree.trashedScopeIDs[scope.DriveID] = true
+				continue
+			}
 			if visited[scope.DriveID] {
 				continue
 			}
@@ -397,9 +470,15 @@ func (r *reconciler) buildRemoteTree(changes []drive.Change, fullScan bool) (*re
 			if scope.LocalSubdir != "" {
 				tree.byPath[scope.LocalSubdir] = rootItem
 			}
-			if err := r.walkRemoteFolder(scope.DriveID, scope.LocalSubdir, scope.Recursive, 0, visited, tree); err != nil {
-				return nil, err
-			}
+			queue = append(queue, remoteWalkTask{
+				folderID:       scope.DriveID,
+				parentPath:     scope.LocalSubdir,
+				recursive:      scope.Recursive,
+				isNonRootScope: !scope.IsRoot,
+			})
+		}
+		if err := r.walkRemoteFoldersBFS(queue, 0, true, visited, tree); err != nil {
+			return nil, err
 		}
 		return tree, nil
 	}
@@ -407,35 +486,240 @@ func (r *reconciler) buildRemoteTree(changes []drive.Change, fullScan bool) (*re
 	return r.buildIncrementalRemoteTree(changes, tree)
 }
 
-func (r *reconciler) walkRemoteFolder(folderID, parentPath string, recursive bool, depth int, visited map[string]bool, tree *remoteTree) error {
-	if err := r.ctx.Err(); err != nil {
-		return err
+type remoteWalkTask struct {
+	folderID       string
+	parentPath     string
+	recursive      bool
+	isNonRootScope bool
+}
+
+type remoteWalkResult struct {
+	children []drive.RemoteFile
+	trashed  bool
+	err      error
+}
+
+func scanProgressLabel(parentPath string) string {
+	if parentPath == "" {
+		return "Verificando pastas no Drive…"
 	}
-	if depth >= maxHierarchyDepth {
-		return fmt.Errorf("syncer: remote folder hierarchy exceeded max depth (%d) at %q", maxHierarchyDepth, parentPath)
+	return "Verificando pasta: " + parentPath
+}
+
+func (r *reconciler) walkRemoteFoldersBFS(queue []remoteWalkTask, startDepth int, allowBulk bool, visited map[string]bool, tree *remoteTree) error {
+	scannedFolders := 0
+	totalQueued := len(queue)
+	if r.progressFn != nil && totalQueued > 0 {
+		r.progressFn(scanProgressLabel(queue[0].parentPath), 0, totalQueued)
 	}
 
-	children, err := r.client.ListFolderChildren(r.ctx, folderID)
-	if err != nil {
-		return fmt.Errorf("syncer: list remote folder %q: %w", folderID, err)
+	remoteShortcutLookup := func(child drive.RemoteFile) (string, *drive.RemoteFile, bool, error) {
+		return resolveFolderShortcut(r.ctx, r.client, child, visited)
 	}
 
-	// Deterministic ordering so name disambiguation (if Drive has duplicate names) is stable.
-	sort.Slice(children, func(i, j int) bool {
-		if children[i].Name != children[j].Name {
-			return children[i].Name < children[j].Name
+	for depth := startDepth; len(queue) > 0; depth++ {
+		if err := r.ctx.Err(); err != nil {
+			return err
 		}
-		return children[i].ID < children[j].ID
+		if depth >= maxHierarchyDepth {
+			return fmt.Errorf("syncer: remote folder hierarchy exceeded max depth (%d) at %q", maxHierarchyDepth, queue[0].parentPath)
+		}
+
+		if allowBulk {
+			if bl, ok := r.client.(drive.BulkLister); ok && (r.cfg.SyncAllMyDrive || len(queue) >= bulkListFolderThreshold) {
+				return r.walkRemoteFromBulkList(bl, queue, depth, visited, tree, scannedFolders, totalQueued)
+			}
+		}
+
+		results, err := r.fetchRemoteLevel(queue, &scannedFolders, totalQueued)
+		if err != nil {
+			return err
+		}
+
+		var nextQueue []remoteWalkTask
+		for i, task := range queue {
+			if results[i].trashed {
+				tree.trashedScopeIDs[task.folderID] = true
+				delete(tree.foldersByID, task.folderID)
+				if task.parentPath != "" {
+					delete(tree.byPath, task.parentPath)
+				}
+				continue
+			}
+			subQueue, err := r.processRemoteFolderChildren(task, results[i].children, visited, tree, remoteShortcutLookup)
+			if err != nil {
+				return err
+			}
+			nextQueue = append(nextQueue, subQueue...)
+		}
+
+		totalQueued += len(nextQueue)
+		queue = nextQueue
+	}
+
+	return nil
+}
+
+func (r *reconciler) walkRemoteFromBulkList(
+	bl drive.BulkLister,
+	queue []remoteWalkTask,
+	startDepth int,
+	visited map[string]bool,
+	tree *remoteTree,
+	scannedFolders int,
+	totalQueued int,
+) error {
+	var prevTotal int
+	if r.store != nil {
+		if raw, ok, gErr := r.store.GetKV(r.ctx, kvLastBulkItemCount); gErr == nil && ok {
+			if parsed, pErr := strconv.Atoi(strings.TrimSpace(raw)); pErr == nil && parsed > 0 {
+				prevTotal = parsed
+			}
+		}
+	}
+
+	var lastEmit time.Time
+	allFiles, err := bl.ListAllFiles(r.ctx, func(loaded int) {
+		if r.progressFn == nil {
+			return
+		}
+		now := time.Now()
+		if lastEmit.IsZero() || now.Sub(lastEmit) >= scanProgressEmitInterval {
+			lastEmit = now
+			total := max(loaded, prevTotal)
+			r.progressFn(fmt.Sprintf("Listando Drive (%d itens)…", loaded), loaded, total)
+		}
+	})
+	if err != nil {
+		return fmt.Errorf("syncer: list all remote files: %w", err)
+	}
+	if r.store != nil {
+		_ = r.store.SetKV(r.ctx, kvLastBulkItemCount, strconv.Itoa(len(allFiles)))
+	}
+
+	fileByID := make(map[string]drive.RemoteFile, len(allFiles))
+	childrenByParent := make(map[string][]drive.RemoteFile)
+	for _, f := range allFiles {
+		fileByID[f.ID] = f
+		if f.Trashed {
+			continue
+		}
+		for _, p := range f.Parents {
+			childrenByParent[p] = append(childrenByParent[p], f)
+		}
+	}
+
+	if startDepth == 0 {
+		for _, task := range queue {
+			if !task.isNonRootScope {
+				continue
+			}
+			if rf, ok := fileByID[task.folderID]; !ok || rf.Trashed {
+				tree.trashedScopeIDs[task.folderID] = true
+				delete(tree.foldersByID, task.folderID)
+				if task.parentPath != "" {
+					delete(tree.byPath, task.parentPath)
+				}
+			}
+		}
+	}
+
+	memShortcutLookup := func(child drive.RemoteFile) (string, *drive.RemoteFile, bool, error) {
+		if child.ShortcutTarget == nil ||
+			child.ShortcutTarget.TargetMimeType != drive.FolderMimeType ||
+			child.ShortcutTarget.TargetID == "" {
+			return "", nil, false, nil
+		}
+		curID := child.ShortcutTarget.TargetID
+		seenChain := map[string]bool{child.ID: true}
+		for hop := 0; hop < maxShortcutHops; hop++ {
+			if visited[curID] || seenChain[curID] {
+				return "", nil, false, nil
+			}
+			seenChain[curID] = true
+			rf, ok := fileByID[curID]
+			if !ok {
+				return resolveFolderShortcut(r.ctx, r.client, child, visited)
+			}
+			if rf.Trashed {
+				return "", nil, false, nil
+			}
+			if rf.MimeType == drive.FolderMimeType {
+				rfCopy := rf
+				return rfCopy.ID, &rfCopy, true, nil
+			}
+			if rf.MimeType == drive.ShortcutMimeType &&
+				rf.ShortcutTarget != nil &&
+				rf.ShortcutTarget.TargetMimeType == drive.FolderMimeType &&
+				rf.ShortcutTarget.TargetID != "" {
+				curID = rf.ShortcutTarget.TargetID
+				continue
+			}
+			return "", nil, false, nil
+		}
+		return "", nil, false, nil
+	}
+
+	for depth := startDepth; len(queue) > 0; depth++ {
+		if err := r.ctx.Err(); err != nil {
+			return err
+		}
+		if depth >= maxHierarchyDepth {
+			return fmt.Errorf("syncer: remote folder hierarchy exceeded max depth (%d) at %q", maxHierarchyDepth, queue[0].parentPath)
+		}
+
+		var nextQueue []remoteWalkTask
+		for _, task := range queue {
+			if tree.trashedScopeIDs[task.folderID] {
+				scannedFolders++
+				continue
+			}
+			subQueue, err := r.processRemoteFolderChildren(task, childrenByParent[task.folderID], visited, tree, memShortcutLookup)
+			if err != nil {
+				return err
+			}
+			nextQueue = append(nextQueue, subQueue...)
+			scannedFolders++
+		}
+		totalQueued += len(nextQueue)
+		if r.progressFn != nil {
+			now := time.Now()
+			if lastEmit.IsZero() || now.Sub(lastEmit) >= scanProgressEmitInterval || len(nextQueue) == 0 {
+				lastEmit = now
+				r.progressFn(scanProgressLabel(queue[len(queue)-1].parentPath), scannedFolders, totalQueued)
+			}
+		}
+		queue = nextQueue
+	}
+
+	return nil
+}
+
+func (r *reconciler) processRemoteFolderChildren(
+	task remoteWalkTask,
+	children []drive.RemoteFile,
+	visited map[string]bool,
+	tree *remoteTree,
+	shortcutLookup func(drive.RemoteFile) (string, *drive.RemoteFile, bool, error),
+) ([]remoteWalkTask, error) {
+	// Deterministic ordering so name disambiguation (if Drive has duplicate names) is stable.
+	sorted := slices.Clone(children)
+	sort.Slice(sorted, func(a, b int) bool {
+		if sorted[a].Name != sorted[b].Name {
+			return sorted[a].Name < sorted[b].Name
+		}
+		return sorted[a].ID < sorted[b].ID
 	})
 
-	for _, child := range children {
+	var nextQueue []remoteWalkTask
+	for _, child := range sorted {
 		if child.Trashed {
 			continue
 		}
 
 		switch child.MimeType {
 		case drive.FolderMimeType:
-			if !recursive {
+			if !task.recursive {
 				continue
 			}
 			if visited[child.ID] {
@@ -444,31 +728,33 @@ func (r *reconciler) walkRemoteFolder(folderID, parentPath string, recursive boo
 			visited[child.ID] = true
 
 			safeName := fsutil.SanitizeFilename(child.Name)
-			candidateRel := joinRel(parentPath, safeName)
+			candidateRel := joinRel(task.parentPath, safeName)
 			if r.matcher.Match(candidateRel, true) {
 				continue
 			}
-			rel := r.allocateRemotePath(parentPath, safeName, child.ID, tree)
+			rel := r.allocateRemotePath(task.parentPath, safeName, child.ID, tree)
 			item := &remoteItem{
 				File:          child,
 				RelPath:       rel,
-				ParentDriveID: folderID,
+				ParentDriveID: task.folderID,
 				IsFolder:      true,
 			}
 			tree.foldersByID[child.ID] = item
 			tree.byPath[rel] = item
 
-			if err := r.walkRemoteFolder(child.ID, rel, recursive, depth+1, visited, tree); err != nil {
-				return err
-			}
+			nextQueue = append(nextQueue, remoteWalkTask{
+				folderID:   child.ID,
+				parentPath: rel,
+				recursive:  task.recursive,
+			})
 
 		case drive.ShortcutMimeType:
-			if !recursive {
+			if !task.recursive {
 				continue
 			}
-			targetID, targetFile, ok, err := resolveFolderShortcut(r.ctx, r.client, child, visited)
+			targetID, targetFile, ok, err := shortcutLookup(child)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if !ok {
 				continue
@@ -476,34 +762,202 @@ func (r *reconciler) walkRemoteFolder(folderID, parentPath string, recursive boo
 			visited[targetID] = true
 
 			safeName := fsutil.SanitizeFilename(child.Name)
-			candidateRel := joinRel(parentPath, safeName)
+			candidateRel := joinRel(task.parentPath, safeName)
 			if r.matcher.Match(candidateRel, true) {
 				continue
 			}
-			rel := r.allocateRemotePath(parentPath, safeName, targetID, tree)
+			rel := r.allocateRemotePath(task.parentPath, safeName, targetID, tree)
 			folderMeta := *targetFile
 			folderMeta.Name = child.Name
 			folderMeta.Parents = child.Parents
 			item := &remoteItem{
 				File:          folderMeta,
 				RelPath:       rel,
-				ParentDriveID: folderID,
+				ParentDriveID: task.folderID,
 				IsFolder:      true,
 				ShortcutID:    child.ID,
 			}
 			tree.foldersByID[targetID] = item
 			tree.byPath[rel] = item
 
-			if err := r.walkRemoteFolder(targetID, rel, recursive, depth+1, visited, tree); err != nil {
-				return err
-			}
+			nextQueue = append(nextQueue, remoteWalkTask{
+				folderID:   targetID,
+				parentPath: rel,
+				recursive:  task.recursive,
+			})
 
 		default:
-			r.addRemoteFileToTree(child, folderID, parentPath, tree)
+			r.addRemoteFileToTree(child, task.folderID, task.parentPath, tree)
 		}
 	}
 
-	return nil
+	return nextQueue, nil
+}
+
+func (r *reconciler) fetchRemoteLevel(queue []remoteWalkTask, scannedFolders *int, totalQueued int) ([]remoteWalkResult, error) {
+	if len(queue) >= 2 {
+		if bl, ok := r.client.(drive.BatchFolderLister); ok {
+			return r.fetchRemoteLevelBatched(bl, queue, scannedFolders, totalQueued)
+		}
+	}
+
+	results := make([]remoteWalkResult, len(queue))
+	levelCtx, cancel := context.WithCancel(r.ctx)
+	defer cancel()
+
+	idxCh := make(chan int, len(queue))
+	for i := range queue {
+		idxCh <- i
+	}
+	close(idxCh)
+
+	workers := min(remoteWalkConcurrency, len(queue))
+	var (
+		wg       sync.WaitGroup
+		progMu   sync.Mutex
+		lastEmit time.Time
+	)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range idxCh {
+				if levelCtx.Err() != nil {
+					return
+				}
+				task := queue[i]
+				children, err := r.client.ListFolderChildren(levelCtx, task.folderID)
+				if err != nil {
+					if task.isNonRootScope && drive.IsNotFound(err) {
+						results[i].trashed = true
+						continue
+					}
+					results[i].err = fmt.Errorf("syncer: list remote folder %q: %w", task.folderID, err)
+					cancel()
+					return
+				}
+				results[i].children = children
+
+				if r.progressFn != nil {
+					progMu.Lock()
+					*scannedFolders++
+					done := *scannedFolders
+					now := time.Now()
+					emit := lastEmit.IsZero() || now.Sub(lastEmit) >= scanProgressEmitInterval || done == totalQueued
+					if emit {
+						lastEmit = now
+					}
+					progMu.Unlock()
+					if emit {
+						r.progressFn(scanProgressLabel(task.parentPath), done, totalQueued)
+					}
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	for _, res := range results {
+		if res.err != nil {
+			return nil, res.err
+		}
+	}
+	if err := r.ctx.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func (r *reconciler) fetchRemoteLevelBatched(bl drive.BatchFolderLister, queue []remoteWalkTask, scannedFolders *int, totalQueued int) ([]remoteWalkResult, error) {
+	results := make([]remoteWalkResult, len(queue))
+	levelCtx, cancel := context.WithCancel(r.ctx)
+	defer cancel()
+
+	type batchChunk struct {
+		start int
+		end   int
+	}
+	var chunks []batchChunk
+	for start := 0; start < len(queue); start += batchParentChunkSize {
+		end := min(start+batchParentChunkSize, len(queue))
+		chunks = append(chunks, batchChunk{start: start, end: end})
+	}
+
+	chunkCh := make(chan batchChunk, len(chunks))
+	for _, ch := range chunks {
+		chunkCh <- ch
+	}
+	close(chunkCh)
+
+	workers := min(remoteWalkConcurrency, len(chunks))
+	var (
+		wg       sync.WaitGroup
+		progMu   sync.Mutex
+		lastEmit time.Time
+	)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ch := range chunkCh {
+				if levelCtx.Err() != nil {
+					return
+				}
+				ids := make([]string, 0, ch.end-ch.start)
+				idxByID := make(map[string]int, ch.end-ch.start)
+				for i := ch.start; i < ch.end; i++ {
+					fid := queue[i].folderID
+					ids = append(ids, fid)
+					idxByID[fid] = i
+				}
+
+				allChildren, err := bl.ListMultiFolderChildren(levelCtx, ids)
+				if err != nil {
+					results[ch.start].err = fmt.Errorf("syncer: batch list remote folders: %w", err)
+					cancel()
+					return
+				}
+
+				for _, rf := range allChildren {
+					for _, pid := range rf.Parents {
+						if idx, ok := idxByID[pid]; ok {
+							results[idx].children = append(results[idx].children, rf)
+						}
+					}
+				}
+
+				if r.progressFn != nil {
+					progMu.Lock()
+					*scannedFolders += ch.end - ch.start
+					done := *scannedFolders
+					now := time.Now()
+					emit := lastEmit.IsZero() || now.Sub(lastEmit) >= scanProgressEmitInterval || done == totalQueued
+					if emit {
+						lastEmit = now
+					}
+					progMu.Unlock()
+					if emit {
+						r.progressFn(scanProgressLabel(queue[ch.end-1].parentPath), done, totalQueued)
+					}
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	for _, res := range results {
+		if res.err != nil {
+			return nil, res.err
+		}
+	}
+	if err := r.ctx.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 func (r *reconciler) buildIncrementalRemoteTree(changes []drive.Change, tree *remoteTree) (*remoteTree, error) {
@@ -512,6 +966,10 @@ func (r *reconciler) buildIncrementalRemoteTree(changes []drive.Change, tree *re
 
 	for _, scope := range r.scopes {
 		tree.scopeRootIDs[scope.DriveID] = true
+		if scope.RemotelyTrashed {
+			tree.trashedScopeIDs[scope.DriveID] = true
+			continue
+		}
 		rawByID[scope.DriveID] = &rawRemoteNode{
 			File: drive.RemoteFile{
 				ID:       scope.DriveID,
@@ -566,8 +1024,14 @@ func (r *reconciler) buildIncrementalRemoteTree(changes []drive.Change, tree *re
 	for _, id := range changeOrder {
 		ch := latestChange[id]
 		if ch.Removed || ch.File == nil || ch.File.Trashed {
+			if tree.scopeRootIDs[ch.FileID] {
+				tree.trashedScopeIDs[ch.FileID] = true
+			}
 			delete(rawByID, ch.FileID)
 			if targetID, ok := shortcutToTarget[ch.FileID]; ok {
+				if tree.scopeRootIDs[targetID] {
+					tree.trashedScopeIDs[targetID] = true
+				}
 				delete(rawByID, targetID)
 				delete(shortcutToTarget, ch.FileID)
 			}
@@ -600,7 +1064,7 @@ func (r *reconciler) buildIncrementalRemoteTree(changes []drive.Change, tree *re
 			}
 
 		case drive.FolderMimeType:
-			if prevBase, existed := r.baseByID[rf.ID]; !existed || !slices.Contains(rf.Parents, prevBase.ParentDriveID) {
+			if prevBase, existed := r.baseByID[rf.ID]; !existed || (!tree.scopeRootIDs[rf.ID] && !slices.Contains(rf.Parents, prevBase.ParentDriveID)) {
 				foldersToCrawl[rf.ID] = true
 			}
 			rawByID[rf.ID] = &rawRemoteNode{
@@ -643,7 +1107,11 @@ func (r *reconciler) buildIncrementalRemoteTree(changes []drive.Change, tree *re
 		}
 		if foldersToCrawl[folderID] {
 			// Newly discovered or newly moved-in folder: fetch its real children from Drive.
-			return r.walkRemoteFolder(folderID, parentPath, recursive, depth, visited, tree)
+			return r.walkRemoteFoldersBFS([]remoteWalkTask{{
+				folderID:   folderID,
+				parentPath: parentPath,
+				recursive:  recursive,
+			}}, depth, false, visited, tree)
 		}
 		for _, child := range childrenByParent[folderID] {
 			if child.IsFolder {
@@ -685,6 +1153,9 @@ func (r *reconciler) buildIncrementalRemoteTree(changes []drive.Change, tree *re
 	}
 
 	for _, scope := range r.scopes {
+		if tree.trashedScopeIDs[scope.DriveID] {
+			continue
+		}
 		if visited[scope.DriveID] {
 			continue
 		}
@@ -928,7 +1399,77 @@ func (r *reconciler) scanLocalDir(rootAbs string, dirs, files map[string]*localI
 // --- Step 1: Scope root folders ---
 
 func (r *reconciler) ensureScopeRoots() error {
+	var removedSelectedIDs map[string]bool
 	for _, scope := range r.scopes {
+		if scope.LocalSubdir != "" && !scope.IsRoot && r.remote.trashedScopeIDs[scope.DriveID] {
+			hasLocalChanges, err := r.localSubtreeHasChanges(scope.LocalSubdir)
+			if err != nil {
+				return err
+			}
+			if !hasLocalChanges {
+				if _, localExists := r.localDirs[scope.LocalSubdir]; localExists {
+					absPath, pathErr := r.safeAbsPath(scope.LocalSubdir)
+					if pathErr != nil {
+						return pathErr
+					}
+					r.suppress(scope.LocalSubdir)
+					if _, tErr := trashPath(absPath, r.trashHome); tErr != nil {
+						return fmt.Errorf("syncer: trash local deleted scope %q: %w", scope.LocalSubdir, tErr)
+					}
+					r.removeLocalPrefix(scope.LocalSubdir)
+				}
+				if err := r.store.DeleteNodesByPathPrefix(r.ctx, scope.LocalSubdir); err != nil {
+					return fmt.Errorf("syncer: delete trashed scope baseline %q: %w", scope.LocalSubdir, err)
+				}
+				if err := r.store.DeleteNodeByDriveID(r.ctx, scope.DriveID); err != nil {
+					return fmt.Errorf("syncer: delete trashed scope node %q: %w", scope.DriveID, err)
+				}
+				r.markSubtreeHandled(scope.LocalSubdir)
+				r.recordActivity("trash_local", scope.LocalSubdir, "Pasta removida no Drive; movida para a Lixeira local")
+				if removedSelectedIDs == nil {
+					removedSelectedIDs = make(map[string]bool)
+				}
+				removedSelectedIDs[scope.DriveID] = true
+				if scope.ShortcutID != "" {
+					removedSelectedIDs[scope.ShortcutID] = true
+				}
+				continue
+			}
+		}
+
+		if scope.LocalSubdir != "" && !scope.IsRoot {
+			if b := r.baseByID[scope.DriveID]; b != nil {
+				if _, localExists := r.localDirs[scope.LocalSubdir]; !localExists {
+					rf := r.remote.foldersByID[scope.DriveID]
+					if rf == nil || !r.remoteSubtreeChanged(b, rf) {
+						trashID := scope.DriveID
+						if scope.ShortcutID != "" {
+							trashID = scope.ShortcutID
+						}
+						if err := r.client.TrashFile(r.ctx, trashID); err != nil && !drive.IsNotFound(err) {
+							return fmt.Errorf("syncer: trash remote selected folder %q: %w", scope.LocalSubdir, err)
+						}
+						if err := r.store.DeleteNodesByPathPrefix(r.ctx, scope.LocalSubdir); err != nil {
+							return fmt.Errorf("syncer: delete selected folder baseline %q: %w", scope.LocalSubdir, err)
+						}
+						if err := r.store.DeleteNodeByDriveID(r.ctx, scope.DriveID); err != nil {
+							return fmt.Errorf("syncer: delete selected folder node %q: %w", scope.DriveID, err)
+						}
+						r.markSubtreeHandled(scope.LocalSubdir)
+						r.recordActivity("trash_remote", scope.LocalSubdir, "Pasta movida para a lixeira do Google Drive")
+						if removedSelectedIDs == nil {
+							removedSelectedIDs = make(map[string]bool)
+						}
+						removedSelectedIDs[scope.DriveID] = true
+						if scope.ShortcutID != "" {
+							removedSelectedIDs[scope.ShortcutID] = true
+						}
+						continue
+					}
+				}
+			}
+		}
+
 		r.pathToFolderID[scope.LocalSubdir] = scope.DriveID
 		r.handledDriveIDs[scope.DriveID] = true
 
@@ -953,8 +1494,29 @@ func (r *reconciler) ensureScopeRoots() error {
 			ShortcutTarget: scope.ShortcutID,
 			LastSyncedAt:   r.now(),
 		}
+		if rf := r.remote.foldersByID[scope.DriveID]; rf != nil {
+			node.RemoteMtime = rf.File.ModifiedTime
+			node.RemoteVersion = rf.File.Version
+		}
 		if err := r.upsertBaseline(node); err != nil {
 			return err
+		}
+	}
+
+	if len(removedSelectedIDs) > 0 {
+		selected, err := r.store.ListSelectedFolders(r.ctx)
+		if err != nil {
+			return fmt.Errorf("syncer: list selected folders after local deletion: %w", err)
+		}
+		kept := make([]model.SelectedFolder, 0, len(selected))
+		for _, sf := range selected {
+			if removedSelectedIDs[sf.DriveID] || (sf.ShortcutID != "" && removedSelectedIDs[sf.ShortcutID]) {
+				continue
+			}
+			kept = append(kept, sf)
+		}
+		if err := r.store.ReplaceSelectedFolders(r.ctx, kept); err != nil {
+			return fmt.Errorf("syncer: update selected folders after local deletion: %w", err)
 		}
 	}
 	return nil
@@ -1637,14 +2199,50 @@ func (r *reconciler) mergeLocalDirContents(srcAbs, dstAbs string) error {
 
 // --- Step 3: File reconciliation (3-way merge) ---
 
+func (r *reconciler) estimateDownloadBytes() int64 {
+	var total int64
+	for _, rem := range r.remote.filesByID {
+		if rem == nil || rem.IsWorkspace || rem.File.Trashed || rem.File.Size <= 0 {
+			continue
+		}
+		if r.handledDriveIDs[rem.File.ID] || r.skipKeys[rem.File.ID] {
+			continue
+		}
+		b := r.baseByID[rem.File.ID]
+		loc := r.localFiles[rem.RelPath]
+		if b == nil {
+			if loc == nil {
+				total += rem.File.Size
+			}
+			continue
+		}
+		if loc == nil || b.RemoteVersion != rem.File.Version {
+			total += rem.File.Size
+		}
+	}
+	return total
+}
+
 func (r *reconciler) reconcileFiles() error {
 	// First detect local renames/moves so we call MoveOrRenameFile instead of delete+reupload.
 	if err := r.reconcileLocalRenames(); err != nil {
 		return err
 	}
 
+	if est := r.estimateDownloadBytes(); est > 0 && r.diskSpaceFn != nil {
+		if avail, err := r.diskSpaceFn(r.cfg.LocalRoot); err == nil && avail >= 0 && est > avail {
+			diskErr := &InsufficientDiskSpaceError{Estimated: est, Available: avail}
+			r.recordActivity("warning", "", diskErr.Error())
+			return diskErr
+		}
+	}
+
 	// Estimate work items for progress reporting.
+	r.progressDone = 0
 	r.progressTotal = len(r.baseByID) + len(r.remote.filesByID) + len(r.localFiles)
+	if r.progressFn != nil && r.progressTotal > 0 {
+		r.progressFn("", 0, r.progressTotal)
+	}
 
 	// Group 1: Baseline files (B != nil).
 	baseFiles := make([]*model.SyncNode, 0, len(r.baseByID))
@@ -2797,9 +3395,11 @@ func remoteChanged(b *model.SyncNode, rem *drive.RemoteFile) bool {
 }
 
 func (r *reconciler) remoteSubtreeChanged(folderBase *model.SyncNode, folderRemote *remoteItem) bool {
-	if folderRemote.File.Version > folderBase.RemoteVersion ||
-		!folderRemote.File.ModifiedTime.UTC().Equal(folderBase.RemoteMtime.UTC()) {
-		return true
+	if !(folderRemote.ScopeRoot && folderBase.RemoteVersion == 0 && folderBase.RemoteMtime.IsZero()) {
+		if folderRemote.File.Version > folderBase.RemoteVersion ||
+			!folderRemote.File.ModifiedTime.UTC().Equal(folderBase.RemoteMtime.UTC()) {
+			return true
+		}
 	}
 	prefix := folderBase.LocalRelPath
 	for _, item := range r.remote.filesByID {
@@ -2897,6 +3497,19 @@ func (r *reconciler) suppressSubtree(prefix string) {
 	for rel := range r.localDirs {
 		if isUnderPrefix(rel, prefix) {
 			r.suppress(rel)
+		}
+	}
+}
+
+func (r *reconciler) removeLocalPrefix(prefix string) {
+	for rel := range r.localDirs {
+		if rel == prefix || isUnderPrefix(rel, prefix) {
+			delete(r.localDirs, rel)
+		}
+	}
+	for rel := range r.localFiles {
+		if rel == prefix || isUnderPrefix(rel, prefix) {
+			delete(r.localFiles, rel)
 		}
 	}
 }

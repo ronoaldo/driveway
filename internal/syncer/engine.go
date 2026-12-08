@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,7 +24,7 @@ const (
 	defaultDebounce     = 1500 * time.Millisecond
 	minSuppressTTL      = 200 * time.Millisecond
 	defaultPollSec      = 30
-	defaultFullScanMin  = 15
+	defaultFullScanMin  = 360
 	kvStartPageToken    = "start_page_token"
 	kvScopeSignature    = "scope_signature"
 	recentActivityLimit = 25
@@ -43,6 +44,7 @@ type Options struct {
 	Now           func() time.Time
 	OnStatus      func(model.StatusSnapshot)
 	OnActivity    func(model.ActivityEntry)
+	DiskSpaceFn   func(dir string) (int64, error)
 }
 
 const (
@@ -65,6 +67,7 @@ type Engine struct {
 	nowFn         func() time.Time
 	onStatus      func(model.StatusSnapshot)
 	onActivity    func(model.ActivityEntry)
+	diskSpaceFn   func(dir string) (int64, error)
 
 	syncMu sync.Mutex
 
@@ -82,8 +85,11 @@ type Engine struct {
 	progressDone  int
 	progressTotal int
 	pendingCount  int
-	lastSyncAt    *time.Time
-	lastError     string
+	lastSyncAt             *time.Time
+	lastError              string
+	diskSpaceWarning       bool
+	estimatedDownloadBytes int64
+	availableDiskBytes     int64
 
 	watcherMu sync.Mutex
 	watcher   *fsutil.Watcher
@@ -118,10 +124,11 @@ func NewEngine(opts Options) *Engine {
 		nowFn:            nowFn,
 		onStatus:         opts.OnStatus,
 		onActivity:       opts.OnActivity,
+		diskSpaceFn:      opts.DiskSpaceFn,
 		cfg:              cloneConfig(opts.Config),
 		drive:            opts.Drive,
 		state:            initState,
-		needsFullScan:    true,
+		needsFullScan:    false,
 		migratedAccounts: make(map[string]bool),
 		syncNowCh:        make(chan struct{}, 1),
 		configChangedCh:  make(chan struct{}, 1),
@@ -132,6 +139,7 @@ func NewEngine(opts Options) *Engine {
 // Passing nil puts the engine into StateUnauth (e.g. on logout).
 func (e *Engine) SetDriveClient(client drive.Client, accountEmail string) {
 	e.mu.Lock()
+	prevEmail := e.accountEmail
 	e.drive = client
 	e.accountEmail = accountEmail
 	if client == nil {
@@ -142,8 +150,10 @@ func (e *Engine) SetDriveClient(client drive.Client, accountEmail string) {
 		e.progressTotal = 0
 		e.pendingCount = 0
 	} else {
-		e.needsFullScan = true
-		e.scanGen++
+		if prevEmail != "" && accountEmail != "" && prevEmail != accountEmail {
+			e.needsFullScan = true
+			e.scanGen++
+		}
 		e.lastError = ""
 		if e.paused {
 			e.state = model.StatePaused
@@ -224,12 +234,11 @@ func (e *Engine) Start(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 
-		case ev, ok := <-watchEvents:
+		case _, ok := <-watchEvents:
 			if !ok {
 				watchEvents = nil
 				continue
 			}
-			overflow := ev.Op&fsutil.OpOverflow != 0
 			// Coalesce any additional ready events into a single reconciliation pass.
 		drainLoop:
 			for {
@@ -239,15 +248,10 @@ func (e *Engine) Start(ctx context.Context) error {
 						watchEvents = nil
 						break drainLoop
 					}
-					if nextEv.Op&fsutil.OpOverflow != 0 {
-						overflow = true
-					}
+					_ = nextEv
 				default:
 					break drainLoop
 				}
-			}
-			if overflow {
-				e.markNeedsFullScan()
 			}
 			_ = e.SyncOnce(ctx)
 
@@ -323,6 +327,9 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 	}
 	e.state = model.StateSyncing
 	e.lastError = ""
+	e.diskSpaceWarning = false
+	e.estimatedDownloadBytes = 0
+	e.availableDiskBytes = 0
 	e.currentFile = ""
 	e.progressDone = 0
 	e.progressTotal = 0
@@ -361,6 +368,11 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 		if passCtx.Err() != nil {
 			e.finishCancelled()
 			return passCtx.Err()
+		}
+		var diskErr *InsufficientDiskSpaceError
+		if errors.As(err, &diskErr) {
+			e.setDiskSpaceWarning(diskErr)
+			return err
 		}
 		e.setError(err)
 		return err
@@ -494,7 +506,7 @@ func (e *Engine) runSyncPass(ctx context.Context, client drive.Client, cfg model
 	if !fullScan {
 		// Ensure newly added selected folders without baseline entries always trigger a full scan.
 		for _, sc := range scopes {
-			if sc.LocalSubdir == "" {
+			if sc.IsRoot || sc.LocalSubdir == "" {
 				continue
 			}
 			node, gErr := e.store.GetNodeByDriveID(ctx, sc.DriveID)
@@ -531,6 +543,10 @@ func (e *Engine) runSyncPass(ctx context.Context, client drive.Client, cfg model
 		}
 	}
 
+	var scanStart time.Time
+	if fullScan {
+		scanStart = time.Now()
+	}
 	res, err := reconcileWithResult(ctx, reconcileParams{
 		Client:        client,
 		Store:         e.store,
@@ -546,9 +562,14 @@ func (e *Engine) runSyncPass(ctx context.Context, client drive.Client, cfg model
 		Suppress:      e.suppressPath,
 		OnActivity:    e.onActivity,
 		OnProgress:    e.onProgress,
+		DiskSpaceFn:   e.diskSpaceFn,
 	})
 	if err != nil {
 		return reconcileResult{}, err
+	}
+	if fullScan {
+		log.Printf("syncer (%s): full scan concluído em %s (%d itens remotos, %d arquivos locais)",
+			accountEmail, time.Since(scanStart).Round(time.Millisecond), res.RemoteItemCount, res.LocalItemCount)
 	}
 
 	if newToken != "" {
@@ -588,6 +609,10 @@ func (e *Engine) Pause() {
 func (e *Engine) Resume() {
 	e.mu.Lock()
 	e.paused = false
+	e.diskSpaceWarning = false
+	e.estimatedDownloadBytes = 0
+	e.availableDiskBytes = 0
+	e.lastError = ""
 	if e.drive != nil {
 		e.state = model.StateIdle
 	} else {
@@ -617,6 +642,12 @@ func (e *Engine) TriggerSync() {
 	}
 }
 
+// TriggerFullSync marks the engine for a full remote+local scan and requests an immediate sync pass.
+func (e *Engine) TriggerFullSync() {
+	e.markNeedsFullScan()
+	e.TriggerSync()
+}
+
 // Status returns a point-in-time snapshot of the engine's status and recent activity.
 func (e *Engine) Status() model.StatusSnapshot {
 	e.mu.Lock()
@@ -627,8 +658,11 @@ func (e *Engine) Status() model.StatusSnapshot {
 		CurrentFile:   e.currentFile,
 		ProgressDone:  e.progressDone,
 		ProgressTotal: e.progressTotal,
-		PendingCount:  e.pendingCount,
-		LastError:     e.lastError,
+		PendingCount:           e.pendingCount,
+		LastError:              e.lastError,
+		DiskSpaceWarning:       e.diskSpaceWarning,
+		EstimatedDownloadBytes: e.estimatedDownloadBytes,
+		AvailableDiskBytes:     e.availableDiskBytes,
 	}
 	if e.lastSyncAt != nil {
 		t := *e.lastSyncAt
@@ -728,36 +762,145 @@ func (e *Engine) SetSelectedFolders(ctx context.Context, folders []model.Selecte
 	return nil
 }
 
+type cachedGetFileEntry struct {
+	file *drive.RemoteFile
+	err  error
+}
+
+type inflightGetFile struct {
+	done  chan struct{}
+	entry cachedGetFileEntry
+}
+
+type cachedGetFileClient struct {
+	drive.Client
+	mu       sync.Mutex
+	cache    map[string]cachedGetFileEntry
+	inflight map[string]*inflightGetFile
+}
+
+func (c *cachedGetFileClient) GetFile(ctx context.Context, fileID string) (*drive.RemoteFile, error) {
+	c.mu.Lock()
+	if entry, ok := c.cache[fileID]; ok {
+		c.mu.Unlock()
+		return entry.file, entry.err
+	}
+	if c.inflight == nil {
+		c.inflight = make(map[string]*inflightGetFile)
+	}
+	if call, ok := c.inflight[fileID]; ok {
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.entry.file, call.entry.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &inflightGetFile{done: make(chan struct{})}
+	c.inflight[fileID] = call
+	c.mu.Unlock()
+
+	rf, err := c.Client.GetFile(ctx, fileID)
+	call.entry = cachedGetFileEntry{file: rf, err: err}
+
+	c.mu.Lock()
+	delete(c.inflight, fileID)
+	if err == nil || isNotFoundOrForbidden(err) {
+		c.cache[fileID] = call.entry
+	}
+	c.mu.Unlock()
+	close(call.done)
+
+	return rf, err
+}
+
 func enrichSelectedFolders(ctx context.Context, client drive.Client, folders []model.SelectedFolder) ([]model.SelectedFolder, error) {
-	enriched := make([]model.SelectedFolder, 0, len(folders))
+	enriched := make([]model.SelectedFolder, len(folders))
+	if client == nil {
+		for i, sf := range folders {
+			nf := sf
+			nf.LocalSubdir = normalizeScopeSubdir(nf.LocalSubdir, nf.Name)
+			enriched[i] = nf
+		}
+		return disambiguateSelectedSubdirs(enriched), nil
+	}
+
+	cachedClient := &cachedGetFileClient{
+		Client: client,
+		cache:  make(map[string]cachedGetFileEntry),
+	}
+
 	var (
 		rootID     string
-		rootLoaded bool
+		needRootID bool
 	)
-
-	for _, sf := range folders {
+	for i, sf := range folders {
 		nf := sf
-		if client != nil && strings.TrimSpace(nf.LocalSubdir) == "" {
-			if !rootLoaded {
-				id, err := client.GetRootID(ctx)
-				if err != nil {
-					return nil, fmt.Errorf("syncer: resolve root folder ID: %w", err)
-				}
-				if id == "" {
-					id = "root"
-				}
-				rootID = id
-				rootLoaded = true
-			}
-			resolved, err := resolveRemoteHierarchyPath(ctx, client, nf, rootID)
-			if err != nil {
-				return nil, err
-			}
-			nf.LocalSubdir = resolved
+		if strings.TrimSpace(nf.LocalSubdir) == "" {
+			needRootID = true
 		} else {
 			nf.LocalSubdir = normalizeScopeSubdir(nf.LocalSubdir, nf.Name)
 		}
-		enriched = append(enriched, nf)
+		enriched[i] = nf
+	}
+
+	if needRootID {
+		id, err := cachedClient.GetRootID(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("syncer: resolve root folder ID: %w", err)
+		}
+		if id == "" {
+			id = "root"
+		}
+		rootID = id
+
+		var needResolve []int
+		for i := range enriched {
+			if strings.TrimSpace(enriched[i].LocalSubdir) == "" {
+				needResolve = append(needResolve, i)
+			}
+		}
+
+		resolveCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		idxCh := make(chan int, len(needResolve))
+		for _, idx := range needResolve {
+			idxCh <- idx
+		}
+		close(idxCh)
+
+		workers := min(remoteWalkConcurrency, len(needResolve))
+		errs := make([]error, len(enriched))
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range idxCh {
+					if resolveCtx.Err() != nil {
+						return
+					}
+					resolved, err := resolveRemoteHierarchyPath(resolveCtx, cachedClient, enriched[idx], rootID)
+					if err != nil {
+						errs[idx] = err
+						cancel()
+						return
+					}
+					enriched[idx].LocalSubdir = resolved
+				}
+			}()
+		}
+		wg.Wait()
+
+		for _, err := range errs {
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	return disambiguateSelectedSubdirs(enriched), nil
@@ -864,6 +1007,22 @@ func (e *Engine) setError(err error) {
 	e.mu.Unlock()
 
 	e.recordActivity(context.Background(), "error", "", msg)
+	e.emitStatus()
+}
+
+func (e *Engine) setDiskSpaceWarning(diskErr *InsufficientDiskSpaceError) {
+	e.mu.Lock()
+	e.paused = true
+	e.state = model.StatePaused
+	e.diskSpaceWarning = true
+	e.estimatedDownloadBytes = diskErr.Estimated
+	e.availableDiskBytes = diskErr.Available
+	e.lastError = diskErr.Error()
+	e.currentFile = ""
+	e.progressDone = 0
+	e.progressTotal = 0
+	e.pendingCount = 0
+	e.mu.Unlock()
 	e.emitStatus()
 }
 
