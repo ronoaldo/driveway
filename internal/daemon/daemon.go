@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1127,6 +1128,20 @@ func (d *Daemon) SetAccountSelectedFolders(ctx context.Context, accountID string
 	return nil
 }
 
+// ImportAccountLocal runs a dry-run or applied local folder import for accountID (or primary when empty).
+func (d *Daemon) ImportAccountLocal(ctx context.Context, accountID string, req model.ImportRequest) (model.ImportReport, error) {
+	eng, err := d.resolveAccountEngineByIDOrEmail(accountID)
+	if err != nil {
+		return model.ImportReport{}, err
+	}
+	report, err := eng.ImportLocal(ctx, req)
+	if err != nil {
+		return model.ImportReport{}, mapControllerErr(err)
+	}
+	d.broadcastStatusSnapshot()
+	return report, nil
+}
+
 // UpdateAccountSyncSettings updates per-account root sync settings, saves config.json,
 // applies them to the account's engine, and triggers a sync if authenticated.
 func (d *Daemon) UpdateAccountSyncSettings(_ context.Context, accountID string, syncAllMyDrive, syncRootFiles bool) (model.AccountStatus, error) {
@@ -1883,6 +1898,29 @@ func (d *Daemon) resolveAccountEngine(accountID string) (*syncer.Engine, error) 
 		}
 	}
 	return d.fallbackEngine, nil
+}
+
+func (d *Daemon) resolveAccountEngineByIDOrEmail(accountOrEmail string) (*syncer.Engine, error) {
+	trimmed := strings.TrimSpace(accountOrEmail)
+	if trimmed == "" {
+		return d.resolveAccountEngine("")
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if rt, ok := d.accounts[trimmed]; ok {
+		return rt.engine, nil
+	}
+	if slug := config.AccountIDForEmail(trimmed); slug != "" {
+		if rt, ok := d.accounts[slug]; ok {
+			return rt.engine, nil
+		}
+	}
+	for _, rt := range d.accounts {
+		if strings.EqualFold(rt.getEmail(), trimmed) {
+			return rt.engine, nil
+		}
+	}
+	return nil, &ipc.APIError{StatusCode: http.StatusNotFound, Message: fmt.Sprintf("conta não encontrada: %s", accountOrEmail)}
 }
 
 func (d *Daemon) setAccountsPaused(accountID string, paused bool) {

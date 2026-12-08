@@ -988,3 +988,61 @@ func TestWatcher_SuppressSweepAndIN_DONT_FOLLOWAndENOSPC(t *testing.T) {
 		t.Fatal("expected addWatch with IN_DONT_FOLLOW to reject symlink subdir")
 	}
 }
+
+func TestMoveFileAtomic_SameFSAndEXDEV(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.bin")
+	dst := filepath.Join(dir, "sub", "dst.bin")
+	wantContent := []byte("binary-payload-123")
+	if err := os.WriteFile(src, wantContent, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	mtime := time.Date(2025, 4, 1, 10, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(src, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := MoveFileAtomic(src, dst); err != nil {
+		t.Fatalf("MoveFileAtomic same FS: %v", err)
+	}
+	if _, err := os.Lstat(src); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected source removed, got err=%v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || string(got) != string(wantContent) {
+		t.Fatalf("destination content = %q, err=%v", got, err)
+	}
+
+	// Simulate EXDEV fallback on MoveFileAtomic.
+	src2 := filepath.Join(dir, "src2.bin")
+	dst2 := filepath.Join(dir, "sub2", "dst2.bin")
+	if err := os.WriteFile(src2, wantContent, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(src2, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	origRename := renameFile
+	renameFile = func(oldpath, newpath string) error {
+		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
+	}
+	t.Cleanup(func() { renameFile = origRename })
+
+	if err := MoveFileAtomic(src2, dst2); err != nil {
+		t.Fatalf("MoveFileAtomic EXDEV: %v", err)
+	}
+	if _, err := os.Lstat(src2); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected EXDEV source removed, got err=%v", err)
+	}
+	got2, err := os.ReadFile(dst2)
+	if err != nil || string(got2) != string(wantContent) {
+		t.Fatalf("EXDEV destination content = %q, err=%v", got2, err)
+	}
+	st2, err := os.Lstat(dst2)
+	if err != nil {
+		t.Fatalf("stat dst2: %v", err)
+	}
+	if !st2.ModTime().Equal(mtime) {
+		t.Errorf("EXDEV mtime = %v, want %v", st2.ModTime(), mtime)
+	}
+}

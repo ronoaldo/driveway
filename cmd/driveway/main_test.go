@@ -726,3 +726,68 @@ func TestCLIValidationFixes(t *testing.T) {
 		t.Errorf("oversized auth credentials: code=%d err=%q", code, errOut)
 	}
 }
+
+func TestCLIImportCommand(t *testing.T) {
+	d, fake, cancel, errCh := setupRunningDaemonForCLI(t, true)
+	defer func() {
+		cancel()
+		<-errCh
+		fake.Close()
+	}()
+
+	// Add a file inside "Documentos" folder (created by setupRunningDaemonForCLI).
+	var docsID string
+	for _, f := range fake.ListAllStoredFiles() {
+		if f.Name == "Documentos" && f.MimeType == "application/vnd.google-apps.folder" {
+			docsID = f.ID
+			break
+		}
+	}
+	if docsID == "" {
+		t.Fatal("missing Documentos folder in fakedrive")
+	}
+	fake.AddFile("contrato.pdf", docsID, "application/pdf", []byte("contrato-bytes-abc"))
+
+	insyncDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(insyncDir, "contrato.pdf"), []byte("contrato-bytes-abc"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	app := &cliApp{}
+	sock := d.SocketPath()
+
+	// Missing positional source arg fails with exit code 1.
+	code, _, errOut := runCLI(app, "--socket", sock, "import")
+	if code != 1 || !strings.Contains(errOut, "diretório local de origem") {
+		t.Fatalf("expected usage error when missing source dir, got code=%d err=%q", code, errOut)
+	}
+
+	// Dry-run with --json.
+	code, out, errOut := runCLI(app, "--socket", sock, "import", "--target", "Documentos", "--json", insyncDir)
+	if code != 0 || errOut != "" {
+		t.Fatalf("import dry-run failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	var dryReport model.ImportReport
+	if err := json.Unmarshal([]byte(out), &dryReport); err != nil {
+		t.Fatalf("decode dry-run JSON: %v (out=%q)", err, out)
+	}
+	if dryReport.Applied || dryReport.MovedCount != 1 {
+		t.Fatalf("unexpected dry-run report: %+v", dryReport)
+	}
+
+	// Apply via CLI text output.
+	code, out, errOut = runCLI(app, "--socket", sock, "import", "--target", "Documentos", "--apply", insyncDir)
+	if code != 0 || errOut != "" {
+		t.Fatalf("import apply failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "APLICADO") || !strings.Contains(out, "Binários movidos para o Driveway:         1") {
+		t.Fatalf("unexpected CLI output:\n%s", out)
+	}
+
+	// Verify file moved to daemon's LocalRoot under cli@exemplo.com/Drive/Documentos/contrato.pdf.
+	cfg := d.GetConfig(context.Background())
+	movedPath := filepath.Join(cfg.LocalRoot, "cli@exemplo.com", "Drive", "Documentos", "contrato.pdf")
+	if got, err := os.ReadFile(movedPath); err != nil || string(got) != "contrato-bytes-abc" {
+		t.Fatalf("expected moved file at %s, err=%v data=%q", movedPath, err, got)
+	}
+}

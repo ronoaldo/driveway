@@ -157,6 +157,7 @@ driveway ui
 | `driveway resume` | Retoma a sincronização automática após uma pausa. |
 | `driveway auth` | Gerencia autenticação OAuth 2.0 e contas (`login`, `logout`, `status`). |
 | `driveway folders` | Lista e gerencia as pastas remotas selecionadas para sincronização seletiva. |
+| `driveway import` | Importa arquivos binários locais já baixados (ex.: migração do Insync) sem re-download, movendo duplicados e artefatos Workspace para a Lixeira XDG. |
 | `driveway config` | Visualiza ou altera opções de configuração (`local_root`, intervalo de polling, modo Workspace, formato de exportação). |
 | `driveway autostart` | Gerencia a inicialização automática do usuário (`enable`, `disable`, `status`). |
 | `driveway version` | Mostra a versão, commit e data de compilação do binário. |

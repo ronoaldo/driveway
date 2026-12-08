@@ -260,6 +260,7 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("GET /v1/folders/remote", s.handleListRemoteFolders)
 	mux.HandleFunc("GET /v1/folders/selected", s.handleGetSelectedFolders)
 	mux.HandleFunc("PUT /v1/folders/selected", s.handleSetSelectedFolders)
+	mux.HandleFunc("POST /v1/import", s.handleImport)
 	mux.HandleFunc("GET /v1/activity", s.handleListActivity)
 	mux.HandleFunc("POST /v1/autostart", s.handleSetAutostart)
 	mux.HandleFunc("POST /v1/restart", s.handleRestart)
@@ -588,6 +589,26 @@ func (s *Server) handleSetSelectedFolders(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, OKResponse{OK: true})
+}
+
+func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
+	ic, ok := s.ctrl.(ImportController)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, errors.New("ipc: import unsupported"))
+		return
+	}
+	account := r.URL.Query().Get("account")
+	var req model.ImportRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	report, err := ic.ImportAccountLocal(r.Context(), account, req)
+	if err != nil {
+		writeControllerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
 }
 
 func (s *Server) handleListActivity(w http.ResponseWriter, r *http.Request) {

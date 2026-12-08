@@ -155,3 +155,45 @@ type StatusSnapshot struct {
 	Accounts               []AccountStatus `json:"accounts,omitempty"`
 	RecentActivity         []ActivityEntry `json:"recent_activity"`
 }
+
+// ImportRequest configures importing an already-downloaded local directory into an account's sync root.
+type ImportRequest struct {
+	SourceDir      string `json:"source_dir"`
+	TargetPath     string `json:"target_path,omitempty"`
+	FolderID       string `json:"folder_id,omitempty"`
+	Shared         bool   `json:"shared,omitempty"`
+	Apply          bool   `json:"apply,omitempty"`
+	SelectFolder   bool   `json:"select_folder,omitempty"`
+	CleanEmptyDirs bool   `json:"clean_empty_dirs,omitempty"`
+}
+
+// ImportReport summarizes the dry-run plan or applied outcome of a local folder import.
+type ImportReport struct {
+	AccountEmail           string   `json:"account_email"`
+	SourceDir              string   `json:"source_dir"`
+	TargetFolderID         string   `json:"target_folder_id"`
+	TargetFolderName       string   `json:"target_folder_name"`
+	TargetLocalRel         string   `json:"target_local_rel"`
+	Applied                bool     `json:"applied"`
+	Cancelled              bool     `json:"cancelled,omitempty"`
+	FolderSelected         bool     `json:"folder_selected,omitempty"`
+	SyncTriggered          bool     `json:"sync_triggered,omitempty"`
+	BytesSaved             int64    `json:"bytes_saved"`
+	MovedCount             int      `json:"moved_count"`
+	TrashedDuplicateCount  int      `json:"trashed_duplicate_count"`
+	TrashedWorkspaceCount  int      `json:"trashed_workspace_count"`
+	WorkspaceIgnoredCount  int      `json:"workspace_ignored_count"`
+	ConflictExistingCount  int      `json:"conflict_existing_count"`
+	ChecksumMismatchCount  int      `json:"checksum_mismatch_count"`
+	LocalOnlyCount         int      `json:"local_only_count"`
+	SymlinkSkippedCount    int      `json:"symlink_skipped_count"`
+	CleanedEmptyDirCount   int      `json:"cleaned_empty_dir_count"`
+	SampleMoved            []string `json:"sample_moved,omitempty"`
+	SampleTrashedDuplicate []string `json:"sample_trashed_duplicate,omitempty"`
+	SampleWorkspaceIgnored []string `json:"sample_workspace_ignored,omitempty"`
+	SampleConflictExisting []string `json:"sample_conflict_existing,omitempty"`
+	SampleChecksumMismatch []string `json:"sample_checksum_mismatch,omitempty"`
+	SampleLocalOnly        []string `json:"sample_local_only,omitempty"`
+	SampleSymlinkSkipped   []string `json:"sample_symlink_skipped,omitempty"`
+	Warnings               []string `json:"warnings,omitempty"`
+}

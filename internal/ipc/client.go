@@ -25,31 +25,43 @@ const (
 
 // Client communicates with a running driveway daemon over its local Unix domain socket.
 type Client struct {
-	sockPath   string
-	transport  *http.Transport
-	httpClient *http.Client
+	sockPath      string
+	transport     *http.Transport
+	httpClient    *http.Client
+	longTransport *http.Transport
+	longClient    *http.Client
 }
 
 // NewClient creates a new IPC Client targeting sockPath.
 func NewClient(sockPath string) *Client {
 	dialer := &net.Dialer{Timeout: clientDialTimeout}
+	dialUnix := func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, "unix", sockPath)
+	}
 	transport := &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "unix", sockPath)
-		},
+		DialContext:           dialUnix,
 		ResponseHeaderTimeout: 30 * time.Second,
 		IdleConnTimeout:       60 * time.Second,
 	}
+	longTransport := &http.Transport{
+		DialContext:     dialUnix,
+		IdleConnTimeout: 60 * time.Second,
+	}
 	return &Client{
-		sockPath:   sockPath,
-		transport:  transport,
-		httpClient: &http.Client{Transport: transport},
+		sockPath:      sockPath,
+		transport:     transport,
+		httpClient:    &http.Client{Transport: transport},
+		longTransport: longTransport,
+		longClient:    &http.Client{Transport: longTransport},
 	}
 }
 
 // Close closes any idle connections held by the client transport.
 func (c *Client) Close() error {
 	c.transport.CloseIdleConnections()
+	if c.longTransport != nil {
+		c.longTransport.CloseIdleConnections()
+	}
 	return nil
 }
 
@@ -183,6 +195,17 @@ func (c *Client) SetAccountSelectedFolders(ctx context.Context, accountID string
 		TrashUnselected: trashUnselected,
 	}
 	return c.doJSON(ctx, http.MethodPut, path, reqBody, nil)
+}
+
+// ImportAccountLocal imports already-downloaded local files into the account's sync root.
+func (c *Client) ImportAccountLocal(ctx context.Context, accountID string, req model.ImportRequest) (model.ImportReport, error) {
+	path := "/v1/import"
+	if accountID != "" {
+		path += "?account=" + url.QueryEscape(accountID)
+	}
+	var out model.ImportReport
+	err := c.doJSONWithClient(ctx, c.longClient, http.MethodPost, path, req, &out)
+	return out, err
 }
 
 // ListActivity retrieves filtered and paginated activity history along with the audit log path.
@@ -344,6 +367,13 @@ func (c *Client) SubscribeEvents(ctx context.Context) (<-chan Event, error) {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, respBody any) error {
+	return c.doJSONWithClient(ctx, c.httpClient, method, path, reqBody, respBody)
+}
+
+func (c *Client) doJSONWithClient(ctx context.Context, httpClient *http.Client, method, path string, reqBody any, respBody any) error {
+	if httpClient == nil {
+		httpClient = c.httpClient
+	}
 	var bodyReader io.Reader
 	if reqBody != nil {
 		encoded, err := json.Marshal(reqBody)
@@ -362,7 +392,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}

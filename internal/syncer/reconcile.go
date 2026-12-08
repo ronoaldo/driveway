@@ -29,7 +29,7 @@ const (
 	racyLocalWindow          = 2 * time.Second
 	remoteWalkConcurrency    = 8
 	batchParentChunkSize     = 15
-	bulkListFolderThreshold  = 150
+	bulkListFolderThreshold  = 1500
 	scanProgressEmitInterval = 200 * time.Millisecond
 	kvLastBulkItemCount      = "last_bulk_item_count"
 )
@@ -165,9 +165,10 @@ type reconciler struct {
 	handledDriveIDs   map[string]bool
 	handledLocalPaths map[string]bool
 
-	skipKeys      map[string]bool
-	itemErrors    []itemError
-	succeededKeys map[string]bool
+	skipKeys          map[string]bool
+	importAllowedDirs map[string]bool
+	itemErrors        []itemError
+	succeededKeys     map[string]bool
 
 	progressDone  int
 	progressTotal int
@@ -477,7 +478,8 @@ func (r *reconciler) buildRemoteTree(changes []drive.Change, fullScan bool) (*re
 				isNonRootScope: !scope.IsRoot,
 			})
 		}
-		if err := r.walkRemoteFoldersBFS(queue, 0, true, visited, tree); err != nil {
+		allowBulk := r.importAllowedDirs == nil
+		if err := r.walkRemoteFoldersBFS(queue, 0, allowBulk, visited, tree); err != nil {
 			return nil, err
 		}
 		return tree, nil
@@ -742,14 +744,24 @@ func (r *reconciler) processRemoteFolderChildren(
 			tree.foldersByID[child.ID] = item
 			tree.byPath[rel] = item
 
-			nextQueue = append(nextQueue, remoteWalkTask{
-				folderID:   child.ID,
-				parentPath: rel,
-				recursive:  task.recursive,
-			})
+			if r.shouldDescendImportDir(rel) {
+				nextQueue = append(nextQueue, remoteWalkTask{
+					folderID:   child.ID,
+					parentPath: rel,
+					recursive:  task.recursive,
+				})
+			}
 
 		case drive.ShortcutMimeType:
 			if !task.recursive {
+				continue
+			}
+			safeName := fsutil.SanitizeFilename(child.Name)
+			candidateRel := joinRel(task.parentPath, safeName)
+			if r.matcher.Match(candidateRel, true) {
+				continue
+			}
+			if !r.shouldDescendImportDir(candidateRel) {
 				continue
 			}
 			targetID, targetFile, ok, err := shortcutLookup(child)
@@ -761,11 +773,6 @@ func (r *reconciler) processRemoteFolderChildren(
 			}
 			visited[targetID] = true
 
-			safeName := fsutil.SanitizeFilename(child.Name)
-			candidateRel := joinRel(task.parentPath, safeName)
-			if r.matcher.Match(candidateRel, true) {
-				continue
-			}
 			rel := r.allocateRemotePath(task.parentPath, safeName, targetID, tree)
 			folderMeta := *targetFile
 			folderMeta.Name = child.Name
@@ -780,11 +787,13 @@ func (r *reconciler) processRemoteFolderChildren(
 			tree.foldersByID[targetID] = item
 			tree.byPath[rel] = item
 
-			nextQueue = append(nextQueue, remoteWalkTask{
-				folderID:   targetID,
-				parentPath: rel,
-				recursive:  task.recursive,
-			})
+			if r.shouldDescendImportDir(rel) {
+				nextQueue = append(nextQueue, remoteWalkTask{
+					folderID:   targetID,
+					parentPath: rel,
+					recursive:  task.recursive,
+				})
+			}
 
 		default:
 			r.addRemoteFileToTree(child, task.folderID, task.parentPath, tree)
@@ -792,6 +801,13 @@ func (r *reconciler) processRemoteFolderChildren(
 	}
 
 	return nextQueue, nil
+}
+
+func (r *reconciler) shouldDescendImportDir(rel string) bool {
+	if r.importAllowedDirs == nil {
+		return true
+	}
+	return r.importAllowedDirs[rel]
 }
 
 func (r *reconciler) fetchRemoteLevel(queue []remoteWalkTask, scannedFolders *int, totalQueued int) ([]remoteWalkResult, error) {

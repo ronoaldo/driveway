@@ -134,6 +134,8 @@ dispatch:
 		err = a.cmdAuth(ctx, globalSocket, rest)
 	case "folders":
 		err = a.cmdFolders(ctx, globalSocket, rest)
+	case "import":
+		err = a.cmdImport(ctx, globalSocket, rest)
 	case "config":
 		err = a.cmdConfig(ctx, globalSocket, rest)
 	case "autostart":
@@ -177,6 +179,7 @@ Comandos disponíveis:
   resume        Retoma a sincronização automática
   auth          Gerencia credenciais e autenticação OAuth 2.0 (credentials, login, logout, status)
   folders       Lista e consulta pastas remotas para sincronização seletiva (list, selected)
+  import        Importa arquivos locais já baixados (ex.: migração do Insync) sem re-download
   config        Visualiza ou altera configurações (show, set)
   autostart     Gerencia inicialização automática do usuário (enable, disable, status)
   shutdown      Encerra o daemon em execução com segurança
@@ -819,6 +822,162 @@ func (a *cliApp) cmdFolders(ctx context.Context, globalSocket string, args []str
 		usage(a.stderr)
 		return fmt.Errorf("subcomando folders desconhecido: %q", sub)
 	}
+}
+
+func (a *cliApp) cmdImport(ctx context.Context, globalSocket string, args []string) error {
+	usage := func(w io.Writer) {
+		fmt.Fprintf(w, `Uso:
+  driveway import [opções] <pasta-local-origem>
+
+Compara arquivos locais já existentes (ex.: diretório do Insync) contra o Google Drive
+e vincula binários idênticos sem baixar novamente nem duplicar arquivos na nuvem.
+Por padrão executa apenas uma simulação (dry-run); use --apply para aplicar.
+
+Opções:
+  --account <id|email>       Conta Google alvo (opcional se houver apenas uma)
+  --target <caminho>         Pasta remota de destino (ex.: "/", "Projetos", "Shared/Equipe")
+  --folder-id <id>           ID exato da pasta remota de destino (alternativo a --target)
+  --shared                   Indica pasta em "Compartilhados comigo"
+  --apply                    Aplica a importação (move binários idênticos e envia duplicados/exports para a Lixeira)
+  --select                   Adiciona a pasta importada às pastas selecionadas ao concluir --apply (padrão: true)
+  --clean-empty-dirs         Remove subpastas da origem que ficarem vazias após --apply (padrão: true)
+  --json                     Exibe o relatório em formato JSON
+  --socket <caminho>         Caminho do socket Unix IPC
+`)
+	}
+
+	fs := a.newFlagSet("import", usage)
+	accountID := fs.String("account", "", "ID ou e-mail da conta Google (opcional)")
+	targetPath := fs.String("target", "", "Pasta remota de destino no Drive")
+	folderID := fs.String("folder-id", "", "ID da pasta remota de destino no Drive")
+	shared := fs.Bool("shared", false, "Pasta pertence a Compartilhados comigo")
+	apply := fs.Bool("apply", false, "Aplica movimentações e envio para a Lixeira")
+	selectFolder := fs.Bool("select", true, "Adiciona a pasta às pastas selecionadas após --apply")
+	cleanEmptyDirs := fs.Bool("clean-empty-dirs", true, "Remove subpastas vazias restantes na origem após --apply")
+	asJSON := fs.Bool("json", false, "Exibe relatório em JSON")
+	socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		usage(a.stderr)
+		return errors.New("informe exatamente um diretório local de origem (coloque as opções antes do caminho)")
+	}
+
+	srcAbs, err := filepath.Abs(fs.Arg(0))
+	if err != nil {
+		return fmt.Errorf("não foi possível resolver caminho de origem %q: %w", fs.Arg(0), err)
+	}
+
+	client, err := dialClient(*socketPath)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+
+	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	req := model.ImportRequest{
+		SourceDir:      srcAbs,
+		TargetPath:     *targetPath,
+		FolderID:       *folderID,
+		Shared:         *shared,
+		Apply:          *apply,
+		SelectFolder:   *selectFolder,
+		CleanEmptyDirs: *cleanEmptyDirs,
+	}
+	report, err := client.ImportAccountLocal(sigCtx, *accountID, req)
+	if err != nil {
+		return formatIPCError(err)
+	}
+	if *asJSON {
+		return writeJSON(a.stdout, report)
+	}
+	printImportReport(a.stdout, report)
+	return nil
+}
+
+func printImportReport(w io.Writer, r model.ImportReport) {
+	mode := "SIMULAÇÃO (dry-run — nenhuma alteração feita)"
+	if r.Applied {
+		if r.Cancelled {
+			mode = "APLICADO PARCIALMENTE (interrompido — execute novamente para continuar)"
+		} else {
+			mode = "APLICADO"
+		}
+	}
+	fmt.Fprintf(w, "Modo:                 %s\n", mode)
+	fmt.Fprintf(w, "Conta:                %s\n", r.AccountEmail)
+	fmt.Fprintf(w, "Origem:               %s\n", r.SourceDir)
+	fmt.Fprintf(w, "Destino remoto:       %s (ID: %s)\n", r.TargetFolderName, r.TargetFolderID)
+	fmt.Fprintf(w, "Destino local:        %s\n", r.TargetLocalRel)
+	fmt.Fprintf(w, "Download economizado: %s\n", formatBytesIEC(r.BytesSaved))
+	fmt.Fprintf(w, "\nResumo:\n")
+	fmt.Fprintf(w, "  Binários movidos para o Driveway:         %d\n", r.MovedCount)
+	fmt.Fprintf(w, "  Duplicados idênticos enviados à Lixeira:  %d\n", r.TrashedDuplicateCount)
+	if r.Applied {
+		fmt.Fprintf(w, "  Artefatos Workspace enviados à Lixeira:   %d\n", r.TrashedWorkspaceCount)
+	} else {
+		fmt.Fprintf(w, "  Artefatos Workspace ignorados (p/ Lixeira): %d\n", r.WorkspaceIgnoredCount)
+	}
+	fmt.Fprintf(w, "  Mantidos na origem (MD5 divergente):      %d\n", r.ChecksumMismatchCount)
+	fmt.Fprintf(w, "  Mantidos na origem (somente locais):      %d\n", r.LocalOnlyCount)
+	fmt.Fprintf(w, "  Mantidos (já existem c/ outro MD5):       %d\n", r.ConflictExistingCount)
+	fmt.Fprintf(w, "  Links simbólicos ignorados:               %d\n", r.SymlinkSkippedCount)
+	if r.Applied && r.CleanedEmptyDirCount > 0 {
+		fmt.Fprintf(w, "  Subpastas vazias removidas na origem:     %d\n", r.CleanedEmptyDirCount)
+	}
+	if r.Applied {
+		fmt.Fprintf(w, "  Pasta adicionada à sincronização:         %s\n", boolPTBR(r.FolderSelected))
+		fmt.Fprintf(w, "  Sincronização disparada:                  %s\n", boolPTBR(r.SyncTriggered))
+	}
+
+	printSampleSection(w, "Exemplos de binários a mover / movidos", r.SampleMoved, r.MovedCount)
+	printSampleSection(w, "Duplicados idênticos (Lixeira)", r.SampleTrashedDuplicate, r.TrashedDuplicateCount)
+	printSampleSection(w, "Artefatos Workspace ignorados", r.SampleWorkspaceIgnored, r.WorkspaceIgnoredCount)
+	printSampleSection(w, "Conflitos com arquivo existente no destino", r.SampleConflictExisting, r.ConflictExistingCount)
+	printSampleSection(w, "Arquivos com MD5 divergente (mantidos na origem)", r.SampleChecksumMismatch, r.ChecksumMismatchCount)
+	printSampleSection(w, "Arquivos somente locais (mantidos na origem)", r.SampleLocalOnly, r.LocalOnlyCount)
+	printSampleSection(w, "Links simbólicos ignorados", r.SampleSymlinkSkipped, r.SymlinkSkippedCount)
+
+	if len(r.Warnings) > 0 {
+		fmt.Fprintf(w, "\nAvisos:\n")
+		for _, warn := range r.Warnings {
+			fmt.Fprintf(w, "  - %s\n", warn)
+		}
+	}
+	if !r.Applied {
+		fmt.Fprintf(w, "\nPara aplicar esta importação, execute novamente o comando adicionando --apply.\n")
+	}
+}
+
+func printSampleSection(w io.Writer, title string, items []string, total int) {
+	if len(items) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "\n%s:\n", title)
+	for _, item := range items {
+		fmt.Fprintf(w, "  - %s\n", item)
+	}
+	if total > len(items) {
+		fmt.Fprintf(w, "  ... e mais %d item(ns)\n", total-len(items))
+	}
+}
+
+func formatBytesIEC(b int64) string {
+	if b < 1024 {
+		return fmt.Sprintf("%d B", b)
+	}
+	units := []string{"KiB", "MiB", "GiB", "TiB"}
+	val := float64(b)
+	for _, u := range units {
+		val /= 1024
+		if val < 1024 || u == units[len(units)-1] {
+			return fmt.Sprintf("%.1f %s", val, u)
+		}
+	}
+	return fmt.Sprintf("%d B", b)
 }
 
 func (a *cliApp) cmdConfig(ctx context.Context, globalSocket string, args []string) error {

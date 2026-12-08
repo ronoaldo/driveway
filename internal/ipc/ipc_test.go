@@ -1183,3 +1183,70 @@ func TestServerFullSyncQueryDispatch(t *testing.T) {
 		t.Fatalf("unexpected FullSyncAccount calls: %v", ctrl.fullCalls)
 	}
 }
+
+type mockImportController struct {
+	mockAccountController
+	lastAccount string
+	lastReq     model.ImportRequest
+	report      model.ImportReport
+	err         error
+}
+
+func (m *mockImportController) ImportAccountLocal(_ context.Context, accountID string, req model.ImportRequest) (model.ImportReport, error) {
+	m.lastAccount = accountID
+	m.lastReq = req
+	return m.report, m.err
+}
+
+func TestServerAndClientImportLocal(t *testing.T) {
+	ctrl := &mockImportController{
+		report: model.ImportReport{
+			AccountEmail:     "alice@example.com",
+			TargetFolderName: "Projetos",
+			MovedCount:       3,
+			BytesSaved:       4096,
+			Applied:          true,
+		},
+	}
+	sockPath := filepath.Join(t.TempDir(), "import.sock")
+	srv, cancel, errCh := startTestServer(t, sockPath, ctrl, NewBroadcaster())
+	defer func() {
+		cancel()
+		<-errCh
+		_ = srv.Close()
+	}()
+
+	client := NewClient(sockPath)
+	defer client.Close()
+
+	req := model.ImportRequest{
+		SourceDir:      "/tmp/insync",
+		TargetPath:     "Projetos",
+		Apply:          true,
+		SelectFolder:   true,
+		CleanEmptyDirs: true,
+	}
+	got, err := client.ImportAccountLocal(context.Background(), "alice-example-com", req)
+	if err != nil {
+		t.Fatalf("ImportAccountLocal failed: %v", err)
+	}
+	if ctrl.lastAccount != "alice-example-com" || ctrl.lastReq != req {
+		t.Fatalf("unexpected server args: account=%q req=%+v", ctrl.lastAccount, ctrl.lastReq)
+	}
+	if !reflect.DeepEqual(got, ctrl.report) {
+		t.Fatalf("report = %+v, want %+v", got, ctrl.report)
+	}
+
+	// Controller without ImportController must return 501.
+	legacySrv := NewServer("", &mockController{}, NewBroadcaster())
+	ts := httptest.NewServer(legacySrv.Handler())
+	defer ts.Close()
+	resp, err := http.Post(ts.URL+"/v1/import", "application/json", strings.NewReader(`{"source_dir":"/tmp/x"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/import legacy: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("legacy POST /v1/import status = %d, want 501", resp.StatusCode)
+	}
+}

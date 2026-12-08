@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -701,5 +702,55 @@ func TestWriteStreamAtomicAndBaselineAndCloneConfig(t *testing.T) {
 	}
 	if got := drive.ParseDesktopShortcutURL(rawShortcut); got != "https://drive.google.com/open?id=doc-phish-1" {
 		t.Fatalf("shortcut URL = %q, want safe fallback", got)
+	}
+}
+
+func TestListRemoteFoldersMyDriveSharedByOwnerStaysNotShared(t *testing.T) {
+	srv := fakedrive.NewServer()
+	defer srv.Close()
+
+	// Create a folder in My Drive root with shared=true (simulating a folder owned by
+	// the user and shared with someone else, e.g. spouse), plus a true Shared-with-me folder.
+	resp, err := http.Post(srv.URL()+"/_admin/files", "application/json", strings.NewReader(
+		`{"name":"Orcamento Familiar","parentId":"root","mimeType":"application/vnd.google-apps.folder","shared":true}`,
+	))
+	if err != nil {
+		t.Fatalf("POST /_admin/files: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /_admin/files status = %d, want 200", resp.StatusCode)
+	}
+	sharedWithMe := srv.AddSharedFolder("Externo")
+
+	client := newTestClient(srv)
+	ctx := context.Background()
+
+	myRoot, err := ListRemoteFolders(ctx, client, "", false)
+	if err != nil {
+		t.Fatalf("ListRemoteFolders(myDrive): %v", err)
+	}
+	if len(myRoot) != 1 || myRoot[0].Name != "Orcamento Familiar" {
+		t.Fatalf("unexpected My Drive folders: %+v", myRoot)
+	}
+	if myRoot[0].IsShared {
+		t.Fatalf("My Drive folder shared out by owner must have IsShared=false, got %+v", myRoot[0])
+	}
+
+	sharedList, err := ListRemoteFolders(ctx, client, "", true)
+	if err != nil {
+		t.Fatalf("ListRemoteFolders(shared): %v", err)
+	}
+	foundExterno := false
+	for _, item := range sharedList {
+		if item.DriveID == sharedWithMe.ID {
+			foundExterno = true
+			if !item.IsShared {
+				t.Fatalf("expected Externo IsShared=true, got %+v", item)
+			}
+		}
+	}
+	if !foundExterno {
+		t.Fatalf("expected %s in Shared-with-me folders: %+v", sharedWithMe.ID, sharedList)
 	}
 }

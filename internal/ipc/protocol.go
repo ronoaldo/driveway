@@ -76,6 +76,11 @@ type FullSyncController interface {
 	FullSyncAccount(ctx context.Context, accountID string) error
 }
 
+// ImportController optionally extends Controller with local folder import for migration.
+type ImportController interface {
+	ImportAccountLocal(ctx context.Context, accountID string, req model.ImportRequest) (model.ImportReport, error)
+}
+
 // AccountSyncSettingsRequest is the JSON request body for PUT /v1/accounts/{id}/sync-settings.
 type AccountSyncSettingsRequest struct {
 	SyncAllMyDrive bool `json:"sync_all_my_drive"`

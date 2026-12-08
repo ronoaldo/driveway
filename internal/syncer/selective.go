@@ -98,7 +98,9 @@ func ListRemoteFolders(ctx context.Context, client drive.Client, parentID string
 		if f.Trashed {
 			continue
 		}
-		isShared := shared || f.Shared
+		// Only folders browsed under "Shared with me" (shared == true) belong under Shared/.
+		// Drive API sets f.Shared=true even on folders owned by the user in My Drive when shared out.
+		isShared := shared
 		switch f.MimeType {
 		case drive.FolderMimeType:
 			out = append(out, model.RemoteFolderInfo{

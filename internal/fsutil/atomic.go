@@ -165,6 +165,49 @@ func ConflictPath(origPath, label string, t time.Time) string {
 	return filepath.Join(dir, newBase)
 }
 
+// MoveFileAtomic moves a regular file from src to dst. On the same filesystem
+// it uses os.Rename; on EXDEV (cross-filesystem) it streams src through
+// WriteFileAtomic (.driveway.tmp.*), preserves mtime, and removes src only after
+// dst is safely committed.
+func MoveFileAtomic(src, dst string) error {
+	if src == "" || dst == "" {
+		return errors.New("fsutil: src and dst must not be empty")
+	}
+	if src == dst {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return fmt.Errorf("fsutil: create destination dir for %q: %w", dst, err)
+	}
+	err := renameFile(src, dst)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, syscall.EXDEV) {
+		return fmt.Errorf("fsutil: move %q -> %q: %w", src, dst, err)
+	}
+
+	f, openErr := OpenRegularNoFollow(src)
+	if openErr != nil {
+		return fmt.Errorf("fsutil: open source %q for cross-device move: %w", src, openErr)
+	}
+	info, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return fmt.Errorf("fsutil: stat source %q: %w", src, statErr)
+	}
+	_, _, writeErr := WriteFileAtomic(dst, f, info.Mode().Perm())
+	_ = f.Close()
+	if writeErr != nil {
+		return fmt.Errorf("fsutil: write destination %q: %w", dst, writeErr)
+	}
+	_ = os.Chtimes(dst, info.ModTime(), info.ModTime())
+	if rmErr := os.Remove(src); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		return fmt.Errorf("fsutil: remove moved source %q: %w", src, rmErr)
+	}
+	return nil
+}
+
 // splitExt returns the file extension of base, treating dotfiles with no
 // additional dot (such as ".gitignore") as having no extension.
 func splitExt(base string) string {

@@ -1586,14 +1586,14 @@ func TestEngine_BulkListTriggeredOnManySelectedFolders(t *testing.T) {
 	email := "bulk@example.com"
 	srv.SetAccountEmail(email)
 
-	// Create 155 top-level folders (>= bulkListFolderThreshold) each with a nested subfolder and file,
+	// Create 1505 top-level folders (>= bulkListFolderThreshold) each with a nested subfolder and file,
 	// plus an unselected folder that must NOT be synced.
 	unselected := srv.AddFolder("Unselected", "root")
 	srv.AddFile("secret.txt", unselected.ID, "text/plain", []byte("skip"))
 
 	var selections []model.SelectedFolder
-	for i := 0; i < 155; i++ {
-		name := fmt.Sprintf("Bulk%03d", i)
+	for i := 0; i < 1505; i++ {
+		name := fmt.Sprintf("Bulk%04d", i)
 		top := srv.AddFolder(name, "root")
 		sub := srv.AddFolder("Nested", top.ID)
 		srv.AddFile("data.txt", sub.ID, "text/plain", []byte(name))
@@ -1648,13 +1648,13 @@ func TestEngine_BulkListTriggeredOnManySelectedFolders(t *testing.T) {
 		t.Fatalf("expected 0 ListFolderChildren calls when bulk listing triggers, got %d", gotChild)
 	}
 
-	for i := 0; i < 155; i++ {
-		p := filepath.Join(localRoot, email, "Drive", fmt.Sprintf("Bulk%03d", i), "Nested", "data.txt")
+	for i := 0; i < 1505; i++ {
+		p := filepath.Join(localRoot, email, "Drive", fmt.Sprintf("Bulk%04d", i), "Nested", "data.txt")
 		b, err := os.ReadFile(p)
 		if err != nil {
 			t.Fatalf("expected synced file %q: %v", p, err)
 		}
-		if string(b) != fmt.Sprintf("Bulk%03d", i) {
+		if string(b) != fmt.Sprintf("Bulk%04d", i) {
 			t.Fatalf("file %q content = %q", p, string(b))
 		}
 	}
@@ -1670,11 +1670,11 @@ func TestEngine_BatchParentListingForMediumFolderCount(t *testing.T) {
 	email := "batch@example.com"
 	srv.SetAccountEmail(email)
 
-	// 25 selected folders (< bulkListFolderThreshold=150) should use batched OR queries
-	// instead of ListAllFiles or 50 individual ListFolderChildren calls.
+	// 200 selected folders (< bulkListFolderThreshold=1500) should use batched OR queries
+	// instead of ListAllFiles or 400 individual ListFolderChildren calls.
 	var selections []model.SelectedFolder
-	for i := 0; i < 25; i++ {
-		name := fmt.Sprintf("Batch%02d", i)
+	for i := 0; i < 200; i++ {
+		name := fmt.Sprintf("Batch%03d", i)
 		top := srv.AddFolder(name, "root")
 		sub := srv.AddFolder("Sub", top.ID)
 		srv.AddFile("item.txt", sub.ID, "text/plain", []byte(name))
@@ -1723,16 +1723,16 @@ func TestEngine_BatchParentListingForMediumFolderCount(t *testing.T) {
 	}
 
 	if gotAll := client.listAllCalls.Load(); gotAll != 0 {
-		t.Fatalf("expected 0 ListAllFiles calls for 25 folders, got %d", gotAll)
+		t.Fatalf("expected 0 ListAllFiles calls for 200 folders, got %d", gotAll)
 	}
-	if gotBatch := client.listBatchCalls.Load(); gotBatch == 0 || gotBatch > 6 {
-		t.Fatalf("expected batched ListMultiFolderChildren calls in [1..6], got %d", gotBatch)
+	if gotBatch := client.listBatchCalls.Load(); gotBatch == 0 || gotBatch > 40 {
+		t.Fatalf("expected batched ListMultiFolderChildren calls in [1..40], got %d", gotBatch)
 	}
 	if gotChild := client.listChildCalls.Load(); gotChild != 0 {
 		t.Fatalf("expected 0 single-folder ListFolderChildren calls, got %d", gotChild)
 	}
-	for i := 0; i < 25; i++ {
-		p := filepath.Join(localRoot, email, "Drive", fmt.Sprintf("Batch%02d", i), "Sub", "item.txt")
+	for i := 0; i < 200; i++ {
+		p := filepath.Join(localRoot, email, "Drive", fmt.Sprintf("Batch%03d", i), "Sub", "item.txt")
 		if _, err := os.Stat(p); err != nil {
 			t.Fatalf("expected synced file %q: %v", p, err)
 		}
