@@ -118,13 +118,13 @@ type RemoteFolderInfo struct {
 
 // AccountStatus reports the point-in-time status of a single connected Google account.
 type AccountStatus struct {
-	ID             string     `json:"id"`
-	Email          string     `json:"email"`
-	State          SyncState  `json:"state"`
-	CurrentFile    string     `json:"current_file,omitempty"`
-	ProgressDone   int        `json:"progress_done"`
-	ProgressTotal  int        `json:"progress_total"`
-	PendingCount   int        `json:"pending_count"`
+	ID                     string     `json:"id"`
+	Email                  string     `json:"email"`
+	State                  SyncState  `json:"state"`
+	CurrentFile            string     `json:"current_file,omitempty"`
+	ProgressDone           int        `json:"progress_done"`
+	ProgressTotal          int        `json:"progress_total"`
+	PendingCount           int        `json:"pending_count"`
 	LastSyncAt             *time.Time `json:"last_sync_at,omitempty"`
 	LastError              string     `json:"last_error,omitempty"`
 	DiskSpaceWarning       bool       `json:"disk_space_warning,omitempty"`
@@ -136,22 +136,22 @@ type AccountStatus struct {
 
 // StatusSnapshot is the point-in-time daemon status broadcast to CLI, Tray, and Web UI.
 type StatusSnapshot struct {
-	State           SyncState       `json:"state"`
-	AccountEmail    string          `json:"account_email"`
-	LocalRoot       string          `json:"local_root"`
-	WebUIURL        string          `json:"webui_url"`
-	HasCredentials  bool            `json:"has_credentials"`
-	CurrentFile     string          `json:"current_file"`
-	ProgressDone    int             `json:"progress_done"`
-	ProgressTotal   int             `json:"progress_total"`
-	PendingCount    int             `json:"pending_count"`
+	State                  SyncState       `json:"state"`
+	AccountEmail           string          `json:"account_email"`
+	LocalRoot              string          `json:"local_root"`
+	WebUIURL               string          `json:"webui_url"`
+	HasCredentials         bool            `json:"has_credentials"`
+	CurrentFile            string          `json:"current_file"`
+	ProgressDone           int             `json:"progress_done"`
+	ProgressTotal          int             `json:"progress_total"`
+	PendingCount           int             `json:"pending_count"`
 	LastSyncAt             *time.Time      `json:"last_sync_at,omitempty"`
 	LastError              string          `json:"last_error,omitempty"`
 	DiskSpaceWarning       bool            `json:"disk_space_warning,omitempty"`
 	EstimatedDownloadBytes int64           `json:"estimated_download_bytes,omitempty"`
 	AvailableDiskBytes     int64           `json:"available_disk_bytes,omitempty"`
 	AutostartOn            bool            `json:"autostart_on"`
-	UpdateAvailable bool            `json:"update_available,omitempty"`
-	Accounts        []AccountStatus `json:"accounts,omitempty"`
-	RecentActivity  []ActivityEntry `json:"recent_activity"`
+	UpdateAvailable        bool            `json:"update_available,omitempty"`
+	Accounts               []AccountStatus `json:"accounts,omitempty"`
+	RecentActivity         []ActivityEntry `json:"recent_activity"`
 }

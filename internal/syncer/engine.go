@@ -71,20 +71,20 @@ type Engine struct {
 
 	syncMu sync.Mutex
 
-	mu            sync.Mutex
-	cfg           model.Config
-	drive         drive.Client
-	accountEmail  string
-	state         model.SyncState
-	paused        bool
-	needsFullScan bool
-	scanGen       uint64
-	syncCancel    context.CancelFunc
-	itemFailures  map[string]itemFailure
-	currentFile   string
-	progressDone  int
-	progressTotal int
-	pendingCount  int
+	mu                     sync.Mutex
+	cfg                    model.Config
+	drive                  drive.Client
+	accountEmail           string
+	state                  model.SyncState
+	paused                 bool
+	needsFullScan          bool
+	scanGen                uint64
+	syncCancel             context.CancelFunc
+	itemFailures           map[string]itemFailure
+	currentFile            string
+	progressDone           int
+	progressTotal          int
+	pendingCount           int
 	lastSyncAt             *time.Time
 	lastError              string
 	diskSpaceWarning       bool
@@ -652,12 +652,12 @@ func (e *Engine) TriggerFullSync() {
 func (e *Engine) Status() model.StatusSnapshot {
 	e.mu.Lock()
 	snap := model.StatusSnapshot{
-		State:         e.state,
-		AccountEmail:  e.accountEmail,
-		LocalRoot:     e.cfg.LocalRoot,
-		CurrentFile:   e.currentFile,
-		ProgressDone:  e.progressDone,
-		ProgressTotal: e.progressTotal,
+		State:                  e.state,
+		AccountEmail:           e.accountEmail,
+		LocalRoot:              e.cfg.LocalRoot,
+		CurrentFile:            e.currentFile,
+		ProgressDone:           e.progressDone,
+		ProgressTotal:          e.progressTotal,
 		PendingCount:           e.pendingCount,
 		LastError:              e.lastError,
 		DiskSpaceWarning:       e.diskSpaceWarning,

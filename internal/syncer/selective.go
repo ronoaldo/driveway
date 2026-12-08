@@ -32,10 +32,10 @@ const (
 // syncScope describes a single active synchronization root mapping a remote Drive folder
 // to a local subdirectory under Config.LocalRoot.
 type syncScope struct {
-	DriveID     string // resolved target folder Drive ID
-	ShortcutID  string // original shortcut ID when the selected folder is a Drive shortcut
-	Name        string
-	LocalSubdir string // "" for SyncAllMyDrive root, otherwise slash-normalized relative path
+	DriveID         string // resolved target folder Drive ID
+	ShortcutID      string // original shortcut ID when the selected folder is a Drive shortcut
+	Name            string
+	LocalSubdir     string // "" for SyncAllMyDrive root, otherwise slash-normalized relative path
 	IsShared        bool
 	IsRoot          bool
 	Recursive       bool
