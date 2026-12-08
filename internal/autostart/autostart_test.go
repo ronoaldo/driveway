@@ -108,7 +108,7 @@ func TestManager_EnableIsEnabledDisable(t *testing.T) {
 	trayText := string(trayBytes)
 	for _, want := range []string{
 		"[Desktop Entry]",
-		"Exec=" + execPath + " tray",
+		"Exec=" + execPath + " ui --minimized",
 		"X-KDE-autostart-after=panel",
 	} {
 		if !strings.Contains(trayText, want) {
@@ -196,7 +196,7 @@ func TestManager_EnableQuotesExecPathWithSpaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(trayBytes), `Exec="/opt/my apps/driveway" tray`) {
+	if !strings.Contains(string(trayBytes), `Exec="/opt/my apps/driveway" ui --minimized`) {
 		t.Errorf("expected quoted Exec, got:\n%s", string(trayBytes))
 	}
 }

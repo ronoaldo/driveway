@@ -23,9 +23,37 @@ import (
 	"github.com/ronoaldo/driveway/internal/model"
 )
 
-// ErrRestartRequested is returned by Runner.Run when the tray exited cleanly
-// to re-exec itself with an upgraded binary.
-var ErrRestartRequested = errors.New("tray: restart requested")
+// TrayDBusName is the well-known D-Bus name claimed by the active tray
+// process so callers (such as `driveway ui`) can detect whether a tray icon is
+// already running and avoid spawning duplicates.
+const TrayDBusName = "io.github.ronoaldo.driveway.Tray"
+
+var (
+	// ErrRestartRequested is returned by Runner.Run when the tray exited cleanly
+	// to re-exec itself with an upgraded binary.
+	ErrRestartRequested = errors.New("tray: restart requested")
+
+	// ErrAlreadyRunning is returned by Runner.Run when another tray instance
+	// already owns TrayDBusName on the session bus.
+	ErrAlreadyRunning = errors.New("tray: already running")
+)
+
+// IsRunning reports whether a driveway tray instance currently owns
+// TrayDBusName on the D-Bus session bus, and whether the session bus is
+// reachable.
+func IsRunning() (running bool, dbusAvailable bool) {
+	conn, err := dbus.ConnectSessionBus()
+	if err != nil {
+		return false, false
+	}
+	defer func() { _ = conn.Close() }()
+
+	var hasOwner bool
+	if err := conn.BusObject().Call("org.freedesktop.DBus.NameHasOwner", 0, TrayDBusName).Store(&hasOwner); err != nil {
+		return false, true
+	}
+	return hasOwner, true
+}
 
 const (
 	initialReconnectBackoff = 1 * time.Second
@@ -89,6 +117,18 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err != nil {
 		runCancel()
 		return fmt.Errorf("tray: connect session dbus: %w", err)
+	}
+
+	reply, err := conn.RequestName(TrayDBusName, dbus.NameFlagDoNotQueue)
+	if err != nil {
+		runCancel()
+		_ = conn.Close()
+		return fmt.Errorf("tray: request dbus name %s: %w", TrayDBusName, err)
+	}
+	if reply != dbus.RequestNameReplyPrimaryOwner && reply != dbus.RequestNameReplyAlreadyOwner {
+		runCancel()
+		_ = conn.Close()
+		return ErrAlreadyRunning
 	}
 
 	client := ipc.NewClient(r.opts.SocketPath)

@@ -48,7 +48,9 @@ type cliApp struct {
 	stderr      io.Writer
 	openURL     func(string) error
 	openUI      func(context.Context, string, desktopui.Options) error
-	spawnDaemon func(socketPath string) error
+	spawnDaemon   func(socketPath string) error
+	spawnTray     func(socketPath string) error
+	isTrayRunning func() (bool, bool)
 }
 
 func defaultCLIApp() *cliApp {
@@ -57,7 +59,9 @@ func defaultCLIApp() *cliApp {
 		stderr:      os.Stderr,
 		openURL:     openWithXDG,
 		openUI:      desktopui.Open,
-		spawnDaemon: spawnDetachedDaemon,
+		spawnDaemon:   spawnDetachedDaemon,
+		spawnTray:     spawnDetachedTray,
+		isTrayRunning: tray.IsRunning,
 	}
 }
 
@@ -171,8 +175,7 @@ Sem argumentos, abre a interface web local (equivalente a "driveway ui").
 
 Comandos disponíveis:
   daemon        Executa o daemon de sincronização em segundo plano
-  tray          Inicia o ícone nativo na bandeja do sistema (D-Bus StatusNotifierItem)
-  ui            Abre a interface web local em janela nativa (ou navegador com --browser)
+  ui            Abre a interface web local e garante o ícone na bandeja (--minimized para só a bandeja)
   status        Exibe o estado atual do daemon e da sincronização
   sync          Dispara imediatamente um ciclo de sincronização
   pause         Pausa temporariamente a sincronização automática
@@ -341,7 +344,7 @@ Opções:
 
 func (a *cliApp) cmdTray(ctx context.Context, globalSocket string, args []string) error {
 	fs := a.newFlagSet("tray", func(w io.Writer) {
-		fmt.Fprintf(w, "Uso: driveway tray [--socket <caminho>]\n\nExecuta o ícone na bandeja do sistema até receber SIGINT ou SIGTERM.\n")
+		fmt.Fprintf(w, "Uso: driveway tray [--socket <caminho>]\n\nAlias legado para 'driveway ui --minimized'.\n")
 	})
 	socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
 	if err := fs.Parse(args); err != nil {
@@ -352,7 +355,10 @@ func (a *cliApp) cmdTray(ctx context.Context, globalSocket string, args []string
 	if err != nil {
 		return err
 	}
+	return a.runTray(ctx, sock)
+}
 
+func (a *cliApp) runTray(ctx context.Context, sock string) error {
 	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -360,17 +366,21 @@ func (a *cliApp) cmdTray(ctx context.Context, globalSocket string, args []string
 		SocketPath: sock,
 		OpenURL:    newTrayUILauncher(sock, a.openURL),
 	})
-	err = runner.Run(sigCtx)
+	err := runner.Run(sigCtx)
 	if errors.Is(err, tray.ErrRestartRequested) {
 		return fsutil.ReexecSelf("", os.Args, os.Environ())
+	}
+	if errors.Is(err, tray.ErrAlreadyRunning) {
+		return nil
 	}
 	return err
 }
 
 func (a *cliApp) cmdUI(ctx context.Context, globalSocket string, args []string) error {
 	fs := a.newFlagSet("ui", func(w io.Writer) {
-		fmt.Fprintf(w, "Uso: driveway ui [--browser] [--socket <caminho>]\n\nInicia o daemon em segundo plano (se necessário) e abre a interface web local.\n")
+		fmt.Fprintf(w, "Uso: driveway ui [--minimized] [--browser] [--socket <caminho>]\n\nInicia o daemon em segundo plano (se necessário), garante o ícone na bandeja e abre a interface web local.\n")
 	})
+	minimized := fs.Bool("minimized", false, "Executar apenas o ícone na bandeja do sistema (sem abrir a janela)")
 	browser := fs.Bool("browser", false, "Abrir no navegador padrão em vez da janela nativa")
 	socketPath := fs.String("socket", globalSocket, "Caminho do socket Unix IPC")
 	if err := fs.Parse(args); err != nil {
@@ -396,6 +406,18 @@ func (a *cliApp) cmdUI(ctx context.Context, globalSocket string, args []string) 
 		}
 		if err := waitForDaemon(ctx, client, daemonStartTimeout); err != nil {
 			return fmt.Errorf("daemon não respondeu após %s: %w", daemonStartTimeout, err)
+		}
+	}
+
+	if *minimized {
+		return a.runTray(ctx, sock)
+	}
+
+	if a.isTrayRunning != nil && a.spawnTray != nil {
+		if running, dbusOK := a.isTrayRunning(); dbusOK && !running {
+			if err := a.spawnTray(*socketPath); err != nil {
+				fmt.Fprintf(a.stderr, "Aviso: não foi possível iniciar o ícone na bandeja (%v).\n", err)
+			}
 		}
 	}
 
@@ -1271,13 +1293,25 @@ func waitForDaemon(ctx context.Context, client *ipc.Client, timeout time.Duratio
 }
 
 func spawnDetachedDaemon(socketPath string) error {
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
 	args := []string{"daemon"}
 	if socketPath != "" {
 		args = append(args, "--socket", socketPath)
+	}
+	return spawnDetachedSubcommand(args...)
+}
+
+func spawnDetachedTray(socketPath string) error {
+	args := []string{"ui", "--minimized"}
+	if socketPath != "" {
+		args = append(args, "--socket", socketPath)
+	}
+	return spawnDetachedSubcommand(args...)
+}
+
+func spawnDetachedSubcommand(args ...string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
 	}
 	cmd := exec.Command(exe, args...)
 	cmd.Stdin = nil
