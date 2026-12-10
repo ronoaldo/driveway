@@ -3365,9 +3365,12 @@ func (r *reconciler) reconcileBothPresent(b *model.SyncNode, loc *localItem, rem
 				return err
 			}
 		}
-		if loc.MtimeUnix != b.LocalMtimeUnix {
+		if loc.MtimeUnix != b.LocalMtimeUnix || rem.File.Version > b.RemoteVersion {
 			updated := *b
 			updated.LocalMtimeUnix = loc.MtimeUnix
+			if rem.File.Version > updated.RemoteVersion {
+				updated.RemoteVersion = rem.File.Version
+			}
 			updated.LastSyncedAt = r.now()
 			return r.upsertBaseline(updated)
 		}
@@ -4086,10 +4089,18 @@ func (r *reconciler) pullRemoteFile(rem *remoteItem) error {
 		RemoteVersion:  rem.File.Version,
 		LastSyncedAt:   r.now(),
 	}
+	prevBase := r.baseByID[rem.File.ID]
+	sameContentAsBaseline := prevBase != nil &&
+		prevBase.LocalMD5 != "" &&
+		localMD5 == prevBase.LocalMD5 &&
+		rem.RelPath == prevBase.LocalRelPath &&
+		rem.ExportedFormat == prevBase.ExportedFormat
 	if err := r.upsertBaseline(node); err != nil {
 		return err
 	}
-	r.recordActivity(action, rem.RelPath, detail)
+	if !sameContentAsBaseline {
+		r.recordActivity(action, rem.RelPath, detail)
+	}
 	return nil
 }
 
@@ -4167,7 +4178,7 @@ func remoteChanged(b *model.SyncNode, rem *drive.RemoteFile) bool {
 		return false
 	}
 	if b.IsWorkspace || drive.IsWorkspaceMime(rem.MimeType) {
-		return rem.Version > b.RemoteVersion || !rem.ModifiedTime.UTC().Equal(b.RemoteMtime.UTC())
+		return !rem.ModifiedTime.UTC().Equal(b.RemoteMtime.UTC())
 	}
 	return rem.MD5Checksum != b.RemoteMD5 ||
 		rem.Version > b.RemoteVersion ||

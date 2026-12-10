@@ -2204,3 +2204,29 @@ func TestReconcile_WorkspaceBothNewNoFalseConflictAndNoRecursion(t *testing.T) {
 		}
 	})
 }
+
+func TestReconcile_WorkspaceNoFalseReexportOnVersionOrIdenticalHash(t *testing.T) {
+	h, cc := newCountingHarness(t, func(c *model.Config) {
+		c.WorkspaceMode = model.WorkspaceDownloadOnly
+		c.ExportFormat = model.FormatODF
+	})
+
+	odpBytes := []byte("odp-bytes-v1")
+	slides := h.srv.AddWorkspaceFile("Apresentacao", "root", "application/vnd.google-apps.presentation", map[string][]byte{
+		"application/vnd.oasis.opendocument.presentation": odpBytes,
+	})
+
+	h.syncOnce()
+	if cc.exports != 1 {
+		t.Fatalf("expected 1 initial export, got %d", cc.exports)
+	}
+
+	// Remote metadata/ModifiedTime bump with identical exported bytes must update baseline without error.
+	cc.reset()
+	h.srv.UpdateWorkspaceRemote(slides.ID, "application/vnd.oasis.opendocument.presentation", odpBytes)
+	h.syncOnce()
+
+	if got := h.readLocal(myDriveRel("Apresentacao.odp")); got != string(odpBytes) {
+		t.Fatalf("Apresentacao.odp = %q, want %q", got, string(odpBytes))
+	}
+}
