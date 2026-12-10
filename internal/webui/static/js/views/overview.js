@@ -9,6 +9,7 @@ import {
 import {
   createActivityRow,
   formatDateTime,
+  reconnectTargetAccount,
   renderEmptyActivityRow,
   showToast,
   syncTargetAccount,
@@ -111,24 +112,33 @@ function renderAccountsCards(el, accounts) {
     const actions = document.createElement("div");
     actions.className = "account-summary-actions";
 
-    const syncBtn = document.createElement("button");
-    syncBtn.type = "button";
-    syncBtn.className = "btn btn-secondary btn-sm";
-    syncBtn.textContent = "Sincronizar";
-    syncBtn.addEventListener("click", () =>
-      syncTargetAccount(acc, callbacks.onRefreshStatus)
-    );
+    if (acc.state === "unauthenticated") {
+      const reconnectBtn = document.createElement("button");
+      reconnectBtn.type = "button";
+      reconnectBtn.className = "btn btn-primary btn-sm";
+      reconnectBtn.textContent = "Reconectar";
+      reconnectBtn.addEventListener("click", () => reconnectTargetAccount(acc));
+      actions.append(reconnectBtn);
+    } else {
+      const syncBtn = document.createElement("button");
+      syncBtn.type = "button";
+      syncBtn.className = "btn btn-secondary btn-sm";
+      syncBtn.textContent = "Sincronizar";
+      syncBtn.addEventListener("click", () =>
+        syncTargetAccount(acc, callbacks.onRefreshStatus)
+      );
 
-    const isPaused = acc.state === "paused";
-    const pauseBtn = document.createElement("button");
-    pauseBtn.type = "button";
-    pauseBtn.className = "btn btn-secondary btn-sm";
-    pauseBtn.textContent = isPaused ? "Retomar" : "Pausar";
-    pauseBtn.addEventListener("click", () =>
-      togglePauseTargetAccount(acc, isPaused, callbacks.onRefreshStatus)
-    );
+      const isPaused = acc.state === "paused";
+      const pauseBtn = document.createElement("button");
+      pauseBtn.type = "button";
+      pauseBtn.className = "btn btn-secondary btn-sm";
+      pauseBtn.textContent = isPaused ? "Retomar" : "Pausar";
+      pauseBtn.addEventListener("click", () =>
+        togglePauseTargetAccount(acc, isPaused, callbacks.onRefreshStatus)
+      );
 
-    actions.append(syncBtn, pauseBtn);
+      actions.append(syncBtn, pauseBtn);
+    }
     item.append(main, actions);
     el.accountsList.appendChild(item);
   }

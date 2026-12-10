@@ -256,6 +256,7 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("POST /v1/accounts/{id}/sync", s.handleSyncAccount)
 	mux.HandleFunc("POST /v1/accounts/{id}/pause", s.handlePauseAccount)
 	mux.HandleFunc("POST /v1/accounts/{id}/resume", s.handleResumeAccount)
+	mux.HandleFunc("POST /v1/accounts/{id}/reconnect", s.handleReconnectAccount)
 	mux.HandleFunc("PUT /v1/accounts/{id}/sync-settings", s.handleUpdateAccountSyncSettings)
 	mux.HandleFunc("GET /v1/folders/remote", s.handleListRemoteFolders)
 	mux.HandleFunc("GET /v1/folders/selected", s.handleGetSelectedFolders)
@@ -408,6 +409,28 @@ func (s *Server) handleSaveCredentials(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStartAuth(w http.ResponseWriter, r *http.Request) {
 	authURL, err := s.ctrl.StartAuth(r.Context())
+	if err != nil {
+		writeControllerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, AuthStartResponse{AuthURL: authURL})
+}
+
+func (s *Server) handleReconnectAccount(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, errors.New("account id is required"))
+		return
+	}
+	var (
+		authURL string
+		err     error
+	)
+	if rc, ok := s.ctrl.(ReconnectController); ok {
+		authURL, err = rc.ReconnectAccount(r.Context(), id)
+	} else {
+		authURL, err = s.ctrl.StartAuth(r.Context())
+	}
 	if err != nil {
 		writeControllerError(w, err)
 		return

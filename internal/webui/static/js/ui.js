@@ -190,3 +190,42 @@ export async function togglePauseTargetAccount(account, isCurrentlyPaused, onRef
     showToast(`Falha ao alterar estado: ${err.message}`, "error");
   }
 }
+
+export async function reconnectTargetAccount(account) {
+  try {
+    let data;
+    if (account && !account._legacyFallback && account.id) {
+      data = await apiRequest(
+        `/api/v1/accounts/${encodeURIComponent(account.id)}/reconnect`,
+        { method: "POST" }
+      );
+    } else {
+      data = await apiRequest("/api/v1/accounts/auth/start", {
+        method: "POST",
+      });
+    }
+    if (!data || !data.auth_url) {
+      showToast("Não foi possível obter a URL de reconexão.", "error");
+      return;
+    }
+    let parsed;
+    try {
+      parsed = new URL(data.auth_url);
+    } catch {
+      parsed = null;
+    }
+    if (!parsed || !["http:", "https:"].includes(parsed.protocol)) {
+      showToast("URL de autenticação inválida recebida do daemon.", "error");
+      return;
+    }
+    const safeURL = parsed.toString();
+    window.open(safeURL, "_blank", "noopener,noreferrer");
+    const label = (account && (account.email || account.id)) || "sua conta";
+    showToast(
+      `Conclua a reconexão de ${label} na aba do Google aberta no navegador.`,
+      "info"
+    );
+  } catch (err) {
+    showToast(`Falha ao iniciar reconexão: ${err.message}`, "error");
+  }
+}

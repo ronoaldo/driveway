@@ -772,7 +772,21 @@ func (d *Daemon) SaveCredentials(_ context.Context, raw []byte) error {
 // StartAuth starts a loopback OAuth 2.0 PKCE flow using a temporary auth.Manager
 // so existing accounts are untouched, returning the authorization URL immediately
 // while completing token exchange and account registration in the background.
-func (d *Daemon) StartAuth(_ context.Context) (string, error) {
+func (d *Daemon) StartAuth(ctx context.Context) (string, error) {
+	return d.startAuthWithHint(ctx, "")
+}
+
+// ReconnectAccount starts a loopback OAuth 2.0 PKCE flow for an existing account,
+// pre-filling its email as login_hint so the user can re-authenticate in one click.
+func (d *Daemon) ReconnectAccount(ctx context.Context, accountID string) (string, error) {
+	rt, ok := d.lookupAccount(accountID)
+	if !ok {
+		return "", &ipc.APIError{StatusCode: http.StatusNotFound, Message: fmt.Sprintf("conta %q não encontrada", accountID)}
+	}
+	return d.startAuthWithHint(ctx, rt.getEmail())
+}
+
+func (d *Daemon) startAuthWithHint(_ context.Context, loginHint string) (string, error) {
 	d.mu.RLock()
 	stopping := d.stopping
 	creds := d.creds
@@ -786,7 +800,7 @@ func (d *Daemon) StartAuth(_ context.Context) (string, error) {
 	authCtx, authCancel := context.WithTimeout(baseCtx, authFlowTimeout)
 
 	tempAuthMgr := d.newAuthManager(creds, "")
-	authURL, waitFn, err := tempAuthMgr.StartAuthFlow(authCtx)
+	authURL, waitFn, err := tempAuthMgr.StartAuthFlowWithHint(authCtx, loginHint)
 	if err != nil {
 		authCancel()
 		return "", mapControllerErr(err)

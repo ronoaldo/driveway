@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ronoaldo/driveway/internal/auth"
 	"github.com/ronoaldo/driveway/internal/config"
 	"github.com/ronoaldo/driveway/internal/drive"
 	"github.com/ronoaldo/driveway/internal/fsutil"
@@ -390,9 +391,21 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 	e.progressTotal = 0
 	e.pendingCount = 0
 	if len(res.ItemErrors) > 0 {
-		lastItemErr := res.ItemErrors[len(res.ItemErrors)-1]
-		e.lastError = fmt.Sprintf("%d item(ns) com erro na sincronização (último: %v)", len(res.ItemErrors), lastItemErr.Err)
-		e.state = model.StateError
+		reauthRequired := false
+		for _, itemErr := range res.ItemErrors {
+			if auth.IsReauthRequired(itemErr.Err) {
+				reauthRequired = true
+				break
+			}
+		}
+		if reauthRequired {
+			e.lastError = "Sessão expirada ou revogada — reconecte sua conta"
+			e.state = model.StateUnauth
+		} else {
+			lastItemErr := res.ItemErrors[len(res.ItemErrors)-1]
+			e.lastError = fmt.Sprintf("%d item(ns) com erro na sincronização (último: %v)", len(res.ItemErrors), lastItemErr.Err)
+			e.state = model.StateError
+		}
 		e.mu.Unlock()
 		e.emitStatus()
 		return res.ItemErrors[0].Err
@@ -1000,8 +1013,13 @@ func (e *Engine) recordActivity(ctx context.Context, action, relPath, detail str
 
 func (e *Engine) setError(err error) {
 	msg := err.Error()
+	state := model.StateError
+	if auth.IsReauthRequired(err) {
+		state = model.StateUnauth
+		msg = "Sessão expirada ou revogada — reconecte sua conta"
+	}
 	e.mu.Lock()
-	e.state = model.StateError
+	e.state = state
 	e.lastError = msg
 	e.currentFile = ""
 	e.progressDone = 0

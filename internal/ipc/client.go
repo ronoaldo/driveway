@@ -137,6 +137,16 @@ func (c *Client) StartAuth(ctx context.Context) (string, error) {
 	return out.AuthURL, nil
 }
 
+// ReconnectAccount begins an OAuth flow targeting an existing account (pre-filling login_hint).
+func (c *Client) ReconnectAccount(ctx context.Context, accountID string) (string, error) {
+	var out AuthStartResponse
+	path := "/v1/accounts/" + url.PathEscape(accountID) + "/reconnect"
+	if err := c.doJSON(ctx, http.MethodPost, path, nil, &out); err != nil {
+		return "", err
+	}
+	return out.AuthURL, nil
+}
+
 // Logout signs out of Google Drive and clears stored tokens.
 func (c *Client) Logout(ctx context.Context) error {
 	return c.doJSON(ctx, http.MethodPost, "/v1/auth/logout", nil, nil)

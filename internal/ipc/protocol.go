@@ -81,6 +81,12 @@ type ImportController interface {
 	ImportAccountLocal(ctx context.Context, accountID string, req model.ImportRequest) (model.ImportReport, error)
 }
 
+// ReconnectController optionally extends Controller to re-authenticate an existing account
+// with its email pre-populated as OAuth login_hint.
+type ReconnectController interface {
+	ReconnectAccount(ctx context.Context, accountID string) (string, error)
+}
+
 // AccountSyncSettingsRequest is the JSON request body for PUT /v1/accounts/{id}/sync-settings.
 type AccountSyncSettingsRequest struct {
 	SyncAllMyDrive bool `json:"sync_all_my_drive"`

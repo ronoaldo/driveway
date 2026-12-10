@@ -8,6 +8,7 @@ import {
 } from "../state.js";
 import {
   formatDateTime,
+  reconnectTargetAccount,
   showToast,
   syncTargetAccount,
   togglePauseTargetAccount,
@@ -238,22 +239,33 @@ export function renderSettingsAccounts(accounts = getAccountsList(state.status))
     const actions = document.createElement("div");
     actions.className = "account-card-actions";
 
-    const syncBtn = document.createElement("button");
-    syncBtn.type = "button";
-    syncBtn.className = "btn btn-secondary btn-sm";
-    syncBtn.textContent = "Sincronizar";
-    syncBtn.addEventListener("click", () =>
-      syncTargetAccount(acc, callbacks.onRefreshStatus)
-    );
+    if (acc.state === "unauthenticated") {
+      const reconnectBtn = document.createElement("button");
+      reconnectBtn.type = "button";
+      reconnectBtn.className = "btn btn-primary btn-sm";
+      reconnectBtn.textContent = "Reconectar";
+      reconnectBtn.addEventListener("click", () => reconnectTargetAccount(acc));
+      actions.append(reconnectBtn);
+    } else {
+      const syncBtn = document.createElement("button");
+      syncBtn.type = "button";
+      syncBtn.className = "btn btn-secondary btn-sm";
+      syncBtn.textContent = "Sincronizar";
+      syncBtn.addEventListener("click", () =>
+        syncTargetAccount(acc, callbacks.onRefreshStatus)
+      );
 
-    const isPaused = acc.state === "paused";
-    const pauseBtn = document.createElement("button");
-    pauseBtn.type = "button";
-    pauseBtn.className = "btn btn-secondary btn-sm";
-    pauseBtn.textContent = isPaused ? "Retomar" : "Pausar";
-    pauseBtn.addEventListener("click", () =>
-      togglePauseTargetAccount(acc, isPaused, callbacks.onRefreshStatus)
-    );
+      const isPaused = acc.state === "paused";
+      const pauseBtn = document.createElement("button");
+      pauseBtn.type = "button";
+      pauseBtn.className = "btn btn-secondary btn-sm";
+      pauseBtn.textContent = isPaused ? "Retomar" : "Pausar";
+      pauseBtn.addEventListener("click", () =>
+        togglePauseTargetAccount(acc, isPaused, callbacks.onRefreshStatus)
+      );
+
+      actions.append(syncBtn, pauseBtn);
+    }
 
     const removeBtn = document.createElement("button");
     removeBtn.type = "button";
@@ -261,7 +273,7 @@ export function renderSettingsAccounts(accounts = getAccountsList(state.status))
     removeBtn.textContent = "Remover";
     removeBtn.addEventListener("click", () => removeAccount(acc));
 
-    actions.append(syncBtn, pauseBtn, removeBtn);
+    actions.append(removeBtn);
     card.append(info, actions);
     el.accountsList.appendChild(card);
   }

@@ -744,4 +744,42 @@ func TestValidateHTTPURLAndRedactionAndExchangeErrors(t *testing.T) {
 			t.Errorf("expected invalid JSON error for HTTP 200, got %v", err)
 		}
 	})
+
+	t.Run("invalid_grant returns ErrTokenExpired and IsReauthRequired", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"Token has been expired or revoked."}`))
+		}))
+		defer srv.Close()
+
+		mgr := NewManager(&Credentials{ClientID: "cid", AuthURI: defaultAuthURI, TokenURI: srv.URL}, "", srv.Client())
+		_, err := mgr.exchangeTokenForm(context.Background(), srv.URL, url.Values{"grant_type": {"refresh_token"}})
+		if !errors.Is(err, ErrTokenExpired) {
+			t.Fatalf("expected ErrTokenExpired, got %v", err)
+		}
+		if !IsReauthRequired(err) {
+			t.Fatalf("expected IsReauthRequired(err) == true, got false")
+		}
+	})
+
+	t.Run("StartAuthFlowWithHint includes login_hint", func(t *testing.T) {
+		mgr := NewManager(&Credentials{ClientID: "cid", AuthURI: defaultAuthURI, TokenURI: defaultTokenURI}, "", nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		authURL, waitFn, err := mgr.StartAuthFlowWithHint(ctx, "user@ronoaldo.com")
+		if err != nil {
+			t.Fatalf("StartAuthFlowWithHint failed: %v", err)
+		}
+		parsed, err := url.Parse(authURL)
+		if err != nil {
+			t.Fatalf("parse authURL: %v", err)
+		}
+		if got := parsed.Query().Get("login_hint"); got != "user@ronoaldo.com" {
+			t.Fatalf("login_hint = %q, want %q", got, "user@ronoaldo.com")
+		}
+		cancel()
+		_, _ = waitFn(ctx)
+	})
 }

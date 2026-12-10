@@ -883,3 +883,38 @@ func TestTrayWarningIconTintingAndTooltip(t *testing.T) {
 		t.Fatalf("unexpected warning tooltip description: %q", tip.Description)
 	}
 }
+
+func TestMenuReconnectItem(t *testing.T) {
+	var reconnected bool
+	menu := NewMenu(nil, MenuCallbacks{
+		OnReconnect: func() { reconnected = true },
+	})
+
+	if !menu.SetReconnectLabel("Reconectar user@ronoaldo.com") {
+		t.Fatal("expected SetReconnectLabel to report change")
+	}
+	_, layout, dbusErr := menu.GetLayout(MenuIDRoot, 1, nil)
+	if dbusErr != nil {
+		t.Fatalf("GetLayout failed: %v", dbusErr)
+	}
+	found := false
+	for _, v := range layout.Children {
+		child, ok := v.Value().(MenuLayout)
+		if ok && child.ID == MenuIDReconnect {
+			found = true
+			if got := child.Props["label"].Value().(string); got != "Reconectar user@ronoaldo.com" {
+				t.Fatalf("reconnect label = %q, want %q", got, "Reconectar user@ronoaldo.com")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("expected MenuIDReconnect in menu layout")
+	}
+
+	if err := menu.Event(MenuIDReconnect, "clicked", dbus.MakeVariant(""), 0); err != nil {
+		t.Fatalf("Event failed: %v", err)
+	}
+	if !reconnected {
+		t.Fatal("expected OnReconnect callback to be invoked")
+	}
+}

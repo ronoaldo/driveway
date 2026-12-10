@@ -162,6 +162,7 @@ func (r *Runner) Run(ctx context.Context) error {
 
 	menu := NewMenu(conn, MenuCallbacks{
 		OnOpenUI:      func() { spawn(r.handleOpenUI) },
+		OnReconnect:   func() { spawn(r.handleReconnect) },
 		OnSyncNow:     func() { spawn(r.handleSyncNow) },
 		OnTogglePause: func() { spawn(r.handleTogglePause) },
 		OnOpenFolder:  func() { spawn(r.handleOpenFolder) },
@@ -307,6 +308,7 @@ func (r *Runner) handleStatusEvent(ctx context.Context, snap model.StatusSnapsho
 	}
 	if menu != nil {
 		menu.SetState(snap.State)
+		menu.SetReconnectLabel(reconnectMenuLabel(snap))
 	}
 
 	if snap.UpdateAvailable {
@@ -376,6 +378,7 @@ func (r *Runner) applyDisconnected(reason string) {
 	}
 	if menu != nil {
 		menu.SetState(snap.State)
+		menu.SetReconnectLabel(reconnectMenuLabel(snap))
 	}
 }
 
@@ -388,6 +391,60 @@ func (r *Runner) handleOpenUI(ctx context.Context) {
 	if err := r.opts.OpenURL(snap.WebUIURL); err != nil {
 		log.Printf("tray: failed to open web UI (%s): %v", redactURLQuery(snap.WebUIURL), err)
 	}
+}
+
+func (r *Runner) handleReconnect(ctx context.Context) {
+	r.mu.RLock()
+	client := r.client
+	snap := r.lastStatus
+	r.mu.RUnlock()
+	if client == nil {
+		return
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, ipcActionTimeout)
+	defer cancel()
+
+	var (
+		authURL string
+		err     error
+	)
+	if accID, _ := findUnauthenticatedAccount(snap); accID != "" {
+		authURL, err = client.ReconnectAccount(reqCtx, accID)
+	} else {
+		authURL, err = client.StartAuth(reqCtx)
+	}
+	if err != nil {
+		log.Printf("tray: reconnect failed: %v", err)
+		return
+	}
+	if authURL != "" {
+		if err := r.opts.OpenURL(authURL); err != nil {
+			log.Printf("tray: failed to open reconnect URL: %v", err)
+		}
+	}
+}
+
+func findUnauthenticatedAccount(snap model.StatusSnapshot) (id, email string) {
+	for _, acc := range snap.Accounts {
+		if acc.State == model.StateUnauth {
+			return acc.ID, acc.Email
+		}
+	}
+	return "", ""
+}
+
+func reconnectMenuLabel(snap model.StatusSnapshot) string {
+	if id, email := findUnauthenticatedAccount(snap); id != "" {
+		if email != "" {
+			return "Reconectar " + email
+		}
+		return labelReconnect
+	}
+	if snap.State == model.StateUnauth && len(snap.Accounts) > 0 {
+		return labelReconnect
+	}
+	return ""
 }
 
 func (r *Runner) handleSyncNow(ctx context.Context) {

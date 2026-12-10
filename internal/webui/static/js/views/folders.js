@@ -6,7 +6,7 @@ import {
   getAccountSyncSettings,
   state,
 } from "../state.js";
-import { showToast } from "../ui.js";
+import { reconnectTargetAccount, showToast } from "../ui.js";
 
 let callbacks = {
   onConfigUpdated: () => {},
@@ -298,6 +298,46 @@ function renderTreeMessage(container, text) {
   msg.className = "muted";
   msg.textContent = text;
   container.appendChild(msg);
+}
+
+function isAuthError(err) {
+  if (!err) {
+    return false;
+  }
+  if (err.status === 401) {
+    return true;
+  }
+  const msg = String(err.message || "").toLowerCase();
+  return (
+    msg.includes("invalid_grant") ||
+    msg.includes("token expired") ||
+    msg.includes("not authenticated") ||
+    msg.includes("não autenticada") ||
+    msg.includes("sessão expirada")
+  );
+}
+
+function renderTreeReconnectPrompt(container, account) {
+  if (!container) {
+    return;
+  }
+  container.replaceChildren();
+  const box = document.createElement("div");
+  box.className = "empty-state";
+
+  const title = document.createElement("p");
+  title.className = "muted";
+  const label = (account && (account.email || account.id)) || "esta conta";
+  title.textContent = `A sessão de ${label} expirou ou foi revogada. Reconecte a conta para gerenciar as pastas.`;
+
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn btn-primary btn-sm";
+  btn.textContent = "Reconectar";
+  btn.addEventListener("click", () => reconnectTargetAccount(account));
+
+  box.append(title, btn);
+  container.appendChild(box);
 }
 
 function buildSelectedFolderEntry(folder, isSharedSection, currentPath, recursive) {
@@ -728,6 +768,12 @@ export async function loadFoldersView() {
   el.myDriveTree?.classList.remove("is-disabled");
   updateDirtyBar();
 
+  if (targetAccount.state === "unauthenticated") {
+    renderTreeReconnectPrompt(el.myDriveTree, targetAccount);
+    renderTreeReconnectPrompt(el.sharedTree, targetAccount);
+    return;
+  }
+
   renderTreeMessage(el.myDriveTree, "Carregando pastas do Meu Drive…");
   renderTreeMessage(el.sharedTree, "Carregando pastas compartilhadas…");
 
@@ -796,6 +842,15 @@ export async function loadFoldersView() {
     applyFolderSearch();
   } catch (err) {
     if (state.foldersAccountId !== targetAccountId) {
+      return;
+    }
+    if (isAuthError(err)) {
+      renderTreeReconnectPrompt(el.myDriveTree, targetAccount);
+      renderTreeReconnectPrompt(el.sharedTree, targetAccount);
+      showToast(
+        "Sessão expirada ou revogada — reconecte sua conta para listar as pastas.",
+        "error"
+      );
       return;
     }
     const msg = `Erro ao carregar pastas remotas: ${err.message}`;

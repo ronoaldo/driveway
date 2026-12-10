@@ -25,8 +25,10 @@ const (
 	MenuIDSeparator  int32 = 5
 	MenuIDQuit       int32 = 6
 	MenuIDRestart    int32 = 7
+	MenuIDReconnect  int32 = 8
 
 	labelOpenUI     = "Abrir driveway (Painel)"
+	labelReconnect  = "Reconectar conta"
 	labelSyncNow    = "Sincronizar Agora"
 	labelPauseSync  = "Pausar Sincronização"
 	labelResumeSync = "Retomar Sincronização"
@@ -51,6 +53,7 @@ type MenuItemProps struct {
 // MenuCallbacks holds the callbacks invoked when menu items are clicked.
 type MenuCallbacks struct {
 	OnOpenUI      func()
+	OnReconnect   func()
 	OnSyncNow     func()
 	OnTogglePause func()
 	OnOpenFolder  func()
@@ -65,6 +68,7 @@ type Menu struct {
 	cb              MenuCallbacks
 	paused          bool
 	updateAvailable bool
+	reconnectLabel  string
 	revision        uint32
 }
 
@@ -156,6 +160,26 @@ func (m *Menu) UpdateAvailable() bool {
 	return m.updateAvailable
 }
 
+// SetReconnectLabel toggles visibility of the "Reconnect account" menu item.
+// Passing an empty string hides the item.
+func (m *Menu) SetReconnectLabel(label string) bool {
+	m.mu.Lock()
+	if m.reconnectLabel == label {
+		m.mu.Unlock()
+		return false
+	}
+	m.reconnectLabel = label
+	m.revision++
+	rev := m.revision
+	conn := m.conn
+	m.mu.Unlock()
+
+	if conn != nil {
+		_ = conn.Emit(MenuPath, MenuInterface+".LayoutUpdated", rev, MenuIDRoot)
+	}
+	return true
+}
+
 // IsPaused reports whether the menu currently displays the paused state.
 func (m *Menu) IsPaused() bool {
 	m.mu.RLock()
@@ -175,17 +199,18 @@ func (m *Menu) GetLayout(parentID int32, recursionDepth int32, propertyNames []s
 	m.mu.RLock()
 	paused := m.paused
 	updateAvail := m.updateAvailable
+	reconnectLabel := m.reconnectLabel
 	rev := m.revision
 	m.mu.RUnlock()
 
 	if parentID == MenuIDRoot {
-		rootProps := filterProps(itemProps(MenuIDRoot, paused), propertyNames)
+		rootProps := filterProps(itemProps(MenuIDRoot, paused, reconnectLabel), propertyNames)
 		children := make([]dbus.Variant, 0)
 		if recursionDepth != 0 {
-			for _, id := range menuChildIDs(updateAvail) {
+			for _, id := range menuChildIDs(updateAvail, reconnectLabel != "") {
 				child := MenuLayout{
 					ID:       id,
-					Props:    filterProps(itemProps(id, paused), propertyNames),
+					Props:    filterProps(itemProps(id, paused, reconnectLabel), propertyNames),
 					Children: []dbus.Variant{},
 				}
 				children = append(children, dbus.MakeVariant(child))
@@ -198,7 +223,7 @@ func (m *Menu) GetLayout(parentID int32, recursionDepth int32, propertyNames []s
 		}, nil
 	}
 
-	props := itemProps(parentID, paused)
+	props := itemProps(parentID, paused, reconnectLabel)
 	if props == nil {
 		return rev, MenuLayout{}, dbus.MakeFailedError(fmt.Errorf("unknown menu item id %d", parentID))
 	}
@@ -221,9 +246,10 @@ func (m *Menu) GetGroupProperties(ids []int32, propertyNames []string) ([]MenuIt
 	m.mu.RLock()
 	paused := m.paused
 	updateAvail := m.updateAvailable
+	reconnectLabel := m.reconnectLabel
 	m.mu.RUnlock()
 
-	allIDs := allMenuIDs(updateAvail)
+	allIDs := allMenuIDs(updateAvail, reconnectLabel != "")
 	targetIDs := ids
 	if len(targetIDs) == 0 {
 		targetIDs = allIDs
@@ -235,7 +261,7 @@ func (m *Menu) GetGroupProperties(ids []int32, propertyNames []string) ([]MenuIt
 	}
 	out := make([]MenuItemProps, 0, capHint)
 	for _, id := range targetIDs {
-		props := itemProps(id, paused)
+		props := itemProps(id, paused, reconnectLabel)
 		if props == nil {
 			continue
 		}
@@ -251,9 +277,10 @@ func (m *Menu) GetGroupProperties(ids []int32, propertyNames []string) ([]MenuIt
 func (m *Menu) GetProperty(id int32, name string) (dbus.Variant, *dbus.Error) {
 	m.mu.RLock()
 	paused := m.paused
+	reconnectLabel := m.reconnectLabel
 	m.mu.RUnlock()
 
-	props := itemProps(id, paused)
+	props := itemProps(id, paused, reconnectLabel)
 	if props == nil {
 		return dbus.Variant{}, dbus.MakeFailedError(fmt.Errorf("unknown menu item id %d", id))
 	}
@@ -278,6 +305,8 @@ func (m *Menu) Event(id int32, eventID string, data dbus.Variant, timestamp uint
 	switch id {
 	case MenuIDOpenUI:
 		fn = cb.OnOpenUI
+	case MenuIDReconnect:
+		fn = cb.OnReconnect
 	case MenuIDSyncNow:
 		fn = cb.OnSyncNow
 	case MenuIDToggle:
@@ -350,10 +379,13 @@ func (m *Menu) introspectNode(spec prop.Map) *introspect.Node {
 	}
 }
 
-func menuChildIDs(updateAvailable bool) []int32 {
-	ids := make([]int32, 0, 7)
+func menuChildIDs(updateAvailable, showReconnect bool) []int32 {
+	ids := make([]int32, 0, 8)
 	if updateAvailable {
 		ids = append(ids, MenuIDRestart)
+	}
+	if showReconnect {
+		ids = append(ids, MenuIDReconnect)
 	}
 	return append(ids,
 		MenuIDOpenUI,
@@ -365,11 +397,11 @@ func menuChildIDs(updateAvailable bool) []int32 {
 	)
 }
 
-func allMenuIDs(updateAvailable bool) []int32 {
-	return append([]int32{MenuIDRoot}, menuChildIDs(updateAvailable)...)
+func allMenuIDs(updateAvailable, showReconnect bool) []int32 {
+	return append([]int32{MenuIDRoot}, menuChildIDs(updateAvailable, showReconnect)...)
 }
 
-func itemProps(id int32, paused bool) map[string]dbus.Variant {
+func itemProps(id int32, paused bool, reconnectLabel string) map[string]dbus.Variant {
 	switch id {
 	case MenuIDRoot:
 		return map[string]dbus.Variant{
@@ -377,6 +409,12 @@ func itemProps(id int32, paused bool) map[string]dbus.Variant {
 		}
 	case MenuIDRestart:
 		return standardItemProps(labelRestartApp)
+	case MenuIDReconnect:
+		label := reconnectLabel
+		if label == "" {
+			label = labelReconnect
+		}
+		return standardItemProps(label)
 	case MenuIDOpenUI:
 		return standardItemProps(labelOpenUI)
 	case MenuIDSyncNow:

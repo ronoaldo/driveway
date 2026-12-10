@@ -45,9 +45,16 @@ var (
 	ErrNoCredentials = errors.New("auth: credentials not configured")
 	// ErrNoToken is returned when no OAuth token is available or no refresh token exists.
 	ErrNoToken = errors.New("auth: not authenticated")
+	// ErrTokenExpired is returned when the OAuth provider rejects a refresh token (invalid_grant).
+	ErrTokenExpired = errors.New("auth: token expired or revoked")
 	// ErrInvalidState is returned when the OAuth callback state parameter does not match.
 	ErrInvalidState = errors.New("auth: invalid oauth state")
 )
+
+// IsReauthRequired reports whether err indicates that the user must sign in again.
+func IsReauthRequired(err error) bool {
+	return errors.Is(err, ErrTokenExpired) || errors.Is(err, ErrNoToken)
+}
 
 // Credentials holds Google Cloud OAuth 2.0 client credentials.
 type Credentials struct {
@@ -381,6 +388,12 @@ type callbackResult struct {
 // StartAuthFlow launches a local OAuth 2.0 PKCE callback listener (defaulting to 127.0.0.1:0)
 // and returns the authorization URL along with a wait function that completes the code exchange.
 func (m *Manager) StartAuthFlow(ctx context.Context) (string, func(context.Context) (*Token, error), error) {
+	return m.StartAuthFlowWithHint(ctx, "")
+}
+
+// StartAuthFlowWithHint launches a local OAuth 2.0 PKCE callback listener and optionally
+// pre-populates the provider's login_hint query parameter (e.g. when reconnecting an account).
+func (m *Manager) StartAuthFlowWithHint(ctx context.Context, loginHint string) (string, func(context.Context) (*Token, error), error) {
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
 	}
@@ -428,7 +441,7 @@ func (m *Manager) StartAuthFlow(ctx context.Context) (string, func(context.Conte
 	}
 	redirectURI := fmt.Sprintf("http://%s/callback", net.JoinHostPort(redirectHost, strconv.Itoa(tcpAddr.Port)))
 
-	authURL, err := buildAuthURL(creds, redirectURI, state, challenge)
+	authURL, err := buildAuthURL(creds, redirectURI, state, challenge, loginHint)
 	if err != nil {
 		_ = ln.Close()
 		return "", nil, err
@@ -583,6 +596,12 @@ func (m *Manager) exchangeTokenForm(ctx context.Context, tokenURI string, form u
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if unmarshalErr == nil && tr.Error != "" {
+			if tr.Error == "invalid_grant" {
+				if tr.ErrorDescription != "" {
+					return nil, fmt.Errorf("%w: token endpoint HTTP %d: %s (%s)", ErrTokenExpired, resp.StatusCode, tr.Error, tr.ErrorDescription)
+				}
+				return nil, fmt.Errorf("%w: token endpoint HTTP %d: %s", ErrTokenExpired, resp.StatusCode, tr.Error)
+			}
 			if tr.ErrorDescription != "" {
 				return nil, fmt.Errorf("token endpoint HTTP %d: %s (%s)", resp.StatusCode, tr.Error, tr.ErrorDescription)
 			}
@@ -620,7 +639,7 @@ func (m *Manager) exchangeTokenForm(ctx context.Context, tokenURI string, form u
 	}, nil
 }
 
-func buildAuthURL(creds Credentials, redirectURI, state, challenge string) (string, error) {
+func buildAuthURL(creds Credentials, redirectURI, state, challenge, loginHint string) (string, error) {
 	u, err := url.Parse(creds.AuthURI)
 	if err != nil {
 		return "", fmt.Errorf("auth: parse auth_uri: %w", err)
@@ -632,6 +651,9 @@ func buildAuthURL(creds Credentials, redirectURI, state, challenge string) (stri
 	q.Set("scope", ScopeDrive+" "+ScopeUserEmail)
 	q.Set("access_type", "offline")
 	q.Set("prompt", "consent")
+	if hint := strings.TrimSpace(loginHint); hint != "" {
+		q.Set("login_hint", hint)
+	}
 	q.Set("state", state)
 	q.Set("code_challenge", challenge)
 	q.Set("code_challenge_method", "S256")
