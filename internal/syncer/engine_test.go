@@ -1911,3 +1911,118 @@ func TestEngine_RestartUsesIncrementalWhenTokenAndScopeExist(t *testing.T) {
 		t.Fatalf("expected second full scan to report progress against retained last_bulk_item_count")
 	}
 }
+
+func TestEngineFormatSwitchCollisionWithBinaryHomonym(t *testing.T) {
+	srv := fakedrive.NewServer()
+	defer srv.Close()
+	srv.SetAccountEmail("user@example.com")
+
+	// Folder contains BOTH a Google Sheet ("Sales Force") and a binary Excel file ("Sales Force.xlsx").
+	// Under ODF, they map to "Sales Force.ods" and "Sales Force.xlsx" with no collision.
+	// Switching to OOXML makes the Google Sheet map to "Sales Force.xlsx", colliding with the binary file
+	// which gets disambiguated to "Sales Force (<id>).xlsx".
+	sheet := srv.AddWorkspaceFile("Sales Force", "root", drive.SheetMime, map[string][]byte{
+		"application/vnd.oasis.opendocument.spreadsheet":                    []byte("sheet-ods-bytes"),
+		"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": []byte("sheet-xlsx-bytes"),
+	})
+	binXlsx := srv.AddFile("Sales Force.xlsx", "root",
+		"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+		[]byte("binary-xlsx-original"))
+
+	client := drive.NewHTTPClient(nil,
+		drive.WithBaseURL(srv.URL()+"/drive/v3"),
+		drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+		drive.WithRetryBaseDelay(time.Millisecond),
+	)
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	localRoot := t.TempDir()
+
+	cfg := model.Config{
+		LocalRoot:           localRoot,
+		SyncAllMyDrive:      true,
+		WorkspaceMode:       model.WorkspaceBidirectional,
+		ExportFormat:        model.FormatODF,
+		PollIntervalSec:     60,
+		FullScanIntervalMin: 360,
+	}
+
+	eng := syncer.NewEngine(syncer.Options{
+		Config:        cfg,
+		Drive:         client,
+		Store:         st,
+		TrashDataHome: t.TempDir(),
+		Debounce:      50 * time.Millisecond,
+	})
+	eng.SetDriveClient(client, "user@example.com")
+
+	if err := eng.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("initial ODF SyncOnce: %v", err)
+	}
+
+	driveDir := filepath.Join(localRoot, "user@example.com", "Drive")
+	odsPath := filepath.Join(driveDir, "Sales Force.ods")
+	xlsxPath := filepath.Join(driveDir, "Sales Force.xlsx")
+
+	if b, err := os.ReadFile(odsPath); err != nil || string(b) != "sheet-ods-bytes" {
+		t.Fatalf("initial Sales Force.ods = %q, err=%v", string(b), err)
+	}
+	if b, err := os.ReadFile(xlsxPath); err != nil || string(b) != "binary-xlsx-original" {
+		t.Fatalf("initial Sales Force.xlsx = %q, err=%v", string(b), err)
+	}
+
+	// Switch to OOXML and sync twice (second cycle catches any accidental local deletion / re-upload).
+	cfg.ExportFormat = model.FormatOOXML
+	eng.UpdateConfig(cfg)
+	if err := eng.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("OOXML SyncOnce #1: %v", err)
+	}
+	if err := eng.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("OOXML SyncOnce #2: %v", err)
+	}
+
+	// Old .ods must be removed.
+	if _, err := os.Stat(odsPath); !os.IsNotExist(err) {
+		t.Fatalf("expected old Sales Force.ods removed, stat err=%v", err)
+	}
+
+	// Both files must exist on disk with their own distinct, uncorrupted contents.
+	sheetNode, err := st.GetNodeByDriveID(context.Background(), sheet.ID)
+	if err != nil || sheetNode == nil {
+		t.Fatalf("GetNodeByDriveID(sheet): node=%v err=%v", sheetNode, err)
+	}
+	binNode, err := st.GetNodeByDriveID(context.Background(), binXlsx.ID)
+	if err != nil || binNode == nil {
+		t.Fatalf("GetNodeByDriveID(binXlsx): node=%v err=%v", binNode, err)
+	}
+	if sheetNode.LocalRelPath == binNode.LocalRelPath {
+		t.Fatalf("expected distinct local paths after disambiguation, both got %q", sheetNode.LocalRelPath)
+	}
+
+	sheetAbs := filepath.Join(localRoot, filepath.FromSlash(sheetNode.LocalRelPath))
+	binAbs := filepath.Join(localRoot, filepath.FromSlash(binNode.LocalRelPath))
+
+	if b, err := os.ReadFile(sheetAbs); err != nil || string(b) != "sheet-xlsx-bytes" {
+		t.Fatalf("sheet file (%s) = %q, err=%v; want sheet-xlsx-bytes", sheetNode.LocalRelPath, string(b), err)
+	}
+	if b, err := os.ReadFile(binAbs); err != nil || string(b) != "binary-xlsx-original" {
+		t.Fatalf("binary file (%s) = %q, err=%v; want binary-xlsx-original", binNode.LocalRelPath, string(b), err)
+	}
+
+	// Neither file may have been patched/uploaded or trashed on Drive.
+	if pc := srv.PatchCount(sheet.ID); pc != 0 {
+		t.Fatalf("expected 0 patches on Google Sheet, got %d", pc)
+	}
+	if pc := srv.PatchCount(binXlsx.ID); pc != 0 {
+		t.Fatalf("expected 0 patches on binary xlsx, got %d", pc)
+	}
+	if rf, err := client.GetFile(context.Background(), sheet.ID); err != nil || rf.Trashed {
+		t.Fatalf("Google Sheet must not be trashed: rf=%+v err=%v", rf, err)
+	}
+	if rf, err := client.GetFile(context.Background(), binXlsx.ID); err != nil || rf.Trashed {
+		t.Fatalf("binary xlsx must not be trashed: rf=%+v err=%v", rf, err)
+	}
+}

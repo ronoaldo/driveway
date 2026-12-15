@@ -2837,6 +2837,7 @@ func (r *reconciler) reconcileFiles() error {
 	sort.Slice(baseFiles, func(i, j int) bool {
 		return baseFiles[i].LocalRelPath < baseFiles[j].LocalRelPath
 	})
+	baseFiles = r.orderBaseFilesForReconcile(baseFiles)
 
 	for _, b := range baseFiles {
 		if err := r.ctx.Err(); err != nil {
@@ -3560,6 +3561,73 @@ func (r *reconciler) applyLocalRenameForRemote(b *model.SyncNode, loc *localItem
 	}
 	r.recordActivity("move", rem.RelPath, fmt.Sprintf("Movido/renomeado localmente (de %q)", b.LocalRelPath))
 	return nil
+}
+
+// orderBaseFilesForReconcile topologically orders baseline files so that any file B
+// vacating its LocalRelPath (via remote rename, disambiguation, or format switch) is
+// processed before any file A whose target rem.RelPath is B.LocalRelPath.
+// This prevents A's export/download from overwriting B on disk before B is moved away.
+func (r *reconciler) orderBaseFilesForReconcile(baseFiles []*model.SyncNode) []*model.SyncNode {
+	if len(baseFiles) <= 1 {
+		return baseFiles
+	}
+
+	idxByLocalPath := make(map[string]int, len(baseFiles))
+	for i, b := range baseFiles {
+		idxByLocalPath[b.LocalRelPath] = i
+	}
+
+	// dependents[bIdx] holds indices aIdx that must run AFTER bIdx.
+	dependents := make([][]int, len(baseFiles))
+	inDegree := make([]int, len(baseFiles))
+	hasEdges := false
+
+	for aIdx, a := range baseFiles {
+		rem := r.remote.filesByID[a.DriveID]
+		if rem == nil || rem.File.Trashed || rem.RelPath == a.LocalRelPath {
+			continue
+		}
+		if bIdx, ok := idxByLocalPath[rem.RelPath]; ok && bIdx != aIdx {
+			dependents[bIdx] = append(dependents[bIdx], aIdx)
+			inDegree[aIdx]++
+			hasEdges = true
+		}
+	}
+
+	if !hasEdges {
+		return baseFiles
+	}
+
+	// Kahn's algorithm preserving alphabetical order among ready nodes.
+	ordered := make([]*model.SyncNode, 0, len(baseFiles))
+	ready := make([]int, 0, len(baseFiles))
+	for i, deg := range inDegree {
+		if deg == 0 {
+			ready = append(ready, i)
+		}
+	}
+
+	for head := 0; head < len(ready); head++ {
+		idx := ready[head]
+		ordered = append(ordered, baseFiles[idx])
+		for _, depIdx := range dependents[idx] {
+			inDegree[depIdx]--
+			if inDegree[depIdx] == 0 {
+				ready = append(ready, depIdx)
+			}
+		}
+	}
+
+	// Append any remaining nodes involved in a pure cycle (e.g. A <-> B swap) in deterministic order.
+	if len(ordered) < len(baseFiles) {
+		for i, deg := range inDegree {
+			if deg > 0 {
+				ordered = append(ordered, baseFiles[i])
+			}
+		}
+	}
+
+	return ordered
 }
 
 func (r *reconciler) updateRegularRemote(b *model.SyncNode, loc *localItem, localMD5 string) error {
