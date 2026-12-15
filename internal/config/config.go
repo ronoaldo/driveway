@@ -265,8 +265,10 @@ func EnsurePrivateDir(dir string) error {
 			return fmt.Errorf("config: private directory %q owned by uid %d, expected %d", dir, st.Uid, os.Getuid())
 		}
 	}
-	if info.Mode().Perm() != 0o700 {
-		return fmt.Errorf("config: private directory %q has mode %#o, expected 0700", dir, info.Mode().Perm())
+	if info.Mode().Perm() != 0o700 || info.Mode()&os.ModeSticky != 0 {
+		if chmodErr := os.Chmod(dir, 0o700); chmodErr != nil {
+			return fmt.Errorf("config: restrict private directory %q mode to 0700: %w", dir, chmodErr)
+		}
 	}
 	return nil
 }

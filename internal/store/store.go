@@ -68,6 +68,9 @@ func Open(dbPath string) (*Store, error) {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return nil, fmt.Errorf("store: create database directory: %w", err)
 			}
+			if info, err := os.Stat(dir); err == nil && info.Mode().Perm() != 0o700 {
+				_ = os.Chmod(dir, 0o700)
+			}
 		}
 		if fsPath != "" {
 			f, err := os.OpenFile(fsPath, os.O_CREATE|os.O_RDWR, 0o600)
@@ -321,15 +324,15 @@ func (s *Store) ReplaceSelectedFolders(ctx context.Context, folders []model.Sele
 		if err != nil {
 			return fmt.Errorf("store: prepare insert selected folder: %w", err)
 		}
-		defer stmt.Close()
-
 		for _, f := range folders {
 			if _, err := stmt.ExecContext(ctx,
 				f.DriveID, f.Name, f.ParentID, boolToInt(f.IsShared), f.ShortcutID, f.LocalSubdir, boolToInt(f.Recursive),
 			); err != nil {
+				stmt.Close()
 				return fmt.Errorf("store: insert selected folder %q: %w", f.DriveID, err)
 			}
 		}
+		stmt.Close()
 	}
 
 	if err := tx.Commit(); err != nil {

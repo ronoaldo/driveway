@@ -82,8 +82,8 @@ function hasPendingSettingsChanges() {
     return true;
   }
 
-  const savedMode = cfg.workspace_mode || "bidirectional";
-  if ((el.prefWorkspaceMode?.value || "bidirectional") !== savedMode) {
+  const savedMode = cfg.workspace_mode || "download_only";
+  if ((el.prefWorkspaceMode?.value || "download_only") !== savedMode) {
     return true;
   }
 
@@ -92,12 +92,12 @@ function hasPendingSettingsChanges() {
     return true;
   }
 
-  const savedPoll = String(cfg.poll_interval_sec || 60);
+  const savedPoll = String(cfg.poll_interval_sec || 30);
   if ((el.prefPollInterval?.value || "").trim() !== savedPoll) {
     return true;
   }
 
-  const savedScan = String(cfg.full_scan_interval_min || 30);
+  const savedScan = String(cfg.full_scan_interval_min || 360);
   if ((el.prefFullScan?.value || "").trim() !== savedScan) {
     return true;
   }
@@ -314,16 +314,16 @@ export function renderSettingsConfig(cfg = state.config) {
     el.localRootInput.value = cfg.local_root || "";
   }
   if (el.prefWorkspaceMode) {
-    el.prefWorkspaceMode.value = cfg.workspace_mode || "bidirectional";
+    el.prefWorkspaceMode.value = cfg.workspace_mode || "download_only";
   }
   if (el.prefExportFormat) {
     el.prefExportFormat.value = cfg.export_format || "odf";
   }
   if (el.prefPollInterval) {
-    el.prefPollInterval.value = String(cfg.poll_interval_sec || 60);
+    el.prefPollInterval.value = String(cfg.poll_interval_sec || 30);
   }
   if (el.prefFullScan) {
-    el.prefFullScan.value = String(cfg.full_scan_interval_min || 30);
+    el.prefFullScan.value = String(cfg.full_scan_interval_min || 360);
   }
   if (el.prefIgnorePatterns) {
     el.prefIgnorePatterns.value = Array.isArray(cfg.ignore_patterns)
@@ -452,16 +452,16 @@ export function initSettings(opts = {}) {
     }
     const pollSec = Number.parseInt(el.prefPollInterval?.value || "", 10);
     const fullScanMin = Number.parseInt(el.prefFullScan?.value || "", 10);
-    if (!Number.isFinite(pollSec) || pollSec < 10) {
+    if (!Number.isFinite(pollSec) || pollSec < 5) {
       showToast(
-        "O intervalo de verificação deve ser de pelo menos 10 segundos.",
+        "O intervalo de verificação deve ser de pelo menos 5 segundos.",
         "error"
       );
       return;
     }
-    if (!Number.isFinite(fullScanMin) || fullScanMin < 5) {
+    if (!Number.isFinite(fullScanMin) || fullScanMin < 1) {
       showToast(
-        "O intervalo de varredura completa deve ser de pelo menos 5 minutos.",
+        "O intervalo de varredura completa deve ser de pelo menos 1 minuto.",
         "error"
       );
       return;
@@ -475,7 +475,7 @@ export function initSettings(opts = {}) {
       await saveConfigPatch(
         {
           local_root: localRoot,
-          workspace_mode: el.prefWorkspaceMode?.value || "bidirectional",
+          workspace_mode: el.prefWorkspaceMode?.value || "download_only",
           export_format: el.prefExportFormat?.value || "odf",
           poll_interval_sec: pollSec,
           full_scan_interval_min: fullScanMin,

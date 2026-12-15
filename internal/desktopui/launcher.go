@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+
+	"github.com/ronoaldo/driveway/internal/model"
 )
 
 const (
@@ -112,22 +114,13 @@ func IsLocalWebUIURL(rawURL, allowedOrigin string) bool {
 		return false
 	}
 
-	if !isLoopbackHost(u.Hostname()) || !isLoopbackHost(allowed.Hostname()) {
+	if !model.IsLoopbackHost(u.Hostname()) || !model.IsLoopbackHost(allowed.Hostname()) {
 		return false
 	}
 
 	uPort := effectivePort(u)
 	allowedPort := effectivePort(allowed)
 	return uPort != "" && uPort == allowedPort
-}
-
-func isLoopbackHost(host string) bool {
-	switch strings.ToLower(strings.TrimSpace(host)) {
-	case "127.0.0.1", "localhost", "::1":
-		return true
-	default:
-		return false
-	}
 }
 
 func isAllowedExternalURI(rawURI string) bool {

@@ -255,7 +255,7 @@ func (c *HTTPClient) uploadResumable(
 				}
 				advance := int(nextOffset - offset)
 				if advance > len(chunk) {
-					advance = len(chunk)
+					return nil, fmt.Errorf("drive: server claimed to ack more bytes (%d) than were sent (%d)", nextOffset, offset+int64(len(chunk)))
 				}
 				sentInChunk = advance
 			} else {

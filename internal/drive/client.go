@@ -254,6 +254,23 @@ func newDefaultHTTPClient() *http.Client {
 			ResponseHeaderTimeout: 60 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
 		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			first := via[0]
+			last := via[len(via)-1]
+			if first.URL.Scheme == "https" && req.URL.Scheme != "https" {
+				return errors.New("protocol downgrade strictly forbidden")
+			}
+			if req.URL.Host != last.URL.Host {
+				req.Header.Del("Authorization")
+			}
+			if !strings.EqualFold(req.URL.Host, first.URL.Host) && !isGoogleAllowedHost(strings.ToLower(req.URL.Hostname())) {
+				return fmt.Errorf("untrusted cross-host redirect to %q", req.URL.Hostname())
+			}
+			return nil
+		},
 	}
 }
 

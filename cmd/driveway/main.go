@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -432,9 +433,10 @@ func (a *cliApp) cmdUI(ctx context.Context, globalSocket string, args []string) 
 		return errors.New("o daemon não informou o endereço da interface web")
 	}
 
-	fmt.Fprintf(a.stdout, "Interface web disponível em: %s\n", snap.WebUIURL)
+	fmt.Fprintf(a.stdout, "Interface web disponível em: %s\n", redactWebUIURL(snap.WebUIURL))
+	handoffURL := exchangeForHandoff(ctx, snap.WebUIURL)
 	if a.openUI != nil {
-		err := a.openUI(ctx, snap.WebUIURL, desktopui.Options{
+		err := a.openUI(ctx, handoffURL, desktopui.Options{
 			Title:        "driveway",
 			ForceBrowser: *browser,
 			FallbackOpen: a.openURL,
@@ -443,7 +445,7 @@ func (a *cliApp) cmdUI(ctx context.Context, globalSocket string, args []string) 
 			fmt.Fprintf(a.stderr, "Aviso: não foi possível abrir a interface automaticamente (%v). Abra o link acima manualmente.\n", err)
 		}
 	} else if a.openURL != nil {
-		if err := a.openURL(snap.WebUIURL); err != nil {
+		if err := a.openURL(handoffURL); err != nil {
 			fmt.Fprintf(a.stderr, "Aviso: não foi possível abrir o navegador automaticamente (%v). Abra o link acima manualmente.\n", err)
 		}
 	}
@@ -1367,7 +1369,7 @@ func newTrayUILauncherWithExec(
 				}
 			}
 		}
-		return fallback(targetURL)
+		return fallback(exchangeForHandoff(context.Background(), targetURL))
 	}
 }
 
@@ -1444,6 +1446,56 @@ func redactWebUIURL(raw string) string {
 		u.Path = ""
 	}
 	return u.String()
+}
+
+func exchangeForHandoff(ctx context.Context, raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return raw
+	}
+	token := u.Query().Get("token")
+	if token == "" {
+		return raw
+	}
+
+	handoffURL := fmt.Sprintf("%s://%s/auth/handoff?token=%s", u.Scheme, u.Host, url.QueryEscape(token))
+	req, err := http.NewRequestWithContext(ctx, "POST", handoffURL, nil)
+	if err != nil {
+		return raw
+	}
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if req.URL == nil || !model.IsLoopbackHost(req.URL.Hostname()) {
+				return errors.New("redirect to non-loopback host rejected")
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return raw
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return raw
+	}
+
+	var res struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&res); err != nil || res.Code == "" {
+		return raw
+	}
+
+	return fmt.Sprintf("%s://%s/auth/exchange?code=%s", u.Scheme, u.Host, url.QueryEscape(res.Code))
 }
 
 // reexecDaemonEnv preserves the active Web UI loopback address and session token

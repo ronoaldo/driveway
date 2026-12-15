@@ -180,13 +180,14 @@ func (e *Engine) UpdateConfig(cfg model.Config) {
 	e.mu.Lock()
 	prev := e.cfg
 	e.cfg = nextCfg
-	e.itemFailures = nil
-	if prev.SyncAllMyDrive != nextCfg.SyncAllMyDrive ||
+	syncConfigChanged := prev.SyncAllMyDrive != nextCfg.SyncAllMyDrive ||
 		prev.SyncRootFiles != nextCfg.SyncRootFiles ||
 		prev.WorkspaceMode != nextCfg.WorkspaceMode ||
 		prev.ExportFormat != nextCfg.ExportFormat ||
 		prev.LocalRoot != nextCfg.LocalRoot ||
-		!slices.Equal(prev.IgnorePatterns, nextCfg.IgnorePatterns) {
+		!slices.Equal(prev.IgnorePatterns, nextCfg.IgnorePatterns)
+	if syncConfigChanged {
+		e.itemFailures = nil
 		e.needsFullScan = true
 		e.scanGen++
 	}

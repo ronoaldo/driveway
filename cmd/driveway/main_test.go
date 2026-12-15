@@ -174,11 +174,11 @@ func TestCLISubcommandsAgainstDaemon(t *testing.T) {
 
 	// ui (already running daemon)
 	code, out, errOut = runCLI(app, "ui", "--socket", sock)
-	if code != 0 || !strings.Contains(out, d.WebUIURL()) {
+	if code != 0 || !strings.Contains(out, "Interface web disponível") {
 		t.Fatalf("ui failed: code=%d out=%q err=%q", code, out, errOut)
 	}
-	if len(openedURLs) != 1 || openedURLs[0] != d.WebUIURL() {
-		t.Fatalf("expected openURL called with %q, got %v", d.WebUIURL(), openedURLs)
+	if len(openedURLs) != 1 || !strings.Contains(openedURLs[0], "/auth/exchange?code=") {
+		t.Fatalf("expected openURL called with exchange URL, got %v", openedURLs)
 	}
 
 	// pause, resume, sync
@@ -590,8 +590,8 @@ func TestCmdUIBrowserFlag(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("ui failed: code=%d err=%q", code, errOut)
 	}
-	if gotURL != d.WebUIURL() {
-		t.Fatalf("gotURL = %q, want %q", gotURL, d.WebUIURL())
+	if !strings.Contains(gotURL, "/auth/exchange?code=") {
+		t.Fatalf("gotURL = %q, want exchange URL", gotURL)
 	}
 	if gotOpts.ForceBrowser {
 		t.Fatal("expected ForceBrowser=false by default")
@@ -602,8 +602,8 @@ func TestCmdUIBrowserFlag(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("ui --browser failed: code=%d err=%q", code, errOut)
 	}
-	if gotURL != d.WebUIURL() {
-		t.Fatalf("gotURL = %q, want %q", gotURL, d.WebUIURL())
+	if !strings.Contains(gotURL, "/auth/exchange?code=") {
+		t.Fatalf("gotURL = %q, want exchange URL", gotURL)
 	}
 	if !gotOpts.ForceBrowser {
 		t.Fatal("expected ForceBrowser=true with --browser")

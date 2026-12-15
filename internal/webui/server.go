@@ -56,16 +56,18 @@ type Server struct {
 	// Defaults to launching xdg-open; tests may override this before handling requests.
 	OpenFolderFn func(dir string) error
 
-	mu         sync.RWMutex
-	baseURL    string
-	authURL    string
-	port       string
-	listener   net.Listener
-	httpServer *http.Server
-	started    bool
-	closed     bool
-	closeCh    chan struct{}
-	serveDone  chan struct{}
+	mu          sync.RWMutex
+	baseURL     string
+	authURL     string
+	handoffCode string
+	handoffExp  time.Time
+	port        string
+	listener    net.Listener
+	httpServer  *http.Server
+	started     bool
+	closed      bool
+	closeCh     chan struct{}
+	serveDone   chan struct{}
 }
 
 // NewServer creates a new Web UI Server backed by ctrl and hub with a random 32-byte hex session token.
@@ -90,7 +92,7 @@ func NewServerWithOptions(ctrl ipc.Controller, hub *ipc.Broadcaster, opts Option
 	var configuredHost string
 	if lh, _, err := net.SplitHostPort(listenAddr); err == nil {
 		cleaned := strings.ToLower(strings.Trim(strings.TrimSpace(lh), "[]"))
-		if cleaned != "" && cleaned != "0.0.0.0" && cleaned != "::" && !isLoopbackHost(cleaned) {
+		if cleaned != "" && cleaned != "0.0.0.0" && cleaned != "::" && !model.IsLoopbackHost(cleaned) {
 			configuredHost = cleaned
 		}
 	}
@@ -257,6 +259,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /auth", s.handleAuth)
+	mux.HandleFunc("POST /auth/handoff", s.handleAuthHandoff)
+	mux.HandleFunc("GET /auth/exchange", s.handleAuthExchange)
 	mux.HandleFunc("GET /{$}", s.handleIndex)
 	mux.HandleFunc("GET /driveway.svg", s.handleLogoSVG)
 	mux.HandleFunc("GET /styles.css", s.handleStaticAsset("static/styles.css", "text/css; charset=utf-8"))
@@ -390,6 +394,54 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	provided := r.URL.Query().Get("token")
 	if !s.validToken(provided) {
+		renderUnauthorizedHTML(w, http.StatusForbidden)
+		return
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    s.token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) handleAuthHandoff(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	provided := r.URL.Query().Get("token")
+	if !s.validToken(provided) {
+		writeJSON(w, http.StatusForbidden, ipc.ErrorResponse{Error: "invalid token"})
+		return
+	}
+
+	code, err := generateSessionToken()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, ipc.ErrorResponse{Error: "internal error"})
+		return
+	}
+
+	s.mu.Lock()
+	s.handoffCode = code
+	s.handoffExp = time.Now().Add(1 * time.Minute)
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]string{"code": code})
+}
+
+func (s *Server) handleAuthExchange(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	provided := r.URL.Query().Get("code")
+
+	s.mu.Lock()
+	valid := provided != "" && provided == s.handoffCode && time.Now().Before(s.handoffExp)
+	if valid {
+		s.handoffCode = "" // single use
+	}
+	s.mu.Unlock()
+
+	if !valid {
 		renderUnauthorizedHTML(w, http.StatusForbidden)
 		return
 	}
@@ -575,7 +627,7 @@ func (s *Server) isAllowedHost(r *http.Request) bool {
 	if expectedPort != "" && reqPort != expectedPort {
 		return false
 	}
-	if isLoopbackHost(reqHost) {
+	if model.IsLoopbackHost(reqHost) {
 		return true
 	}
 	return s.configuredHost != "" && reqHost == s.configuredHost
@@ -600,7 +652,7 @@ func (s *Server) isAllowedOrigin(r *http.Request) bool {
 	}
 
 	host := strings.ToLower(strings.Trim(parsed.Hostname(), "[]"))
-	if !isLoopbackHost(host) && (s.configuredHost == "" || host != s.configuredHost) {
+	if !model.IsLoopbackHost(host) && (s.configuredHost == "" || host != s.configuredHost) {
 		return false
 	}
 
@@ -615,16 +667,6 @@ func (s *Server) isAllowedOrigin(r *http.Request) bool {
 	}
 
 	return parsed.Port() == expectedPort
-}
-
-func isLoopbackHost(host string) bool {
-	if host == "localhost" {
-		return true
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback()
-	}
-	return false
 }
 
 func isMutatingMethod(method string) bool {

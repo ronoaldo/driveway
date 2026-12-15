@@ -401,7 +401,7 @@
               <label for="pref-workspace-mode" class="field-label">Arquivos Google Workspace (Docs, Planilhas, Apresentações)</label>
               <select id="pref-workspace-mode" class="select-input">
                 <option value="bidirectional">Converter e sincronizar bidirecionalmente</option>
-                <option value="download_only">Converter somente download (backup seguro)</option>
+                <option value="download_only" selected>Converter somente download (backup seguro)</option>
                 <option value="shortcut">Não converter — criar atalho .desktop</option>
                 <option value="ignore">Ignorar arquivos Google Workspace</option>
               </select>
@@ -423,12 +423,12 @@
             <div class="form-grid">
               <div class="form-group">
                 <label for="pref-poll-interval" class="field-label">Intervalo de verificação (segundos)</label>
-                <input type="number" id="pref-poll-interval" class="text-input" min="10" max="86400" step="1" required>
+                <input type="number" id="pref-poll-interval" class="text-input" min="5" max="86400" step="1" required>
               </div>
 
               <div class="form-group">
                 <label for="pref-full-scan" class="field-label">Intervalo de varredura completa (minutos)</label>
-                <input type="number" id="pref-full-scan" class="text-input" min="5" max="10080" step="1" required>
+                <input type="number" id="pref-full-scan" class="text-input" min="1" max="10080" step="1" required>
               </div>
             </div>
 

@@ -360,9 +360,12 @@ func TestSingleInstanceSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = os.Chmod(fbDir, 0o755)
-	if _, _, err := acquireSingleInstance(fbSock, nil, nil); err == nil {
-		t.Fatal("expected acquireSingleInstance to reject 0755 fallback directory")
+	cleanup, _, err = acquireSingleInstance(fbSock, nil, nil)
+	if err != nil {
+		t.Fatalf("expected acquireSingleInstance to fix and accept 0755 fallback directory, got error: %v", err)
 	}
+	cleanup()
+	_ = os.Remove(fbSock)
 	_ = os.Chmod(fbDir, 0o700)
 	fbCleanup, fbRunning, err := acquireSingleInstance(fbSock, nil, nil)
 	if err != nil || fbRunning {

@@ -113,10 +113,15 @@ func validateBrowsePath(abs string) error {
 	if isBlockedSystemPath(abs) {
 		return fmt.Errorf("acesso ao diretório não permitido: %w", os.ErrPermission)
 	}
-	if target, err := filepath.EvalSymlinks(abs); err == nil && isBlockedSystemPath(target) {
-		return fmt.Errorf("acesso ao diretório não permitido: %w", os.ErrPermission)
-	}
 	home, _ := os.UserHomeDir()
+	if target, err := filepath.EvalSymlinks(abs); err == nil {
+		if isBlockedSystemPath(target) {
+			return fmt.Errorf("acesso ao diretório não permitido: %w", os.ErrPermission)
+		}
+		if hasHiddenSegmentOutsideHome(target, home) {
+			return fmt.Errorf("diretórios ocultos não são permitidos: %w", os.ErrPermission)
+		}
+	}
 	if hasHiddenSegmentOutsideHome(abs, home) {
 		return fmt.Errorf("diretórios ocultos não são permitidos: %w", os.ErrPermission)
 	}

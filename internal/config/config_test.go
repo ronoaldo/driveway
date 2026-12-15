@@ -618,8 +618,11 @@ func TestEnsurePrivateDir(t *testing.T) {
 		t.Fatalf("Mkdir: %v", err)
 	}
 	_ = os.Chmod(badPerm, 0o755)
-	if err := EnsurePrivateDir(badPerm); err == nil {
-		t.Fatal("expected error for 0755 dir")
+	if err := EnsurePrivateDir(badPerm); err != nil {
+		t.Fatalf("expected EnsurePrivateDir to fix 0755 dir, got err: %v", err)
+	}
+	if info, err := os.Stat(badPerm); err == nil && info.Mode().Perm() != 0o700 {
+		t.Fatalf("expected permissions to be 0700, got %v", info.Mode().Perm())
 	}
 
 	// Rejects regular file.

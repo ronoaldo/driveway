@@ -1214,3 +1214,168 @@ func TestDaemonLocalStorageCalculationAndBroadcast(t *testing.T) {
 		}
 	}
 }
+
+func TestDaemonLegacyMigrationRace(t *testing.T) {
+	seedLegacy := func(t *testing.T) (config.Paths, *fakedrive.Server) {
+		t.Helper()
+		paths := tempPaths(t)
+		cfg := config.DefaultConfig()
+		cfg.LocalRoot = filepath.Join(t.TempDir(), "Drive")
+		if err := config.Save(paths.ConfigFile, cfg); err != nil {
+			t.Fatalf("save config: %v", err)
+		}
+
+		legacyDB, err := store.Open(paths.DBFile)
+		if err != nil {
+			t.Fatalf("open legacy db: %v", err)
+		}
+		if err := legacyDB.SetKV(context.Background(), "account_email", "legacy@exemplo.com"); err != nil {
+			_ = legacyDB.Close()
+			t.Fatalf("set kv: %v", err)
+		}
+		if _, err := legacyDB.AddActivity(context.Background(), model.ActivityEntry{
+			Action: "upload",
+			Path:   "legacy.txt",
+			Detail: "ok",
+		}); err != nil {
+			_ = legacyDB.Close()
+			t.Fatalf("record activity: %v", err)
+		}
+		if err := legacyDB.Close(); err != nil {
+			t.Fatalf("close legacy db: %v", err)
+		}
+
+		rawCreds := []byte(`{"installed":{"client_id":"cid","client_secret":"csec","auth_uri":"http://127.0.0.1/auth","token_uri":"http://127.0.0.1/token"}}`)
+		if _, err := auth.SaveCredentials(paths.CredentialsFile, rawCreds); err != nil {
+			t.Fatalf("save creds: %v", err)
+		}
+		if err := auth.SaveToken(paths.TokenFile, &auth.Token{
+			AccessToken:  "valid-access-token",
+			RefreshToken: "valid-refresh-token",
+			TokenType:    "Bearer",
+			Expiry:       time.Now().Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("save token: %v", err)
+		}
+
+		fake := fakedrive.NewServer()
+		fake.SetAccountEmail("legacy@exemplo.com")
+		fake.SetRequiredBearer("valid-access-token")
+		return paths, fake
+	}
+
+	t.Run("readers", func(t *testing.T) {
+		paths, fake := seedLegacy(t)
+		defer fake.Close()
+
+		d, err := daemon.New(daemon.Options{
+			Paths:                     paths,
+			DriveBaseURL:              fake.URL() + "/drive/v3",
+			DriveUploadURL:            fake.URL() + "/upload/drive/v3",
+			TrashDataHome:             filepath.Join(t.TempDir(), "trash"),
+			Debounce:                  50 * time.Millisecond,
+			DisableAutostartSystemctl: true,
+		})
+		if err != nil {
+			t.Fatalf("daemon.New: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		stopReaders := make(chan struct{})
+		var readerWG sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			readerWG.Add(1)
+			go func() {
+				defer readerWG.Done()
+				for {
+					select {
+					case <-stopReaders:
+						return
+					default:
+						_ = d.Engine()
+						_ = d.Store()
+						_ = d.Status(ctx)
+						_, _ = d.ListAccountActivity(ctx, "", "", "", 10, 0)
+					}
+				}
+			}()
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- d.Start(ctx)
+		}()
+
+		select {
+		case <-d.Ready():
+		case err := <-errCh:
+			close(stopReaders)
+			readerWG.Wait()
+			t.Fatalf("daemon exited before ready: %v", err)
+		case <-time.After(5 * time.Second):
+			close(stopReaders)
+			readerWG.Wait()
+			t.Fatalf("timed out waiting for daemon Ready()")
+		}
+
+		close(stopReaders)
+		readerWG.Wait()
+
+		acctDB := paths.AccountDBFile(config.AccountIDForEmail("legacy@exemplo.com"))
+		if _, err := os.Stat(acctDB); err != nil {
+			t.Fatalf("expected migrated account db at %s: %v", acctDB, err)
+		}
+
+		cancel()
+		waitDaemonStop(t, errCh)
+	})
+
+	t.Run("close", func(t *testing.T) {
+		paths, fake := seedLegacy(t)
+		defer fake.Close()
+
+		d, err := daemon.New(daemon.Options{
+			Paths:                     paths,
+			DriveBaseURL:              fake.URL() + "/drive/v3",
+			DriveUploadURL:            fake.URL() + "/upload/drive/v3",
+			TrashDataHome:             filepath.Join(t.TempDir(), "trash"),
+			Debounce:                  50 * time.Millisecond,
+			DisableAutostartSystemctl: true,
+		})
+		if err != nil {
+			t.Fatalf("daemon.New: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- d.Start(ctx)
+		}()
+
+		// Trigger Close and cancel concurrently with startup legacy DB migration.
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if closeErr := d.Close(); closeErr != nil {
+				t.Errorf("Close returned error: %v", closeErr)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			cancel()
+		}()
+		wg.Wait()
+
+		select {
+		case startErr := <-errCh:
+			if startErr != nil && !errors.Is(startErr, context.Canceled) {
+				t.Fatalf("unexpected Start error on cancel: %v", startErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for Start to exit")
+		}
+	})
+}

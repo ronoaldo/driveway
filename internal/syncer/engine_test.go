@@ -2026,3 +2026,107 @@ func TestEngineFormatSwitchCollisionWithBinaryHomonym(t *testing.T) {
 		t.Fatalf("binary xlsx must not be trashed: rf=%+v err=%v", rf, err)
 	}
 }
+
+type failOnceDownloadClient struct {
+	drive.Client
+	mu     sync.Mutex
+	failID string
+	err    error
+}
+
+func (c *failOnceDownloadClient) DownloadFile(ctx context.Context, fileID string, w io.Writer) error {
+	c.mu.Lock()
+	shouldFail := c.failID == fileID && c.err != nil
+	err := c.err
+	c.mu.Unlock()
+	if shouldFail {
+		return err
+	}
+	return c.Client.DownloadFile(ctx, fileID, w)
+}
+
+func TestEngine_UpdateConfigNonSyncPreservesItemFailuresAndRetry(t *testing.T) {
+	srv := fakedrive.NewServer()
+	defer srv.Close()
+	const email = "retry@example.com"
+	srv.SetAccountEmail(email)
+
+	badFile := srv.AddFile("bad.txt", "root", "text/plain", []byte("recovered-bytes"))
+	srv.AddFile("ok.txt", "root", "text/plain", []byte("ok-bytes"))
+
+	baseClient := drive.NewHTTPClient(nil,
+		drive.WithBaseURL(srv.URL()+"/drive/v3"),
+		drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+		drive.WithRetryBaseDelay(time.Millisecond),
+	)
+	client := &failOnceDownloadClient{
+		Client: baseClient,
+		failID: badFile.ID,
+		err:    &drive.APIError{StatusCode: http.StatusInternalServerError, Message: "transient 500"},
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+
+	localRoot := t.TempDir()
+	cfg := model.Config{
+		LocalRoot:           localRoot,
+		PollIntervalSec:     30,
+		FullScanIntervalMin: 360,
+		WorkspaceMode:       model.WorkspaceDownloadOnly,
+		ExportFormat:        model.FormatODF,
+		SyncAllMyDrive:      true,
+		DesktopNotify:       true,
+	}
+
+	eng := syncer.NewEngine(syncer.Options{
+		Config:        cfg,
+		Drive:         client,
+		Store:         st,
+		TrashDataHome: t.TempDir(),
+		Now:           nowFn,
+	})
+	eng.SetDriveClient(client, email)
+
+	// First pass fails on bad.txt (and advances start_page_token).
+	if err := eng.SyncOnce(context.Background()); err == nil {
+		t.Fatalf("expected SyncOnce to return error for failing bad.txt")
+	}
+	badLocal := filepath.Join(localRoot, email, "Drive", "bad.txt")
+	if _, statErr := os.Stat(badLocal); !os.IsNotExist(statErr) {
+		t.Fatalf("expected bad.txt absent after failed download, stat err=%v", statErr)
+	}
+
+	// Updating non-sync settings (PollIntervalSec, DesktopNotify) must NOT drop itemFailures.
+	cfg.PollIntervalSec = 45
+	cfg.DesktopNotify = false
+	eng.UpdateConfig(cfg)
+
+	// Clear transient error and advance past 1-minute failure cooldown without adding any Drive changes.
+	client.mu.Lock()
+	client.err = nil
+	client.mu.Unlock()
+
+	clockMu.Lock()
+	now = now.Add(2 * time.Minute)
+	clockMu.Unlock()
+
+	if err := eng.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("expected retry SyncOnce to succeed, got %v", err)
+	}
+	got, err := os.ReadFile(badLocal)
+	if err != nil || string(got) != "recovered-bytes" {
+		t.Fatalf("expected bad.txt retried and downloaded after non-sync UpdateConfig, got=%q err=%v", string(got), err)
+	}
+}

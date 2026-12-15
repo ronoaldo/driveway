@@ -35,32 +35,8 @@ func fallbackInstanceSocketPath() string {
 
 func ensureSocketParentDir(socketPath string) error {
 	dir := filepath.Dir(socketPath)
-	if filepath.Clean(socketPath) == filepath.Clean(fallbackInstanceSocketPath()) {
-		return config.EnsurePrivateDir(dir)
-	}
-	if dir == "" || !filepath.IsAbs(dir) {
-		return fmt.Errorf("desktopui: socket directory must be absolute: %q", dir)
-	}
-	info, err := os.Lstat(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
-			return mkErr
-		}
-		info, err = os.Lstat(dir)
-	}
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("desktopui: socket directory %q must not be a symlink", dir)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("desktopui: socket directory %q is not a directory", dir)
-	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
-		if int(st.Uid) != os.Getuid() {
-			return fmt.Errorf("desktopui: socket directory %q owned by uid %d, expected %d", dir, st.Uid, os.Getuid())
-		}
+	if err := config.EnsurePrivateDir(dir); err != nil {
+		return fmt.Errorf("desktopui: socket directory error: %w", err)
 	}
 	return nil
 }
@@ -122,6 +98,19 @@ func acquireSingleInstance(socketPath string, onPresent, onQuit func()) (cleanup
 			c, acceptErr := ln.Accept()
 			if acceptErr != nil {
 				return
+			}
+			if uc, ok := c.(*net.UnixConn); ok {
+				var cred *syscall.Ucred
+				var credErr error
+				if raw, err := uc.SyscallConn(); err == nil {
+					_ = raw.Control(func(fd uintptr) {
+						cred, credErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+					})
+				}
+				if credErr != nil || cred == nil || int(cred.Uid) != os.Getuid() {
+					_ = c.Close()
+					continue
+				}
 			}
 			_ = c.SetReadDeadline(time.Now().Add(instanceDialTimeout))
 			line, readErr := bufio.NewReader(io.LimitReader(c, maxInstanceLineBytes)).ReadString('\n')

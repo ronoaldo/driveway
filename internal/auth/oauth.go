@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/ronoaldo/driveway/internal/fsutil"
+	"github.com/ronoaldo/driveway/internal/model"
 )
 
 const (
@@ -165,21 +166,10 @@ func validateHTTPURL(raw string) error {
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("must be an absolute http(s) URL: %q", raw)
 	}
-	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) && strings.TrimSpace(os.Getenv("DRIVEWAY_DRIVE_BASE_URL")) == "" {
+	if u.Scheme == "http" && !model.IsLoopbackHost(u.Hostname()) && strings.TrimSpace(os.Getenv("DRIVEWAY_DRIVE_BASE_URL")) == "" {
 		return fmt.Errorf("insecure http URL %q is only allowed for loopback hosts", raw)
 	}
 	return nil
-}
-
-func isLoopbackHost(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
-	if h == "localhost" {
-		return true
-	}
-	if ip := net.ParseIP(h); ip != nil {
-		return ip.IsLoopback()
-	}
-	return false
 }
 
 // LoadCredentials reads and validates Google Cloud OAuth credentials JSON from path.
@@ -265,6 +255,31 @@ type Manager struct {
 func NewManager(creds *Credentials, tokenPath string, httpClient *http.Client) *Manager {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 30 * time.Second}
+	}
+	if httpClient.CheckRedirect == nil {
+		httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if len(via) == 0 {
+				return nil
+			}
+			first := via[0]
+			last := via[len(via)-1]
+			if first.URL.Scheme == "https" && req.URL.Scheme != "https" {
+				return errors.New("protocol downgrade strictly forbidden")
+			}
+			if req.URL.Host != last.URL.Host {
+				req.Header.Del("Authorization")
+			}
+			if !strings.EqualFold(req.URL.Host, first.URL.Host) {
+				hostname := strings.ToLower(req.URL.Hostname())
+				if !(hostname == "www.googleapis.com" || hostname == "docs.google.com" || hostname == "drive.google.com" || hostname == "oauth2.googleapis.com" || hostname == "accounts.google.com" || (strings.HasSuffix(hostname, ".googleapis.com") && len(hostname) > len(".googleapis.com"))) {
+					return fmt.Errorf("untrusted cross-host redirect to %q", hostname)
+				}
+			}
+			return nil
+		}
 	}
 	m := &Manager{
 		tokenPath:  tokenPath,

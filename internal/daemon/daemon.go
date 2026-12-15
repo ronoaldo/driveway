@@ -215,6 +215,7 @@ type Daemon struct {
 	webUIToken       string
 	started          bool
 	stopping         bool
+	fallbackClosed   bool
 	runCtx           context.Context
 	runCancel        context.CancelFunc
 	authCancel       context.CancelFunc
@@ -239,8 +240,8 @@ func New(opts Options) (*Daemon, error) {
 		if dir == "" {
 			continue
 		}
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return nil, fmt.Errorf("daemon: criar diretório %s: %w", dir, err)
+		if err := config.EnsurePrivateDir(dir); err != nil {
+			return nil, fmt.Errorf("daemon: criar/verificar diretório %s: %w", dir, err)
 		}
 	}
 
@@ -997,7 +998,6 @@ func (d *Daemon) completeAuthFlow(ctx context.Context, tempAuthMgr *auth.Manager
 	if started {
 		d.startAccountEngine(rt)
 	}
-	rt.engine.TriggerSync()
 	d.refreshAccountQuotaAsync(rt, true)
 	d.broadcastStatusSnapshot()
 	return nil
@@ -1667,6 +1667,9 @@ func (d *Daemon) migrateLegacyAccount(ctx context.Context, creds *auth.Credentia
 }
 
 func (d *Daemon) copyFallbackDBTo(destPath string) error {
+	d.fallbackMu.Lock()
+	defer d.fallbackMu.Unlock()
+
 	if _, err := os.Stat(d.paths.DBFile); err != nil {
 		return err
 	}
@@ -1675,13 +1678,17 @@ func (d *Daemon) copyFallbackDBTo(destPath string) error {
 	}
 
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.fallbackMu.Lock()
-	defer d.fallbackMu.Unlock()
+	if d.fallbackClosed || d.stopping {
+		d.mu.Unlock()
+		return errors.New("daemon: store fechado")
+	}
+	fbStore := d.fallbackStore
+	d.fallbackStore = nil
+	cfgCopy := cloneConfig(d.cfg)
+	d.mu.Unlock()
 
-	if d.fallbackStore != nil {
-		_ = d.fallbackStore.Close()
-		d.fallbackStore = nil
+	if fbStore != nil {
+		_ = fbStore.Close()
 	}
 
 	in, err := os.Open(d.paths.DBFile)
@@ -1695,10 +1702,16 @@ func (d *Daemon) copyFallbackDBTo(destPath string) error {
 
 	reopened, reopenErr := store.Open(d.paths.DBFile)
 	if reopenErr == nil {
+		newEngine := d.newAccountEngine("", nil, cfgCopy, reopened)
+		d.mu.Lock()
+		if d.fallbackClosed {
+			d.mu.Unlock()
+			_ = reopened.Close()
+			return errors.Join(copyErr, errors.New("daemon: store fechado"))
+		}
 		d.fallbackStore = reopened
-		// Rebuild fallbackEngine so it holds the reopened fallbackStore if ever accessed.
-		cfgCopy := cloneConfig(d.cfg)
-		d.fallbackEngine = d.newAccountEngine("", nil, cfgCopy, reopened)
+		d.fallbackEngine = newEngine
+		d.mu.Unlock()
 	}
 	return errors.Join(copyErr, reopenErr)
 }
@@ -2075,6 +2088,7 @@ func (d *Daemon) closeStore() error {
 		}
 		d.fallbackMu.Lock()
 		d.mu.Lock()
+		d.fallbackClosed = true
 		fbStore := d.fallbackStore
 		d.fallbackStore = nil
 		d.mu.Unlock()
@@ -2367,8 +2381,14 @@ func (d *Daemon) computeLocalStorageInfo(localRoot string) *model.LocalStorageIn
 			return nil
 		}
 	}
-	total := int64(st.Blocks) * int64(st.Bsize)
-	free := int64(st.Bavail) * int64(st.Bsize)
+	var total, free int64
+	if st.Bsize > 0 {
+		total = int64(st.Blocks) * int64(st.Bsize)
+		free = int64(st.Bavail) * int64(st.Bsize)
+	}
+	if free < 0 {
+		free = 0
+	}
 	used := total - free
 	if used < 0 {
 		used = 0
