@@ -43,8 +43,8 @@ Este documento orienta agentes de código que trabalham no repositório `github.
 - **Exclusão espelhada de pastas selecionadas e proteção de disco (`internal/syncer`, `internal/tray`):** `ensureScopeRoots` trata remoção local de `ScopeRoot` não-raiz movendo a pasta remota para a lixeira e removendo-a de `selected_folders`, bem como remoção/lixeira remota (`syncScope.RemotelyTrashed`) movendo a cópia local para a lixeira XDG quando não há edições locais pendentes. Antes de baixar arquivos em `reconcileFiles`, `estimateDownloadBytes` compara o download estimado com `syscall.Statfs(LocalRoot)` e pausa preventivamente (`InsufficientDiskSpaceError` + `DiskSpaceWarning`). O ícone do tray (`RenderVisualIcon` em `internal/tray/icons.go`) tinge o logotipo inteiro por estado (`idle` original, `syncing` azul `#1D99F3`, `paused` cinza `#7F8C8D`, `DiskSpaceWarning` âmbar `#F39C12`, `error`/`unauthenticated` vermelho `#E74C3C`).
 - **Segurança padrão:** flags/variáveis de QA (como bind em `0.0.0.0` ou token fixo de sessão na Web UI) só devem ter efeito quando explicitamente configuradas; o padrão do `driveway` deve continuar restrito a `127.0.0.1` com token aleatório.
 - **Git:** nunca executar `git commit` ou `git push` sem solicitação explícita do usuário.
-- **Releases e Release Notes:** ao cortar um release (tag `v*`), acompanhar o workflow de build no GitHub Actions (`gh run list` / `gh release view`) até a conclusão e atualizar o release notes no GitHub (`gh release edit`). O texto deve seguir o formato de resumo em tópicos curtos por área/correção (ex.: `### Correções (vX.Y.Z)` com bullets em negrito + descrição objetiva), **preservando o histórico de commits gerado automaticamente** e apenas adicionando o resumo do que mudou entre as versões.
-- **Verificação obrigatória:** toda alteração de código deve passar por `make vet`, `make test` (`go test -race`), `make test-e2e` e `make qa-test` antes de ser considerada concluída.
+- **Releases e Release Notes:** ao cortar um release (tag `v*`), validar antes com `make release-check`, acompanhar o workflow de build no GitHub Actions (`gh run list` / `gh release view`) até a conclusão e atualizar o release notes no GitHub (`gh release edit`). O texto deve seguir o formato de resumo em tópicos curtos por área/correção (ex.: `### Correções (vX.Y.Z)` com bullets em negrito + descrição objetiva), **preservando o histórico de commits gerado automaticamente** e apenas adicionando o resumo do que mudou entre as versões.
+- **Verificação obrigatória:** toda alteração de código deve passar por `make ci` (`make fmt-check`, `make vet`, `make test-all`, `make qa-test` e `make build build-emulator`) antes de ser considerada concluída; antes de criar tags de release, executar também `make release-check` (que inclui `make release-snapshot`). Recomenda-se instalar o hook local com `make hooks`.
 - **Validação E2E na Web UI via `/browser`:** sempre que houver alterações que afetem fluxos visíveis ao usuário (sincronização, pastas selecionadas, conflitos, atividade, configurações ou UI), executar o ambiente `make qa-local` (`drive-emulator` + `driveway`), reproduzir o cenário real via `/_admin/*` e `./qa/sync` e validar visualmente o resultado nas telas da Web UI (`Visão Geral`, `Pastas`, `Atividade`) usando o subagente `browser` (`Model: "flash"`) antes de concluir a tarefa.
 
 ---
@@ -52,6 +52,10 @@ Este documento orienta agentes de código que trabalham no repositório `github.
 ## Comandos de build e testes
 
 ```bash
+# Formatação Go (verificação e correção automática)
+make fmt-check
+make fmt
+
 # Análise estática
 make vet
 
@@ -61,11 +65,23 @@ make test
 # Testes E2E padrão
 make test-e2e
 
+# Todos os testes (internal + cmd + e2e, igual ao CI)
+make test-all
+
 # Suíte de QA/integração completa (tag qa, inclui persistência, duplicatas, conflitos, multi-account e falhas)
 make qa-test
 
 # Compilar binários (bin/driveway e bin/drive-emulator)
 make build build-emulator
+
+# Verificação completa de CI local (fmt-check, vet, test-all, qa-test, build)
+make ci
+
+# Verificação completa de Release (ci + goreleaser --snapshot)
+make release-check
+
+# Instalar hook pre-commit local (.git/hooks/pre-commit -> .githooks/pre-commit)
+make hooks
 ```
 
 ---

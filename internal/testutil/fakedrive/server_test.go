@@ -744,7 +744,7 @@ func TestAboutStorageQuota(t *testing.T) {
 	defer srv.Close()
 
 	srv.AddFolder("Docs", "root")
-	srv.AddFile("active.txt", "root", "text/plain", []byte("1234567890")) // 10 bytes
+	srv.AddFile("active.txt", "root", "text/plain", []byte("1234567890"))    // 10 bytes
 	trashed := srv.AddFile("old.txt", "root", "text/plain", []byte("12345")) // 5 bytes
 	srv.TrashFileRemote(trashed.ID)
 

@@ -3,7 +3,7 @@ COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 DATE    ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildDate=$(DATE)
 
-.PHONY: all build build-emulator test test-e2e test-all vet clean release-snapshot qa-local qa-up qa-down qa-reset qa-test
+.PHONY: all build build-emulator test test-e2e test-all qa-test vet fmt fmt-check ci release-check hooks clean release-snapshot qa-local qa-up qa-down qa-reset
 
 COMPOSE ?= $(shell if command -v podman >/dev/null 2>&1 && podman compose version >/dev/null 2>&1; then echo "podman compose"; elif command -v podman-compose >/dev/null 2>&1; then echo "podman-compose"; elif command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then echo "docker compose"; fi)
 
@@ -19,6 +19,27 @@ build-emulator:
 
 vet:
 	go vet ./...
+
+fmt:
+	gofmt -w .
+
+fmt-check:
+	@unformatted="$$(gofmt -l .)"; \
+	if [ -n "$$unformatted" ]; then \
+		echo "Unformatted files:"; \
+		echo "$$unformatted"; \
+		exit 1; \
+	fi
+
+ci: fmt-check vet test-all qa-test build build-emulator
+
+release-check: ci release-snapshot
+
+hooks:
+	@mkdir -p .git/hooks
+	@ln -sf ../../.githooks/pre-commit .git/hooks/pre-commit
+	@chmod +x .githooks/pre-commit
+	@echo "Hook pre-commit instalado em .git/hooks/pre-commit"
 
 test:
 	go test -race -count=1 ./internal/...
