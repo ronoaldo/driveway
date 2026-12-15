@@ -6,6 +6,7 @@ function getElements() {
   return {
     filterAction: document.getElementById("activity-filter-action"),
     filterAccount: document.getElementById("activity-filter-account"),
+    filterDate: document.getElementById("activity-filter-date"),
     filterQuery: document.getElementById("activity-filter-query"),
     btnRefresh: document.getElementById("btn-refresh-activity"),
     body: document.getElementById("audit-activity-body"),
@@ -64,6 +65,17 @@ export function matchesAuditFilters(entry) {
   if (state.auditFilterAction && entry.action !== state.auditFilterAction) {
     return false;
   }
+  if (state.auditFilterDate && entry.timestamp) {
+    const d = new Date(entry.timestamp);
+    if (!Number.isNaN(d.getTime())) {
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, "0");
+      const day = String(d.getDate()).padStart(2, "0");
+      if (`${y}-${m}-${day}` !== state.auditFilterDate) {
+        return false;
+      }
+    }
+  }
   if (state.auditFilterQuery) {
     const q = state.auditFilterQuery.toLowerCase();
     const pathMatch = (entry.path || "").toLowerCase().includes(q);
@@ -91,7 +103,8 @@ export function renderAuditTable() {
     const hasFilter = Boolean(
       state.auditFilterAction ||
         state.auditFilterQuery ||
-        state.auditFilterAccount
+        state.auditFilterAccount ||
+        state.auditFilterDate
     );
     renderEmptyActivityRow(
       el.body,
@@ -135,6 +148,9 @@ export async function loadAuditActivity(append = false) {
   }
   if (state.auditFilterAction) {
     qs.set("action", state.auditFilterAction);
+  }
+  if (state.auditFilterDate) {
+    qs.set("date", state.auditFilterDate);
   }
   if (state.auditFilterQuery) {
     qs.set("q", state.auditFilterQuery);
@@ -181,6 +197,11 @@ export function initActivity() {
 
   el.filterAccount?.addEventListener("change", () => {
     state.auditFilterAccount = el.filterAccount.value;
+    loadAuditActivity(false);
+  });
+
+  el.filterDate?.addEventListener("change", () => {
+    state.auditFilterDate = el.filterDate.value || "";
     loadAuditActivity(false);
   });
 

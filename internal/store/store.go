@@ -34,6 +34,8 @@ const (
 type ActivityFilter struct {
 	Action string
 	Query  string
+	Since  *time.Time
+	Until  *time.Time
 	Limit  int
 	Offset int
 }
@@ -591,6 +593,14 @@ func (s *Store) QueryActivity(ctx context.Context, filter ActivityFilter) ([]mod
 		pattern := "%" + escapeLikePattern(strings.ToLower(filter.Query)) + "%"
 		whereClauses = append(whereClauses, `(LOWER(path) LIKE ? ESCAPE '\' OR LOWER(detail) LIKE ? ESCAPE '\')`)
 		args = append(args, pattern, pattern)
+	}
+	if filter.Since != nil {
+		whereClauses = append(whereClauses, "timestamp >= ?")
+		args = append(args, filter.Since.UTC().Format(time.RFC3339Nano))
+	}
+	if filter.Until != nil {
+		whereClauses = append(whereClauses, "timestamp < ?")
+		args = append(args, filter.Until.UTC().Format(time.RFC3339Nano))
 	}
 
 	whereSQL := ""

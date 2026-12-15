@@ -1253,6 +1253,11 @@ func (d *Daemon) ListActivity(ctx context.Context, action, query string, limit, 
 
 // ListAccountActivity queries stored activity history for accountID (or merged across all accounts when empty).
 func (d *Daemon) ListAccountActivity(ctx context.Context, accountID, action, query string, limit, offset int) (ipc.ActivityListResponse, error) {
+	return d.ListAccountActivityByDate(ctx, accountID, action, query, "", limit, offset)
+}
+
+// ListAccountActivityByDate queries stored activity history optionally restricted to a local calendar date (YYYY-MM-DD).
+func (d *Daemon) ListAccountActivityByDate(ctx context.Context, accountID, action, query, date string, limit, offset int) (ipc.ActivityListResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1269,6 +1274,17 @@ func (d *Daemon) ListAccountActivity(ctx context.Context, accountID, action, que
 		offset = maxActivityOffset
 	}
 
+	var sincePtr, untilPtr *time.Time
+	if strings.TrimSpace(date) != "" {
+		dayStart, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(date), time.Local)
+		if err != nil {
+			return ipc.ActivityListResponse{}, &ipc.APIError{StatusCode: http.StatusBadRequest, Message: fmt.Sprintf("data inválida %q (use YYYY-MM-DD)", date)}
+		}
+		dayEnd := dayStart.AddDate(0, 0, 1)
+		sincePtr = &dayStart
+		untilPtr = &dayEnd
+	}
+
 	if accountID != "" {
 		rt, ok := d.lookupAccount(accountID)
 		if !ok {
@@ -1277,6 +1293,8 @@ func (d *Daemon) ListAccountActivity(ctx context.Context, accountID, action, que
 		entries, total, err := rt.queryActivity(ctx, store.ActivityFilter{
 			Action: action,
 			Query:  query,
+			Since:  sincePtr,
+			Until:  untilPtr,
 			Limit:  limit,
 			Offset: offset,
 		})
@@ -1299,6 +1317,8 @@ func (d *Daemon) ListAccountActivity(ctx context.Context, accountID, action, que
 		entries, total, err := d.queryFallbackActivity(ctx, store.ActivityFilter{
 			Action: action,
 			Query:  query,
+			Since:  sincePtr,
+			Until:  untilPtr,
 			Limit:  limit,
 			Offset: offset,
 		})
@@ -1319,6 +1339,8 @@ func (d *Daemon) ListAccountActivity(ctx context.Context, accountID, action, que
 		entries, total, err := rts[0].queryActivity(ctx, store.ActivityFilter{
 			Action: action,
 			Query:  query,
+			Since:  sincePtr,
+			Until:  untilPtr,
 			Limit:  limit,
 			Offset: offset,
 		})
@@ -1355,6 +1377,8 @@ func (d *Daemon) ListAccountActivity(ctx context.Context, accountID, action, que
 		entries, total, err := rt.queryActivity(ctx, store.ActivityFilter{
 			Action: action,
 			Query:  query,
+			Since:  sincePtr,
+			Until:  untilPtr,
 			Limit:  fetchLimit,
 			Offset: 0,
 		})

@@ -41,9 +41,9 @@ export const ACTION_LABELS = {
   sync: "Sincronizado",
 };
 
-export const MAX_PREVIEW_ROWS = 10;
+export const MAX_PREVIEW_ROWS = 5;
 export const MAX_ACTIVITY_ROWS = 100;
-export const ACTIVITY_PAGE_SIZE = 50;
+export const ACTIVITY_PAGE_SIZE = 20;
 
 export const state = {
   status: null,
@@ -57,6 +57,7 @@ export const state = {
   auditLogPath: "",
   auditFilterAction: "",
   auditFilterAccount: "",
+  auditFilterDate: "",
   auditFilterQuery: "",
   auditUsingFallback: false,
   auditSearchTimer: null,

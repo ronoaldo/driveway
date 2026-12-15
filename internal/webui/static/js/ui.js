@@ -58,7 +58,7 @@ export function smartTruncate(text, maxLen = 48) {
   return `${str.slice(0, head)}…${str.slice(str.length - tail)}`;
 }
 
-export function smartTruncatePath(path, maxLen = 40) {
+export function smartTruncatePath(path, maxLen = 36) {
   if (path == null) {
     return "";
   }
@@ -66,23 +66,10 @@ export function smartTruncatePath(path, maxLen = 40) {
   if (str.length <= maxLen) {
     return str;
   }
-  const parts = str.split("/");
-  if (parts.length <= 1) {
-    return smartTruncate(str, maxLen);
-  }
-  const file = parts[parts.length - 1];
-  if (file.length + 2 >= maxLen) {
-    return `…/${smartTruncate(file, Math.max(8, maxLen - 2))}`;
-  }
-  const suffix = `/${file}`;
-  const availHead = maxLen - suffix.length - 2;
-  if (availHead >= 4) {
-    const head = str.slice(0, availHead).replace(/\/+$/, "");
-    if (head) {
-      return `${head}/…${suffix}`;
-    }
-  }
-  return `…${suffix}`;
+  const keep = Math.max(6, maxLen - 1);
+  const head = Math.ceil(keep * 0.52);
+  const tail = keep - head;
+  return `${str.slice(0, head)}…${str.slice(str.length - tail)}`;
 }
 
 export function formatBytes(bytes) {
@@ -126,79 +113,156 @@ export function createFolderSvgIcon(className = "picker-item-icon") {
   return svg;
 }
 
-export function createActivityRow(item, includeDate) {
-  const tr = document.createElement("tr");
+function createActionSvgIcon(action) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.8");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", "activity-icon-svg");
 
-  const tdTime = document.createElement("td");
-  tdTime.className = "mono activity-col-time";
-  tdTime.textContent = includeDate
+  const addPath = (d) => {
+    const p = document.createElementNS(SVG_NS, "path");
+    p.setAttribute("d", d);
+    svg.appendChild(p);
+  };
+
+  switch (action) {
+    case "upload":
+      addPath("M12 19V5");
+      addPath("M5 12l7-7 7 7");
+      break;
+    case "download":
+    case "export":
+      addPath("M12 5v14");
+      addPath("M19 12l-7 7-7-7");
+      break;
+    case "folder_upload":
+    case "folder_download":
+      addPath("M3 6.5A1.5 1.5 0 0 1 4.5 5h4.38a1.5 1.5 0 0 1 1.15.54l1.14 1.37a1.5 1.5 0 0 0 1.15.54H19.5A1.5 1.5 0 0 1 21 9v9.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5v-12Z");
+      break;
+    case "move":
+      addPath("M7 7h12l-3-3");
+      addPath("M17 17H5l3 3");
+      break;
+    case "trash_local":
+    case "trash_remote":
+      addPath("M3 6h18");
+      addPath("M8 6V4h8v2");
+      addPath("M19 6l-1 14H6L5 6");
+      break;
+    case "conflict":
+    case "warning":
+      addPath("M12 9v4");
+      addPath("M12 17h.01");
+      addPath("M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z");
+      break;
+    case "error":
+      addPath("M18 6L6 18");
+      addPath("M6 6l12 12");
+      break;
+    case "sync":
+      addPath("M20 6L9 17l-5-5");
+      break;
+    default:
+      addPath("M12 16v-4");
+      addPath("M12 8h.01");
+      addPath("M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z");
+      break;
+  }
+  return svg;
+}
+
+export function createActivityRow(item, includeDate) {
+  const row = document.createElement("div");
+  row.className = "activity-feed-item";
+  row.setAttribute("role", "listitem");
+
+  const safeAction = (item.action || "info").replace(/[^a-z0-9_]/gi, "");
+  const actionLabel = ACTION_LABELS[item.action] || item.action || "Evento";
+
+  const iconWrap = document.createElement("div");
+  iconWrap.className = `activity-feed-icon action-${safeAction}`;
+  iconWrap.title = actionLabel;
+  iconWrap.appendChild(createActionSvgIcon(item.action));
+
+  const main = document.createElement("div");
+  main.className = "activity-feed-main";
+
+  const rawPath = item.path || "";
+  const accounts = getAccountsList(state.status);
+  let fullPath = rawPath;
+  if (
+    item.account_email &&
+    rawPath &&
+    !rawPath.startsWith(`${item.account_email}/`) &&
+    rawPath !== item.account_email
+  ) {
+    fullPath = `${item.account_email}/${rawPath}`;
+  }
+
+  const top = document.createElement("div");
+  top.className = "activity-feed-top";
+
+  const titleEl = document.createElement("strong");
+  titleEl.className = "activity-feed-title mono";
+  titleEl.title = fullPath || "—";
+  const bdi = document.createElement("bdi");
+  bdi.textContent = fullPath || "—";
+  titleEl.appendChild(bdi);
+
+  const timeEl = document.createElement("span");
+  timeEl.className = "activity-feed-time mono tabular-nums";
+  timeEl.textContent = includeDate
     ? formatDateTime(item.timestamp)
     : formatTime(item.timestamp);
   if (item.timestamp) {
-    tdTime.title = formatDateTime(item.timestamp);
+    timeEl.title = formatDateTime(item.timestamp);
   }
 
-  const tdAction = document.createElement("td");
-  tdAction.className = "activity-col-action";
-  const tag = document.createElement("span");
-  const safeAction = (item.action || "info").replace(/[^a-z0-9_]/gi, "");
-  tag.className = `action-tag action-${safeAction}`;
-  tag.textContent = ACTION_LABELS[item.action] || item.action || "Evento";
-  tdAction.appendChild(tag);
+  top.append(titleEl, timeEl);
 
-  const tdPath = document.createElement("td");
-  tdPath.className = "activity-col-path";
-  const rawPath = item.path || "";
-  const accounts = getAccountsList(state.status);
-  if (item.account_email && accounts.length > 1) {
-    const pathWrap = document.createElement("div");
-    pathWrap.className = "activity-path-cell";
+  const meta = document.createElement("div");
+  meta.className = "activity-feed-meta";
 
+  const acctEmail =
+    item.account_email ||
+    (accounts.length === 1 ? accounts[0].email || accounts[0].id : "");
+  if (acctEmail) {
     const acctBadge = document.createElement("span");
     acctBadge.className = "activity-account-badge";
-    acctBadge.textContent = item.account_email;
-    acctBadge.title = item.account_email;
-
-    const prefix = `${item.account_email}/`;
-    const strippedPath = rawPath.startsWith(prefix)
-      ? rawPath.slice(prefix.length)
-      : rawPath;
-
-    const pathText = document.createElement("span");
-    pathText.className = "mono activity-path-text";
-    pathText.textContent = strippedPath
-      ? smartTruncatePath(strippedPath, 54)
-      : "—";
-    pathText.title = rawPath || "—";
-
-    pathWrap.append(acctBadge, pathText);
-    tdPath.appendChild(pathWrap);
-  } else {
-    tdPath.classList.add("mono");
-    tdPath.textContent = rawPath ? smartTruncatePath(rawPath, 54) : "—";
-    tdPath.title = rawPath || "—";
+    acctBadge.textContent = acctEmail;
+    acctBadge.title = acctEmail;
+    meta.appendChild(acctBadge);
   }
 
-  const tdDetail = document.createElement("td");
-  tdDetail.className = "activity-col-detail";
+  const tag = document.createElement("span");
+  tag.className = `action-tag action-${safeAction}`;
+  tag.textContent = actionLabel;
+  tag.title = actionLabel;
+  meta.appendChild(tag);
+
   const rawDetail = item.detail || "";
-  tdDetail.textContent = rawDetail ? smartTruncate(rawDetail, 64) : "";
+  const detailEl = document.createElement("div");
+  detailEl.className = "activity-feed-detail";
+  detailEl.textContent = rawDetail || "—";
   if (rawDetail) {
-    tdDetail.title = rawDetail;
+    detailEl.title = rawDetail;
   }
 
-  tr.append(tdTime, tdAction, tdPath, tdDetail);
-  return tr;
+  main.append(top, meta, detailEl);
+  row.append(iconWrap, main);
+  return row;
 }
 
-export function renderEmptyActivityRow(tbody, message) {
-  const tr = document.createElement("tr");
-  const td = document.createElement("td");
-  td.colSpan = 4;
-  td.className = "empty-cell";
-  td.textContent = message;
-  tr.appendChild(td);
-  tbody.appendChild(tr);
+export function renderEmptyActivityRow(container, message) {
+  const empty = document.createElement("div");
+  empty.className = "empty-cell";
+  empty.textContent = message;
+  container.appendChild(empty);
 }
 
 export function openDialog(dialog) {

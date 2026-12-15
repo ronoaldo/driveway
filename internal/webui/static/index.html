@@ -113,34 +113,14 @@
           </div>
         </article>
 
-        <article id="storage-visual-card" class="card storage-card hidden">
+        <article id="overview-accounts-card" class="card hidden">
           <div class="card-header">
             <div>
-              <h2>Armazenamento</h2>
-              <p class="muted">Uso de espaço na nuvem Google e no disco local.</p>
+              <h2>Contas Conectadas</h2>
+              <p class="muted">Status, ações rápidas e armazenamento na nuvem por conta.</p>
             </div>
           </div>
-
-          <div class="storage-grid">
-            <div id="storage-cloud-panel" class="storage-panel">
-              <div class="storage-panel-header">
-                <h3>Armazenamento Google (Nuvem)</h3>
-              </div>
-              <div id="storage-cloud-body" class="storage-panel-body">
-                <p class="muted storage-placeholder">Cota de armazenamento ainda não carregada.</p>
-              </div>
-            </div>
-
-            <div id="storage-local-panel" class="storage-panel">
-              <div class="storage-panel-header">
-                <h3>Disco Local</h3>
-                <span id="storage-local-badge" class="badge badge-warning hidden">Espaço baixo</span>
-              </div>
-              <div id="storage-local-body" class="storage-panel-body">
-                <p class="muted storage-placeholder">Informações de disco local indisponíveis.</p>
-              </div>
-            </div>
-          </div>
+          <div id="overview-accounts-list" class="account-summary-list"></div>
         </article>
 
         <article id="status-hero-card" class="card status-hero-card">
@@ -169,6 +149,16 @@
             </div>
           </div>
 
+          <div id="storage-local-panel" class="storage-panel storage-local-inline">
+            <div class="storage-panel-header">
+              <h3>Espaço em Disco Local</h3>
+              <span id="storage-local-badge" class="badge badge-warning hidden">Espaço baixo</span>
+            </div>
+            <div id="storage-local-body" class="storage-panel-body">
+              <p class="muted storage-placeholder">Informações de disco local indisponíveis.</p>
+            </div>
+          </div>
+
           <div id="progress-block" class="progress-block is-idle">
             <div class="progress-header">
               <span id="status-current-file" class="muted">Nenhuma transferência em andamento</span>
@@ -184,16 +174,6 @@
           </div>
         </article>
 
-        <article id="overview-accounts-card" class="card hidden">
-          <div class="card-header">
-            <div>
-              <h2>Contas Conectadas</h2>
-              <p class="muted">Resumo de status e ações rápidas por conta.</p>
-            </div>
-          </div>
-          <div id="overview-accounts-list" class="account-summary-list"></div>
-        </article>
-
         <article class="card">
           <div class="card-header">
             <div>
@@ -203,22 +183,8 @@
             <button type="button" id="btn-view-full-activity" class="btn btn-secondary btn-sm">Ver histórico completo →</button>
           </div>
 
-          <div class="table-wrap">
-            <table class="activity-table activity-table-compact">
-              <thead>
-                <tr>
-                  <th>Horário</th>
-                  <th>Ação</th>
-                  <th>Arquivo / Caminho</th>
-                  <th>Detalhes</th>
-                </tr>
-              </thead>
-              <tbody id="overview-activity-body">
-                <tr>
-                  <td colspan="4" class="empty-cell">Nenhuma atividade registrada até o momento.</td>
-                </tr>
-              </tbody>
-            </table>
+          <div id="overview-activity-body" class="activity-feed" role="list">
+            <div class="empty-cell">Nenhuma atividade registrada até o momento.</div>
           </div>
         </article>
       </section>
@@ -349,28 +315,19 @@
               </select>
             </div>
 
+            <div class="form-group">
+              <label for="activity-filter-date" class="field-label">Dia</label>
+              <input type="date" id="activity-filter-date" class="text-input">
+            </div>
+
             <div class="form-group activity-filter-query-group">
               <label for="activity-filter-query" class="field-label">Busca</label>
               <input type="search" id="activity-filter-query" class="text-input" placeholder="Filtrar por arquivo, pasta ou detalhe…" autocomplete="off">
             </div>
           </div>
 
-          <div class="table-wrap">
-            <table class="activity-table activity-table-full">
-              <thead>
-                <tr>
-                  <th>Horário</th>
-                  <th>Ação</th>
-                  <th>Arquivo / Caminho</th>
-                  <th>Detalhes</th>
-                </tr>
-              </thead>
-              <tbody id="audit-activity-body">
-                <tr>
-                  <td colspan="4" class="empty-cell">Nenhuma atividade registrada até o momento.</td>
-                </tr>
-              </tbody>
-            </table>
+          <div id="audit-activity-body" class="activity-feed" role="list">
+            <div class="empty-cell">Nenhuma atividade registrada até o momento.</div>
           </div>
 
           <div class="activity-pagination">

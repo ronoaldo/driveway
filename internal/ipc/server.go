@@ -639,6 +639,7 @@ func (s *Server) handleListActivity(w http.ResponseWriter, r *http.Request) {
 	account := q.Get("account")
 	action := q.Get("action")
 	query := q.Get("q")
+	date := q.Get("date")
 
 	limit := 0
 	if limitParam := q.Get("limit"); limitParam != "" {
@@ -678,7 +679,14 @@ func (s *Server) handleListActivity(w http.ResponseWriter, r *http.Request) {
 		resp ActivityListResponse
 		err  error
 	)
-	if account != "" {
+	if date != "" {
+		dc, ok := s.ctrl.(DateActivityController)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, errors.New("date filter not supported"))
+			return
+		}
+		resp, err = dc.ListAccountActivityByDate(r.Context(), account, action, query, date, limit, offset)
+	} else if account != "" {
 		ac, ok := s.ctrl.(AccountController)
 		if !ok {
 			writeError(w, http.StatusNotImplemented, errors.New("multi-account not supported"))

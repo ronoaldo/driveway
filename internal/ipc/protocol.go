@@ -50,6 +50,12 @@ type Controller interface {
 	Shutdown(ctx context.Context) error
 }
 
+// DateActivityController optionally extends Controller with local calendar date
+// filtering (YYYY-MM-DD) on activity history queries.
+type DateActivityController interface {
+	ListAccountActivityByDate(ctx context.Context, accountID, action, query, date string, limit, offset int) (ActivityListResponse, error)
+}
+
 // RestartController optionally extends Controller with a graceful restart action
 // (for example, to re-exec the daemon after the binary has been upgraded on disk).
 type RestartController interface {

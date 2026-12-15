@@ -1020,6 +1020,113 @@ code,
   color: var(--text);
 }
 
+/* Activity Feed */
+.activity-feed {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.activity-feed-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+  transition: background-color 0.12s ease;
+}
+
+.activity-feed-item:last-child {
+  border-bottom: none;
+}
+
+.activity-feed-item:hover {
+  background: var(--surface-alt);
+}
+
+.activity-feed-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.activity-icon-svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+}
+
+.activity-feed-main {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.activity-feed-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.activity-feed-title {
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text);
+  direction: rtl;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+.activity-feed-title bdi {
+  unicode-bidi: isolate;
+}
+
+.activity-feed-time {
+  font-size: 0.8rem;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.activity-feed-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.activity-feed-detail {
+  font-size: 0.82rem;
+  line-height: 1.35;
+  min-height: 1.35em;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
 /* Activity Table */
 .table-wrap {
   max-width: 100%;
@@ -1048,7 +1155,7 @@ code,
 
 .activity-table th:nth-child(2),
 .activity-col-action {
-  width: 118px;
+  width: 164px;
 }
 
 .activity-table th:nth-child(3),
@@ -1107,6 +1214,10 @@ code,
 
 .action-tag {
   display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: top;
   padding: 2px 8px;
   border-radius: var(--radius-sm);
   font-size: 0.8rem;
@@ -1217,7 +1328,37 @@ code,
   gap: 10px;
 }
 
-.account-summary-item,
+.account-summary-item {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+}
+
+.account-summary-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.account-storage-row {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.storage-local-inline {
+  padding: 10px 12px;
+}
+
 .account-card-item {
   display: flex;
   align-items: center;
@@ -1447,6 +1588,8 @@ code,
   gap: 6px;
   padding: 4px;
   border-radius: var(--radius-sm);
+  min-width: 0;
+  overflow: hidden;
 }
 
 .tree-row:hover {
@@ -1488,12 +1631,14 @@ code,
   cursor: pointer;
   flex: 0 1 auto;
   min-width: 0;
+  overflow: hidden;
 }
 
 .tree-folder-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 
 .tree-status-node {
@@ -1505,6 +1650,7 @@ code,
 .tree-inherited-badge {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   padding: 1px 7px;
   border-radius: 999px;
   background: var(--accent-soft);

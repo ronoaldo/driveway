@@ -154,119 +154,94 @@ function createLegendItem(dotClass, label, valueText) {
   return item;
 }
 
+function buildAccountCloudStorageRow(acc) {
+  const quota = acc.storage_quota;
+  const row = document.createElement("div");
+  row.className = "account-storage-row";
+
+  if (!quota || quota.usage == null) {
+    const placeholder = document.createElement("span");
+    placeholder.className = "muted storage-placeholder";
+    placeholder.textContent = "Cota de armazenamento ainda não carregada.";
+    row.appendChild(placeholder);
+    return row;
+  }
+
+  const limit = Number(quota.limit || 0);
+  const usage = Math.max(0, Number(quota.usage || 0));
+  const drive = Math.max(0, Number(quota.usage_in_drive || 0));
+  const trash = Math.max(0, Number(quota.usage_in_drive_trash || 0));
+  const other = Math.max(0, usage - drive - trash);
+  const free = limit > 0 ? Math.max(0, limit - usage) : 0;
+
+  const header = document.createElement("div");
+  header.className = "storage-row-header";
+
+  const titleWrap = document.createElement("div");
+  titleWrap.className = "storage-row-title";
+
+  const planPill = document.createElement("span");
+  planPill.className = "storage-plan-pill";
+  planPill.textContent = inferGooglePlanLabel(limit);
+  titleWrap.appendChild(planPill);
+
+  const usageText = document.createElement("span");
+  usageText.className = "storage-usage-text tabular-nums";
+  usageText.textContent =
+    limit > 0
+      ? `${formatBytes(usage)} de ${formatBytes(limit)}`
+      : `${formatBytes(usage)} usados`;
+
+  header.append(titleWrap, usageText);
+
+  const denom = limit > 0 ? limit : usage > 0 ? usage : 1;
+  const segments = [
+    {
+      pct: (drive / denom) * 100,
+      className: "seg-google-drive",
+      title: `Google Drive: ${formatBytes(drive)}`,
+    },
+    {
+      pct: (other / denom) * 100,
+      className: "seg-google-other",
+      title: `Outros serviços (Gmail/Fotos): ${formatBytes(other)}`,
+    },
+    {
+      pct: (trash / denom) * 100,
+      className: "seg-google-trash",
+      title: `Lixeira: ${formatBytes(trash)}`,
+    },
+  ];
+
+  const bar = createStackedBarSvg(
+    segments,
+    `Uso na nuvem: ${usageText.textContent}`
+  );
+
+  const legend = document.createElement("div");
+  legend.className = "storage-legend";
+  legend.append(
+    createLegendItem("legend-dot-drive", "Drive", formatBytes(drive)),
+    createLegendItem("legend-dot-other", "Outros", formatBytes(other)),
+    createLegendItem("legend-dot-trash", "Lixeira", formatBytes(trash))
+  );
+  if (limit > 0) {
+    legend.append(
+      createLegendItem("legend-dot-free", "Livre", formatBytes(free))
+    );
+  }
+
+  row.append(header, bar, legend);
+  return row;
+}
+
 function renderCloudStorage(el, accounts) {
   if (!el.storageCloudBody) {
     return;
   }
   el.storageCloudBody.replaceChildren();
-
-  const showEmail = accounts.length > 1;
-  let renderedAny = false;
-
   for (const acc of accounts) {
-    const quota = acc.storage_quota;
-    const row = document.createElement("div");
-    row.className = "storage-account-row";
-
-    const header = document.createElement("div");
-    header.className = "storage-row-header";
-
-    const titleWrap = document.createElement("div");
-    titleWrap.className = "storage-row-title";
-
-    if (showEmail) {
-      const emailSpan = document.createElement("strong");
-      emailSpan.className = "storage-account-email";
-      emailSpan.textContent = acc.email || acc.id;
-      emailSpan.title = acc.email || acc.id;
-      titleWrap.appendChild(emailSpan);
-    }
-
-    if (!quota || quota.usage == null) {
-      const placeholder = document.createElement("span");
-      placeholder.className = "muted storage-placeholder";
-      placeholder.textContent = showEmail
-        ? "Cota não carregada"
-        : "Cota de armazenamento ainda não carregada.";
-      if (showEmail) {
-        header.append(titleWrap, placeholder);
-        row.appendChild(header);
-      } else {
-        row.appendChild(placeholder);
-      }
-      el.storageCloudBody.appendChild(row);
-      renderedAny = true;
-      continue;
-    }
-
-    const limit = Number(quota.limit || 0);
-    const usage = Math.max(0, Number(quota.usage || 0));
-    const drive = Math.max(0, Number(quota.usage_in_drive || 0));
-    const trash = Math.max(0, Number(quota.usage_in_drive_trash || 0));
-    const other = Math.max(0, usage - drive - trash);
-    const free = limit > 0 ? Math.max(0, limit - usage) : 0;
-
-    const planPill = document.createElement("span");
-    planPill.className = "storage-plan-pill";
-    planPill.textContent = inferGooglePlanLabel(limit);
-    titleWrap.appendChild(planPill);
-
-    const usageText = document.createElement("span");
-    usageText.className = "storage-usage-text tabular-nums";
-    usageText.textContent =
-      limit > 0
-        ? `${formatBytes(usage)} de ${formatBytes(limit)}`
-        : `${formatBytes(usage)} usados`;
-
-    header.append(titleWrap, usageText);
-
-    const denom = limit > 0 ? limit : usage > 0 ? usage : 1;
-    const segments = [
-      {
-        pct: (drive / denom) * 100,
-        className: "seg-google-drive",
-        title: `Google Drive: ${formatBytes(drive)}`,
-      },
-      {
-        pct: (other / denom) * 100,
-        className: "seg-google-other",
-        title: `Outros serviços (Gmail/Fotos): ${formatBytes(other)}`,
-      },
-      {
-        pct: (trash / denom) * 100,
-        className: "seg-google-trash",
-        title: `Lixeira: ${formatBytes(trash)}`,
-      },
-    ];
-
-    const bar = createStackedBarSvg(
-      segments,
-      `Uso na nuvem: ${usageText.textContent}`
-    );
-
-    const legend = document.createElement("div");
-    legend.className = "storage-legend";
-    legend.append(
-      createLegendItem("legend-dot-drive", "Drive", formatBytes(drive)),
-      createLegendItem("legend-dot-other", "Outros", formatBytes(other)),
-      createLegendItem("legend-dot-trash", "Lixeira", formatBytes(trash))
-    );
-    if (limit > 0) {
-      legend.append(
-        createLegendItem("legend-dot-free", "Livre", formatBytes(free))
-      );
-    }
-
-    row.append(header, bar, legend);
-    el.storageCloudBody.appendChild(row);
-    renderedAny = true;
-  }
-
-  if (!renderedAny) {
-    const empty = document.createElement("p");
-    empty.className = "muted storage-placeholder";
-    empty.textContent = "Cota de armazenamento ainda não carregada.";
-    el.storageCloudBody.appendChild(empty);
+    el.storageCloudBody.appendChild(buildAccountCloudStorageRow(acc));
   }
 }
 
@@ -399,6 +374,9 @@ function renderAccountsCards(el, accounts) {
     const actions = document.createElement("div");
     actions.className = "account-summary-actions";
 
+    const top = document.createElement("div");
+    top.className = "account-summary-top";
+
     if (acc.state === "unauthenticated") {
       const reconnectBtn = document.createElement("button");
       reconnectBtn.type = "button";
@@ -407,26 +385,66 @@ function renderAccountsCards(el, accounts) {
       reconnectBtn.addEventListener("click", () => reconnectTargetAccount(acc));
       actions.append(reconnectBtn);
     } else {
-      const syncBtn = document.createElement("button");
-      syncBtn.type = "button";
-      syncBtn.className = "btn btn-secondary btn-sm";
-      syncBtn.textContent = "Sincronizar";
-      syncBtn.addEventListener("click", () =>
-        syncTargetAccount(acc, callbacks.onRefreshStatus)
-      );
-
       const isPaused = acc.state === "paused";
-      const pauseBtn = document.createElement("button");
-      pauseBtn.type = "button";
-      pauseBtn.className = "btn btn-secondary btn-sm";
-      pauseBtn.textContent = isPaused ? "Retomar" : "Pausar";
-      pauseBtn.addEventListener("click", () =>
-        togglePauseTargetAccount(acc, isPaused, callbacks.onRefreshStatus)
-      );
+      const isSyncing = acc.state === "syncing";
 
-      actions.append(syncBtn, pauseBtn);
+      if (isPaused) {
+        const resumeBtn = document.createElement("button");
+        resumeBtn.type = "button";
+        resumeBtn.className = "btn btn-primary btn-sm";
+        resumeBtn.textContent = "Retomar";
+        resumeBtn.addEventListener("click", () =>
+          togglePauseTargetAccount(acc, true, callbacks.onRefreshStatus)
+        );
+        actions.append(resumeBtn);
+      } else if (isSyncing) {
+        const pauseBtn = document.createElement("button");
+        pauseBtn.type = "button";
+        pauseBtn.className = "btn btn-secondary btn-sm";
+        pauseBtn.textContent = "Pausar";
+        pauseBtn.addEventListener("click", () =>
+          togglePauseTargetAccount(acc, false, callbacks.onRefreshStatus)
+        );
+        actions.append(pauseBtn);
+      } else {
+        const syncBtn = document.createElement("button");
+        syncBtn.type = "button";
+        syncBtn.className = "btn btn-secondary btn-sm";
+        syncBtn.textContent = "Sincronizar";
+        syncBtn.addEventListener("click", () =>
+          syncTargetAccount(acc, callbacks.onRefreshStatus)
+        );
+
+        const pauseBtn = document.createElement("button");
+        pauseBtn.type = "button";
+        pauseBtn.className = "btn btn-secondary btn-sm";
+        pauseBtn.textContent = "Pausar";
+        pauseBtn.addEventListener("click", () =>
+          togglePauseTargetAccount(acc, false, callbacks.onRefreshStatus)
+        );
+        actions.append(syncBtn, pauseBtn);
+      }
+
+      const openFolderBtn = document.createElement("button");
+      openFolderBtn.type = "button";
+      openFolderBtn.className = "btn btn-secondary btn-sm";
+      openFolderBtn.textContent = "Abrir Pasta";
+      openFolderBtn.title = "Abrir pasta local sincronizada";
+      openFolderBtn.addEventListener("click", async () => {
+        try {
+          await apiRequest("/api/local-dirs/open", { method: "POST" });
+        } catch (err) {
+          showToast(
+            `Não foi possível abrir a pasta local: ${err.message}`,
+            "error"
+          );
+        }
+      });
+      actions.append(openFolderBtn);
     }
-    item.append(main, actions);
+
+    top.append(main, actions);
+    item.append(top, buildAccountCloudStorageRow(acc));
     el.accountsList.appendChild(item);
   }
 }
