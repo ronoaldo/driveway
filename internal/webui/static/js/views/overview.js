@@ -35,9 +35,6 @@ function getElements() {
     btnOnboardAccount: document.getElementById("btn-onboard-account"),
     btnOnboardFolder: document.getElementById("btn-onboard-folder"),
 
-    storageCard: document.getElementById("storage-visual-card"),
-    storageCloudPanel: document.getElementById("storage-cloud-panel"),
-    storageCloudBody: document.getElementById("storage-cloud-body"),
     storageLocalPanel: document.getElementById("storage-local-panel"),
     storageLocalBadge: document.getElementById("storage-local-badge"),
     storageLocalBody: document.getElementById("storage-local-body"),
@@ -235,16 +232,6 @@ function buildAccountCloudStorageRow(acc) {
   return row;
 }
 
-function renderCloudStorage(el, accounts) {
-  if (!el.storageCloudBody) {
-    return;
-  }
-  el.storageCloudBody.replaceChildren();
-  for (const acc of accounts) {
-    el.storageCloudBody.appendChild(buildAccountCloudStorageRow(acc));
-  }
-}
-
 function renderLocalStorage(el, snapshot) {
   if (!el.storageLocalBody) {
     return;
@@ -307,19 +294,6 @@ function renderLocalStorage(el, snapshot) {
   );
 
   el.storageLocalBody.append(header, bar, legend);
-}
-
-function renderStorageCard(el, snapshot, accounts) {
-  if (!el.storageCard) {
-    return;
-  }
-  const hasAccounts = accounts.length > 0;
-  el.storageCard.classList.toggle("hidden", !hasAccounts);
-  if (!hasAccounts) {
-    return;
-  }
-  renderCloudStorage(el, accounts);
-  renderLocalStorage(el, snapshot);
 }
 
 function renderAccountsCards(el, accounts) {
@@ -474,7 +448,6 @@ export function renderOverview(snapshot = state.status) {
   const hasAccounts = accounts.length > 0;
 
   el.onboardingCard?.classList.toggle("hidden", hasAccounts);
-  el.storageCard?.classList.toggle("hidden", !hasAccounts);
   el.statusHeroCard?.classList.toggle("hidden", !hasAccounts);
   el.accountsCard?.classList.toggle("hidden", !hasAccounts);
 
@@ -484,7 +457,7 @@ export function renderOverview(snapshot = state.status) {
     return;
   }
 
-  renderStorageCard(el, snapshot, accounts);
+  renderLocalStorage(el, snapshot);
 
   const meta = STATE_META[snapshot.state] || STATE_META.unauthenticated;
   if (el.statusBadge) {

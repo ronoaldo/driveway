@@ -2429,12 +2429,19 @@ func (d *Daemon) refreshLocalFolderSizeAsync(localRoot string, force bool) {
 			}
 			return nil
 		})
+		if runCtx.Err() != nil {
+			d.localStorageMu.Lock()
+			d.localSyncRunning = false
+			d.localStorageMu.Unlock()
+			return
+		}
 		d.localStorageMu.Lock()
 		d.localSyncBytes = sum
 		d.localSyncRoot = localRoot
 		d.localSyncAt = d.nowTime()
 		d.localSyncRunning = false
 		d.localStorageMu.Unlock()
+		d.broadcastStatusSnapshot()
 	}()
 }
 

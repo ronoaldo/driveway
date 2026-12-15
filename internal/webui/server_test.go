@@ -1072,6 +1072,8 @@ func TestStaticAssetsPTBRAndZeroInlineStyles(t *testing.T) {
 		`id="btn-onboard-account"`,
 		`id="btn-onboard-folder"`,
 		`id="status-hero-card"`,
+		`id="storage-local-panel"`,
+		`id="storage-local-body"`,
 		`id="progress-block"`,
 		`id="overview-accounts-card"`,
 		`id="overview-accounts-list"`,
@@ -1218,6 +1220,14 @@ func TestStaticAssetsPTBRAndZeroInlineStyles(t *testing.T) {
 		}
 		if strings.Contains(strings.ToLower(js), "style=") {
 			t.Errorf("%s must not contain inline style= attributes", jsPath)
+		}
+		if jsPath == "/js/views/overview.js" {
+			if strings.Contains(js, "storage-visual-card") || strings.Contains(js, "storage-cloud-panel") || strings.Contains(js, "renderStorageCard") {
+				t.Errorf("overview.js still references dead storage card identifiers")
+			}
+			if !strings.Contains(js, "renderLocalStorage(el, snapshot)") {
+				t.Errorf("overview.js should call renderLocalStorage(el, snapshot) directly")
+			}
 		}
 		if jsPath == "/js/views/folders.js" {
 			if strings.Contains(js, "btnReset") || strings.Contains(js, "syncAllNote") || strings.Contains(js, "sync-all-note") {

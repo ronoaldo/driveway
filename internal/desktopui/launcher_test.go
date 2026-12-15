@@ -82,6 +82,10 @@ func TestAllowedExternalURIAndOpenWithXDG(t *testing.T) {
 }
 
 func TestNormalizeOptionsBounds(t *testing.T) {
+	defaults := normalizeOptions(Options{})
+	if defaults.Width != 900 || defaults.Height != 1060 {
+		t.Fatalf("defaults = %dx%d, want 900x1060", defaults.Width, defaults.Height)
+	}
 	opts := normalizeOptions(Options{Width: 999999, Height: 999999})
 	if opts.Width != maxWidth || opts.Height != maxHeight {
 		t.Fatalf("got %dx%d, want %dx%d", opts.Width, opts.Height, maxWidth, maxHeight)

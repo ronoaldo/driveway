@@ -1143,3 +1143,74 @@ func TestDaemonAPIErrorsAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestDaemonLocalStorageCalculationAndBroadcast(t *testing.T) {
+	paths := tempPaths(t)
+	localRoot := filepath.Join(t.TempDir(), "Drive")
+	cfg := config.DefaultConfig()
+	cfg.LocalRoot = localRoot
+	cfg.PollIntervalSec = 60
+	if err := config.Save(paths.ConfigFile, cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	_, cancel, errCh := startTestDaemon(t, daemon.Options{
+		Paths:                     paths,
+		Debounce:                  50 * time.Millisecond,
+		DisableAutostartSystemctl: true,
+	})
+	defer func() {
+		cancel()
+		waitDaemonStop(t, errCh)
+	}()
+
+	ctx, evCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer evCancel()
+
+	client := ipc.NewClient(paths.SocketFile)
+	events, err := client.SubscribeEvents(ctx)
+	if err != nil {
+		t.Fatalf("SubscribeEvents: %v", err)
+	}
+
+	nextRoot := filepath.Join(t.TempDir(), "DriveNext")
+	if err := os.MkdirAll(nextRoot, 0o755); err != nil {
+		t.Fatalf("mkdir nextRoot: %v", err)
+	}
+	payload := strings.Repeat("a", 4096)
+	if err := os.WriteFile(filepath.Join(nextRoot, "sample.bin"), []byte(payload), 0o600); err != nil {
+		t.Fatalf("write sample file: %v", err)
+	}
+
+	cfg.LocalRoot = nextRoot
+	if _, err := client.UpdateConfig(ctx, cfg); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+
+	snap, err := client.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if snap.LocalStorage == nil || snap.LocalStorage.TotalBytes <= 0 {
+		t.Fatalf("expected non-empty LocalStorage in Status snapshot, got %+v", snap.LocalStorage)
+	}
+	if snap.LocalStorage.SyncFolderBytes >= int64(len(payload)) {
+		return
+	}
+
+	for {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				t.Fatalf("event stream closed before LocalStorage broadcast")
+			}
+			if ev.Type == ipc.EventTypeStatus && ev.Status != nil && ev.Status.LocalStorage != nil {
+				if ev.Status.LocalStorage.TotalBytes > 0 && ev.Status.LocalStorage.SyncFolderBytes >= int64(len(payload)) {
+					return
+				}
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for status broadcast with SyncFolderBytes>=%d", len(payload))
+		}
+	}
+}
