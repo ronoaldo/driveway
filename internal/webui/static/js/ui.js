@@ -44,6 +44,68 @@ export function formatTime(iso) {
   });
 }
 
+export function smartTruncate(text, maxLen = 48) {
+  if (text == null) {
+    return "";
+  }
+  const str = String(text);
+  if (str.length <= maxLen) {
+    return str;
+  }
+  const keep = Math.max(4, maxLen - 1);
+  const head = Math.ceil(keep * 0.55);
+  const tail = keep - head;
+  return `${str.slice(0, head)}…${str.slice(str.length - tail)}`;
+}
+
+export function smartTruncatePath(path, maxLen = 40) {
+  if (path == null) {
+    return "";
+  }
+  const str = String(path);
+  if (str.length <= maxLen) {
+    return str;
+  }
+  const parts = str.split("/");
+  if (parts.length <= 1) {
+    return smartTruncate(str, maxLen);
+  }
+  const file = parts[parts.length - 1];
+  if (file.length + 2 >= maxLen) {
+    return `…/${smartTruncate(file, Math.max(8, maxLen - 2))}`;
+  }
+  const suffix = `/${file}`;
+  const availHead = maxLen - suffix.length - 2;
+  if (availHead >= 4) {
+    const head = str.slice(0, availHead).replace(/\/+$/, "");
+    if (head) {
+      return `${head}/…${suffix}`;
+    }
+  }
+  return `…${suffix}`;
+}
+
+export function formatBytes(bytes) {
+  if (bytes == null || !Number.isFinite(Number(bytes)) || Number(bytes) < 0) {
+    return "—";
+  }
+  const n = Number(bytes);
+  if (n === 0) {
+    return "0 B";
+  }
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  const idx = Math.min(
+    units.length - 1,
+    Math.floor(Math.log(n) / Math.log(1024))
+  );
+  const value = n / Math.pow(1024, idx);
+  const digits = idx >= 3 ? 1 : idx === 2 && value < 10 ? 1 : 0;
+  return `${value.toLocaleString("pt-BR", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: digits,
+  })} ${units[idx]}`;
+}
+
 export function createFolderSvgIcon(className = "picker-item-icon") {
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
@@ -68,12 +130,16 @@ export function createActivityRow(item, includeDate) {
   const tr = document.createElement("tr");
 
   const tdTime = document.createElement("td");
-  tdTime.className = "mono";
+  tdTime.className = "mono activity-col-time";
   tdTime.textContent = includeDate
     ? formatDateTime(item.timestamp)
     : formatTime(item.timestamp);
+  if (item.timestamp) {
+    tdTime.title = formatDateTime(item.timestamp);
+  }
 
   const tdAction = document.createElement("td");
+  tdAction.className = "activity-col-action";
   const tag = document.createElement("span");
   const safeAction = (item.action || "info").replace(/[^a-z0-9_]/gi, "");
   tag.className = `action-tag action-${safeAction}`;
@@ -81,6 +147,8 @@ export function createActivityRow(item, includeDate) {
   tdAction.appendChild(tag);
 
   const tdPath = document.createElement("td");
+  tdPath.className = "activity-col-path";
+  const rawPath = item.path || "";
   const accounts = getAccountsList(state.status);
   if (item.account_email && accounts.length > 1) {
     const pathWrap = document.createElement("div");
@@ -89,20 +157,35 @@ export function createActivityRow(item, includeDate) {
     const acctBadge = document.createElement("span");
     acctBadge.className = "activity-account-badge";
     acctBadge.textContent = item.account_email;
+    acctBadge.title = item.account_email;
+
+    const prefix = `${item.account_email}/`;
+    const strippedPath = rawPath.startsWith(prefix)
+      ? rawPath.slice(prefix.length)
+      : rawPath;
 
     const pathText = document.createElement("span");
-    pathText.className = "mono";
-    pathText.textContent = item.path || "—";
+    pathText.className = "mono activity-path-text";
+    pathText.textContent = strippedPath
+      ? smartTruncatePath(strippedPath, 54)
+      : "—";
+    pathText.title = rawPath || "—";
 
     pathWrap.append(acctBadge, pathText);
     tdPath.appendChild(pathWrap);
   } else {
-    tdPath.className = "mono";
-    tdPath.textContent = item.path || "—";
+    tdPath.classList.add("mono");
+    tdPath.textContent = rawPath ? smartTruncatePath(rawPath, 54) : "—";
+    tdPath.title = rawPath || "—";
   }
 
   const tdDetail = document.createElement("td");
-  tdDetail.textContent = item.detail || "";
+  tdDetail.className = "activity-col-detail";
+  const rawDetail = item.detail || "";
+  tdDetail.textContent = rawDetail ? smartTruncate(rawDetail, 64) : "";
+  if (rawDetail) {
+    tdDetail.title = rawDetail;
+  }
 
   tr.append(tdTime, tdAction, tdPath, tdDetail);
   return tr;

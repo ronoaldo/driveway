@@ -8,13 +8,17 @@ import {
 } from "../state.js";
 import {
   createActivityRow,
+  formatBytes,
   formatDateTime,
   reconnectTargetAccount,
   renderEmptyActivityRow,
   showToast,
+  smartTruncatePath,
   syncTargetAccount,
   togglePauseTargetAccount,
 } from "../ui.js";
+
+const SVG_NS = "http://www.w3.org/2000/svg";
 
 let callbacks = {
   onNavigate: () => {},
@@ -30,6 +34,13 @@ function getElements() {
     btnOnboardCreds: document.getElementById("btn-onboard-creds"),
     btnOnboardAccount: document.getElementById("btn-onboard-account"),
     btnOnboardFolder: document.getElementById("btn-onboard-folder"),
+
+    storageCard: document.getElementById("storage-visual-card"),
+    storageCloudPanel: document.getElementById("storage-cloud-panel"),
+    storageCloudBody: document.getElementById("storage-cloud-body"),
+    storageLocalPanel: document.getElementById("storage-local-panel"),
+    storageLocalBadge: document.getElementById("storage-local-badge"),
+    storageLocalBody: document.getElementById("storage-local-body"),
 
     statusHeroCard: document.getElementById("status-hero-card"),
     statusBadge: document.getElementById("status-badge"),
@@ -66,6 +77,276 @@ function renderOnboarding(el, accounts) {
   el.stepFolder?.classList.toggle("is-done", hasFolder);
 }
 
+function inferGooglePlanLabel(limitBytes) {
+  const limit = Number(limitBytes || 0);
+  if (!Number.isFinite(limit) || limit <= 0) {
+    return "Ilimitado";
+  }
+  const gb = limit / (1024 * 1024 * 1024);
+  if (gb <= 16) {
+    return "Gratuito 15 GB";
+  }
+  if (gb <= 105) {
+    return "Google One 100 GB";
+  }
+  if (gb <= 210) {
+    return "Google One 200 GB";
+  }
+  if (gb <= 2100) {
+    return "Google One 2 TB";
+  }
+  return `Google One ${formatBytes(limit)}`;
+}
+
+function createStackedBarSvg(segments, ariaLabel) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 100 10");
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("class", "storage-bar-svg");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", ariaLabel);
+
+  const track = document.createElementNS(SVG_NS, "rect");
+  track.setAttribute("x", "0");
+  track.setAttribute("y", "0");
+  track.setAttribute("width", "100");
+  track.setAttribute("height", "10");
+  track.setAttribute("class", "storage-bar-track");
+  svg.appendChild(track);
+
+  let cursor = 0;
+  for (const seg of segments) {
+    const rawPct = Number(seg.pct || 0);
+    if (!Number.isFinite(rawPct) || rawPct <= 0 || cursor >= 100) {
+      continue;
+    }
+    const width = Math.min(100 - cursor, Math.max(0.4, rawPct));
+    const rect = document.createElementNS(SVG_NS, "rect");
+    rect.setAttribute("x", cursor.toFixed(2));
+    rect.setAttribute("y", "0");
+    rect.setAttribute("width", width.toFixed(2));
+    rect.setAttribute("height", "10");
+    rect.setAttribute("class", `storage-seg ${seg.className}`);
+    if (seg.title) {
+      const titleEl = document.createElementNS(SVG_NS, "title");
+      titleEl.textContent = seg.title;
+      rect.appendChild(titleEl);
+    }
+    svg.appendChild(rect);
+    cursor += width;
+  }
+
+  return svg;
+}
+
+function createLegendItem(dotClass, label, valueText) {
+  const item = document.createElement("span");
+  item.className = "storage-legend-item";
+
+  const dot = document.createElement("span");
+  dot.className = `storage-legend-dot ${dotClass}`;
+  dot.setAttribute("aria-hidden", "true");
+
+  const text = document.createElement("span");
+  text.textContent = valueText ? `${label}: ${valueText}` : label;
+
+  item.append(dot, text);
+  return item;
+}
+
+function renderCloudStorage(el, accounts) {
+  if (!el.storageCloudBody) {
+    return;
+  }
+  el.storageCloudBody.replaceChildren();
+
+  const showEmail = accounts.length > 1;
+  let renderedAny = false;
+
+  for (const acc of accounts) {
+    const quota = acc.storage_quota;
+    const row = document.createElement("div");
+    row.className = "storage-account-row";
+
+    const header = document.createElement("div");
+    header.className = "storage-row-header";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "storage-row-title";
+
+    if (showEmail) {
+      const emailSpan = document.createElement("strong");
+      emailSpan.className = "storage-account-email";
+      emailSpan.textContent = acc.email || acc.id;
+      emailSpan.title = acc.email || acc.id;
+      titleWrap.appendChild(emailSpan);
+    }
+
+    if (!quota || quota.usage == null) {
+      const placeholder = document.createElement("span");
+      placeholder.className = "muted storage-placeholder";
+      placeholder.textContent = showEmail
+        ? "Cota não carregada"
+        : "Cota de armazenamento ainda não carregada.";
+      if (showEmail) {
+        header.append(titleWrap, placeholder);
+        row.appendChild(header);
+      } else {
+        row.appendChild(placeholder);
+      }
+      el.storageCloudBody.appendChild(row);
+      renderedAny = true;
+      continue;
+    }
+
+    const limit = Number(quota.limit || 0);
+    const usage = Math.max(0, Number(quota.usage || 0));
+    const drive = Math.max(0, Number(quota.usage_in_drive || 0));
+    const trash = Math.max(0, Number(quota.usage_in_drive_trash || 0));
+    const other = Math.max(0, usage - drive - trash);
+    const free = limit > 0 ? Math.max(0, limit - usage) : 0;
+
+    const planPill = document.createElement("span");
+    planPill.className = "storage-plan-pill";
+    planPill.textContent = inferGooglePlanLabel(limit);
+    titleWrap.appendChild(planPill);
+
+    const usageText = document.createElement("span");
+    usageText.className = "storage-usage-text tabular-nums";
+    usageText.textContent =
+      limit > 0
+        ? `${formatBytes(usage)} de ${formatBytes(limit)}`
+        : `${formatBytes(usage)} usados`;
+
+    header.append(titleWrap, usageText);
+
+    const denom = limit > 0 ? limit : usage > 0 ? usage : 1;
+    const segments = [
+      {
+        pct: (drive / denom) * 100,
+        className: "seg-google-drive",
+        title: `Google Drive: ${formatBytes(drive)}`,
+      },
+      {
+        pct: (other / denom) * 100,
+        className: "seg-google-other",
+        title: `Outros serviços (Gmail/Fotos): ${formatBytes(other)}`,
+      },
+      {
+        pct: (trash / denom) * 100,
+        className: "seg-google-trash",
+        title: `Lixeira: ${formatBytes(trash)}`,
+      },
+    ];
+
+    const bar = createStackedBarSvg(
+      segments,
+      `Uso na nuvem: ${usageText.textContent}`
+    );
+
+    const legend = document.createElement("div");
+    legend.className = "storage-legend";
+    legend.append(
+      createLegendItem("legend-dot-drive", "Drive", formatBytes(drive)),
+      createLegendItem("legend-dot-other", "Outros", formatBytes(other)),
+      createLegendItem("legend-dot-trash", "Lixeira", formatBytes(trash))
+    );
+    if (limit > 0) {
+      legend.append(
+        createLegendItem("legend-dot-free", "Livre", formatBytes(free))
+      );
+    }
+
+    row.append(header, bar, legend);
+    el.storageCloudBody.appendChild(row);
+    renderedAny = true;
+  }
+
+  if (!renderedAny) {
+    const empty = document.createElement("p");
+    empty.className = "muted storage-placeholder";
+    empty.textContent = "Cota de armazenamento ainda não carregada.";
+    el.storageCloudBody.appendChild(empty);
+  }
+}
+
+function renderLocalStorage(el, snapshot) {
+  if (!el.storageLocalBody) {
+    return;
+  }
+  const isWarning = Boolean(snapshot && snapshot.disk_space_warning);
+  el.storageLocalPanel?.classList.toggle("is-warning", isWarning);
+  el.storageLocalBadge?.classList.toggle("hidden", !isWarning);
+
+  el.storageLocalBody.replaceChildren();
+  const ls = snapshot && snapshot.local_storage;
+  if (!ls || !Number(ls.total_bytes)) {
+    const empty = document.createElement("p");
+    empty.className = "muted storage-placeholder";
+    empty.textContent = "Informações de disco local indisponíveis.";
+    el.storageLocalBody.appendChild(empty);
+    return;
+  }
+
+  const total = Math.max(1, Number(ls.total_bytes || 0));
+  const free = Math.max(0, Number(ls.free_bytes || 0));
+  const used = Math.max(0, Number(ls.used_bytes ?? Math.max(0, total - free)));
+  const syncBytes = Math.min(used, Math.max(0, Number(ls.sync_folder_bytes || 0)));
+  const otherUsed = Math.max(0, used - syncBytes);
+
+  const header = document.createElement("div");
+  header.className = "storage-row-header";
+
+  const label = document.createElement("span");
+  label.className = "muted";
+  label.textContent = `${formatBytes(free)} livres`;
+
+  const usageText = document.createElement("span");
+  usageText.className = "storage-usage-text tabular-nums";
+  usageText.textContent = `${formatBytes(used)} de ${formatBytes(total)}`;
+
+  header.append(label, usageText);
+
+  const bar = createStackedBarSvg(
+    [
+      {
+        pct: (syncBytes / total) * 100,
+        className: "seg-local-sync",
+        title: `Pasta driveway: ${formatBytes(syncBytes)}`,
+      },
+      {
+        pct: (otherUsed / total) * 100,
+        className: "seg-local-other",
+        title: `Outros arquivos no disco: ${formatBytes(otherUsed)}`,
+      },
+    ],
+    `Disco local: ${usageText.textContent}`
+  );
+
+  const legend = document.createElement("div");
+  legend.className = "storage-legend";
+  legend.append(
+    createLegendItem("legend-dot-drive", "driveway", formatBytes(syncBytes)),
+    createLegendItem("legend-dot-local-other", "Sistema/Outros", formatBytes(otherUsed)),
+    createLegendItem("legend-dot-free", "Livre", formatBytes(free))
+  );
+
+  el.storageLocalBody.append(header, bar, legend);
+}
+
+function renderStorageCard(el, snapshot, accounts) {
+  if (!el.storageCard) {
+    return;
+  }
+  const hasAccounts = accounts.length > 0;
+  el.storageCard.classList.toggle("hidden", !hasAccounts);
+  if (!hasAccounts) {
+    return;
+  }
+  renderCloudStorage(el, accounts);
+  renderLocalStorage(el, snapshot);
+}
+
 function renderAccountsCards(el, accounts) {
   if (!el.accountsList) {
     return;
@@ -96,16 +377,22 @@ function renderAccountsCards(el, accounts) {
     const metaLine = document.createElement("span");
     metaLine.className = "account-summary-meta";
     const parts = [`Última sincronização: ${formatDateTime(acc.last_sync_at)}`];
+    const fullParts = [...parts];
     if (acc.pending_count > 0) {
-      parts.push(`${acc.pending_count} pendente(s)`);
+      const pendingText = `${acc.pending_count} pendente(s)`;
+      parts.push(pendingText);
+      fullParts.push(pendingText);
     }
     if (acc.current_file) {
-      parts.push(`Atual: ${acc.current_file}`);
+      parts.push(`Atual: ${smartTruncatePath(acc.current_file, 36)}`);
+      fullParts.push(`Atual: ${acc.current_file}`);
     }
     if (acc.last_error) {
       parts.push(`Erro: ${acc.last_error}`);
+      fullParts.push(`Erro: ${acc.last_error}`);
     }
     metaLine.textContent = parts.join(" • ");
+    metaLine.title = fullParts.join(" • ");
 
     main.append(header, metaLine);
 
@@ -169,6 +456,7 @@ export function renderOverview(snapshot = state.status) {
   const hasAccounts = accounts.length > 0;
 
   el.onboardingCard?.classList.toggle("hidden", hasAccounts);
+  el.storageCard?.classList.toggle("hidden", !hasAccounts);
   el.statusHeroCard?.classList.toggle("hidden", !hasAccounts);
   el.accountsCard?.classList.toggle("hidden", !hasAccounts);
 
@@ -177,6 +465,8 @@ export function renderOverview(snapshot = state.status) {
     renderOverviewActivity();
     return;
   }
+
+  renderStorageCard(el, snapshot, accounts);
 
   const meta = STATE_META[snapshot.state] || STATE_META.unauthenticated;
   if (el.statusBadge) {
@@ -197,7 +487,11 @@ export function renderOverview(snapshot = state.status) {
     el.statusPending.textContent = String(snapshot.pending_count ?? 0);
   }
   if (el.statusLocalRoot) {
-    el.statusLocalRoot.textContent = snapshot.local_root || "—";
+    const rawRoot = snapshot.local_root || "";
+    el.statusLocalRoot.textContent = rawRoot
+      ? smartTruncatePath(rawRoot, 26)
+      : "—";
+    el.statusLocalRoot.title = rawRoot;
   }
 
   if (el.statusError) {
@@ -214,7 +508,8 @@ export function renderOverview(snapshot = state.status) {
   const total = Number(snapshot.progress_total || 0);
   const isSyncing = snapshot.state === "syncing" || total > 0;
   if (el.progressBlock) {
-    el.progressBlock.classList.toggle("hidden", !isSyncing);
+    el.progressBlock.classList.remove("hidden");
+    el.progressBlock.classList.toggle("is-idle", !isSyncing);
   }
   if (isSyncing) {
     if (el.syncProgress) {
@@ -225,8 +520,23 @@ export function renderOverview(snapshot = state.status) {
       el.statusProgressText.textContent = `${done} / ${total}`;
     }
     if (el.statusCurrentFile) {
-      el.statusCurrentFile.textContent =
-        snapshot.current_file || "Sincronização em andamento…";
+      const rawCurrent = snapshot.current_file || "";
+      el.statusCurrentFile.textContent = rawCurrent
+        ? smartTruncatePath(rawCurrent, 56)
+        : "Sincronização em andamento…";
+      el.statusCurrentFile.title = rawCurrent;
+    }
+  } else {
+    if (el.syncProgress) {
+      el.syncProgress.max = 100;
+      el.syncProgress.value = 0;
+    }
+    if (el.statusProgressText) {
+      el.statusProgressText.textContent = "0 / 0";
+    }
+    if (el.statusCurrentFile) {
+      el.statusCurrentFile.textContent = "Nenhuma transferência em andamento";
+      el.statusCurrentFile.title = "";
     }
   }
 

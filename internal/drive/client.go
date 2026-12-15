@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ronoaldo/driveway/internal/model"
 )
 
 const (
@@ -166,6 +168,12 @@ type BulkLister interface {
 // children for multiple parent folders in a single batched OR query.
 type BatchFolderLister interface {
 	ListMultiFolderChildren(ctx context.Context, folderIDs []string) ([]RemoteFile, error)
+}
+
+// QuotaClient is an optional extension of Client that queries the account's
+// Google Drive storage quota via GET /drive/v3/about.
+type QuotaClient interface {
+	AboutQuota(ctx context.Context) (model.StorageQuota, error)
 }
 
 // Option configures an HTTPClient.
@@ -357,6 +365,30 @@ func (c *HTTPClient) AboutEmail(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return resp.User.EmailAddress, nil
+}
+
+// AboutQuota returns the Google Drive cloud storage quota for the authenticated account.
+func (c *HTTPClient) AboutQuota(ctx context.Context) (model.StorageQuota, error) {
+	q := url.Values{"fields": {"storageQuota(limit,usage,usageInDrive,usageInDriveTrash)"}}
+	endpoint := c.baseURL + "/about?" + q.Encode()
+
+	var resp struct {
+		StorageQuota struct {
+			Limit             flexInt64 `json:"limit"`
+			Usage             flexInt64 `json:"usage"`
+			UsageInDrive      flexInt64 `json:"usageInDrive"`
+			UsageInDriveTrash flexInt64 `json:"usageInDriveTrash"`
+		} `json:"storageQuota"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
+		return model.StorageQuota{}, err
+	}
+	return model.StorageQuota{
+		Limit:             int64(resp.StorageQuota.Limit),
+		Usage:             int64(resp.StorageQuota.Usage),
+		UsageInDrive:      int64(resp.StorageQuota.UsageInDrive),
+		UsageInDriveTrash: int64(resp.StorageQuota.UsageInDriveTrash),
+	}, nil
 }
 
 // GetRootID resolves the real Drive file ID of the user's "My Drive" root folder.

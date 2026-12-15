@@ -1115,3 +1115,46 @@ func TestHTTPClient_ListMultiFolderChildren(t *testing.T) {
 		t.Fatalf("query = %q, want %q", gotQuery, wantQ)
 	}
 }
+
+func TestAboutQuota(t *testing.T) {
+	var gotFields string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/drive/v3/about" {
+			http.NotFound(w, r)
+			return
+		}
+		gotFields = r.URL.Query().Get("fields")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"storageQuota": {
+				"limit": "16106127360",
+				"usage": "5368709120",
+				"usageInDrive": "4294967296",
+				"usageInDriveTrash": 1073741824
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(srv)
+	q, err := c.AboutQuota(context.Background())
+	if err != nil {
+		t.Fatalf("AboutQuota: %v", err)
+	}
+	wantFields := "storageQuota(limit,usage,usageInDrive,usageInDriveTrash)"
+	if gotFields != wantFields {
+		t.Fatalf("fields = %q, want %q", gotFields, wantFields)
+	}
+	if q.Limit != 16106127360 {
+		t.Errorf("Limit = %d, want 16106127360", q.Limit)
+	}
+	if q.Usage != 5368709120 {
+		t.Errorf("Usage = %d, want 5368709120", q.Usage)
+	}
+	if q.UsageInDrive != 4294967296 {
+		t.Errorf("UsageInDrive = %d, want 4294967296", q.UsageInDrive)
+	}
+	if q.UsageInDriveTrash != 1073741824 {
+		t.Errorf("UsageInDriveTrash = %d, want 1073741824", q.UsageInDriveTrash)
+	}
+}

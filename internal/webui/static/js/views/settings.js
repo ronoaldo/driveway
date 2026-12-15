@@ -46,6 +46,7 @@ function getElements() {
     credentialsPathHint: document.getElementById("credentials-path-hint"),
 
     dirtyBar: document.getElementById("settings-dirty-bar"),
+    dirtySummary: document.getElementById("settings-dirty-summary"),
     btnDiscard: document.getElementById("btn-discard-settings"),
     btnSave: document.getElementById("btn-save-settings"),
   };
@@ -117,7 +118,21 @@ function updateSettingsDirtyBar() {
   if (!el.dirtyBar) {
     return;
   }
-  el.dirtyBar.classList.toggle("hidden", !hasPendingSettingsChanges());
+  const dirty = hasPendingSettingsChanges();
+  el.dirtyBar.classList.remove("hidden");
+  el.dirtyBar.classList.toggle("is-dirty", dirty);
+
+  if (el.btnSave) {
+    el.btnSave.disabled = !dirty;
+  }
+  if (el.btnDiscard) {
+    el.btnDiscard.classList.toggle("hidden", !dirty);
+  }
+  if (el.dirtySummary) {
+    el.dirtySummary.textContent = dirty
+      ? "Alterações não salvas — clique em Salvar para aplicar"
+      : "Todas as alterações salvas";
+  }
 }
 
 export async function saveConfigPatch(patch, successMsg) {
@@ -533,4 +548,6 @@ export function initSettings(opts = {}) {
       showToast(`Erro ao importar credenciais: ${err.message}`, "error");
     }
   });
+
+  updateSettingsDirtyBar();
 }

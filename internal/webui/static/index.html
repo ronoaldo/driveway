@@ -113,6 +113,36 @@
           </div>
         </article>
 
+        <article id="storage-visual-card" class="card storage-card hidden">
+          <div class="card-header">
+            <div>
+              <h2>Armazenamento</h2>
+              <p class="muted">Uso de espaço na nuvem Google e no disco local.</p>
+            </div>
+          </div>
+
+          <div class="storage-grid">
+            <div id="storage-cloud-panel" class="storage-panel">
+              <div class="storage-panel-header">
+                <h3>Armazenamento Google (Nuvem)</h3>
+              </div>
+              <div id="storage-cloud-body" class="storage-panel-body">
+                <p class="muted storage-placeholder">Cota de armazenamento ainda não carregada.</p>
+              </div>
+            </div>
+
+            <div id="storage-local-panel" class="storage-panel">
+              <div class="storage-panel-header">
+                <h3>Disco Local</h3>
+                <span id="storage-local-badge" class="badge badge-warning hidden">Espaço baixo</span>
+              </div>
+              <div id="storage-local-body" class="storage-panel-body">
+                <p class="muted storage-placeholder">Informações de disco local indisponíveis.</p>
+              </div>
+            </div>
+          </div>
+        </article>
+
         <article id="status-hero-card" class="card status-hero-card">
           <div class="card-header">
             <div>
@@ -139,10 +169,10 @@
             </div>
           </div>
 
-          <div id="progress-block" class="progress-block hidden">
+          <div id="progress-block" class="progress-block is-idle">
             <div class="progress-header">
               <span id="status-current-file" class="muted">Nenhuma transferência em andamento</span>
-              <span id="status-progress-text" class="mono muted">0 / 0</span>
+              <span id="status-progress-text" class="mono muted tabular-nums">0 / 0</span>
             </div>
             <progress id="sync-progress" class="progress-bar" value="0" max="100"></progress>
           </div>
@@ -174,7 +204,7 @@
           </div>
 
           <div class="table-wrap">
-            <table class="activity-table">
+            <table class="activity-table activity-table-compact">
               <thead>
                 <tr>
                   <th>Horário</th>
@@ -270,10 +300,13 @@
         </article>
 
         <div id="folders-dirty-bar" class="dirty-bar hidden" role="region" aria-label="Alterações pendentes de pastas">
-          <span id="folders-dirty-summary" class="dirty-bar-text">Alterações não aplicadas</span>
+          <div class="dirty-bar-status">
+            <span class="dirty-dot" aria-hidden="true"></span>
+            <span id="folders-dirty-summary" class="dirty-bar-text">Seleção aplicada — todas as alterações salvas</span>
+          </div>
           <div class="btn-row">
-            <button type="button" id="btn-discard-folders" class="btn btn-secondary">Descartar</button>
-            <button type="button" id="btn-apply-folders" class="btn btn-primary">Aplicar Seleção</button>
+            <button type="button" id="btn-discard-folders" class="btn btn-secondary hidden">Descartar</button>
+            <button type="button" id="btn-apply-folders" class="btn btn-primary" disabled>Aplicar Seleção</button>
           </div>
         </div>
       </section>
@@ -323,7 +356,7 @@
           </div>
 
           <div class="table-wrap">
-            <table class="activity-table">
+            <table class="activity-table activity-table-full">
               <thead>
                 <tr>
                   <th>Horário</th>
@@ -490,11 +523,14 @@
           </div>
         </details>
 
-        <div id="settings-dirty-bar" class="dirty-bar hidden" role="region" aria-label="Alterações pendentes de configurações">
-          <span class="dirty-bar-text">Você tem alterações não salvas</span>
+        <div id="settings-dirty-bar" class="dirty-bar" role="region" aria-label="Alterações pendentes de configurações">
+          <div class="dirty-bar-status">
+            <span class="dirty-dot" aria-hidden="true"></span>
+            <span id="settings-dirty-summary" class="dirty-bar-text">Todas as alterações salvas</span>
+          </div>
           <div class="btn-row">
-            <button type="button" id="btn-discard-settings" class="btn btn-secondary">Descartar</button>
-            <button type="button" id="btn-save-settings" class="btn btn-primary">Salvar Preferências</button>
+            <button type="button" id="btn-discard-settings" class="btn btn-secondary hidden">Descartar</button>
+            <button type="button" id="btn-save-settings" class="btn btn-primary" disabled>Salvar Preferências</button>
           </div>
         </div>
       </section>

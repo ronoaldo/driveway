@@ -23,11 +23,12 @@ import (
 )
 
 const (
-	mimeFolder       = "application/vnd.google-apps.folder"
-	mimeShortcut     = "application/vnd.google-apps.shortcut"
-	googleAppsPrefix = "application/vnd.google-apps."
-	defaultEmail     = "esposa@example.com"
-	defaultPageSize  = 100
+	mimeFolder               = "application/vnd.google-apps.folder"
+	mimeShortcut             = "application/vnd.google-apps.shortcut"
+	googleAppsPrefix         = "application/vnd.google-apps."
+	defaultEmail             = "esposa@example.com"
+	defaultPageSize          = 100
+	defaultStorageQuotaLimit = int64(16106127360) // 15 GiB
 )
 
 // Options configures a fake Drive handler or server.
@@ -1066,10 +1067,27 @@ func (s *Server) handleAbout(w http.ResponseWriter, _ *http.Request, accountEmai
 	s.mu.RLock()
 	acc := s.accounts[accountEmail]
 	email := accountEmail
+	var usageInDrive, usageInDriveTrash int64
 	if acc != nil {
 		email = acc.email
+		for _, f := range acc.files {
+			if f.MimeType == mimeFolder || f.MimeType == mimeShortcut {
+				continue
+			}
+			sz := f.Size
+			if sz == 0 && len(f.Content) > 0 {
+				sz = int64(len(f.Content))
+			}
+			if f.Trashed {
+				usageInDriveTrash += sz
+			} else {
+				usageInDrive += sz
+			}
+		}
 	}
 	s.mu.RUnlock()
+
+	usage := usageInDrive + usageInDriveTrash
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"kind": "drive#about",
@@ -1077,6 +1095,12 @@ func (s *Server) handleAbout(w http.ResponseWriter, _ *http.Request, accountEmai
 			"kind":         "drive#user",
 			"displayName":  "Fake Drive User",
 			"emailAddress": email,
+		},
+		"storageQuota": map[string]any{
+			"limit":             strconv.FormatInt(defaultStorageQuotaLimit, 10),
+			"usage":             strconv.FormatInt(usage, 10),
+			"usageInDrive":      strconv.FormatInt(usageInDrive, 10),
+			"usageInDriveTrash": strconv.FormatInt(usageInDriveTrash, 10),
 		},
 	})
 }

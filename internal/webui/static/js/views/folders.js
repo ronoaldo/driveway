@@ -6,7 +6,7 @@ import {
   getAccountSyncSettings,
   state,
 } from "../state.js";
-import { reconnectTargetAccount, showToast } from "../ui.js";
+import { reconnectTargetAccount, showToast, smartTruncate } from "../ui.js";
 
 let callbacks = {
   onConfigUpdated: () => {},
@@ -215,10 +215,27 @@ function updateDirtyBar() {
   if (!el.dirtyBar) {
     return;
   }
-  const dirty = hasPendingSelectionChanges();
-  el.dirtyBar.classList.toggle("hidden", !dirty);
+  const hasAccount = getAccountsList(state.status).length > 0;
+  el.dirtyBar.classList.toggle("hidden", !hasAccount);
+  if (!hasAccount) {
+    return;
+  }
 
-  if (!dirty || !el.dirtySummary) {
+  const dirty = hasPendingSelectionChanges();
+  el.dirtyBar.classList.toggle("is-dirty", dirty);
+
+  if (el.btnApply) {
+    el.btnApply.disabled = !dirty;
+  }
+  if (el.btnDiscard) {
+    el.btnDiscard.classList.toggle("hidden", !dirty);
+  }
+
+  if (!el.dirtySummary) {
+    return;
+  }
+  if (!dirty) {
+    el.dirtySummary.textContent = "Seleção aplicada — todas as alterações salvas";
     return;
   }
 
@@ -352,6 +369,20 @@ function buildSelectedFolderEntry(folder, isSharedSection, currentPath, recursiv
   };
 }
 
+function renderTreeStatusNode(container, text) {
+  if (!container) {
+    return;
+  }
+  container.replaceChildren();
+  const wrap = document.createElement("div");
+  wrap.className = "tree-children";
+  const msg = document.createElement("p");
+  msg.className = "tree-status-node muted";
+  msg.textContent = text;
+  wrap.appendChild(msg);
+  container.appendChild(wrap);
+}
+
 function renderFolderBranch(
   container,
   folders,
@@ -365,14 +396,16 @@ function renderFolderBranch(
   }
   container.replaceChildren();
   if (!folders.length) {
-    const empty = document.createElement("p");
-    empty.className = "muted";
-    empty.textContent = isNested
-      ? "Sem subpastas."
-      : isSharedSection
-      ? "Nenhuma pasta compartilhada encontrada."
-      : "Nenhuma pasta encontrada na raiz do Meu Drive.";
-    container.appendChild(empty);
+    if (isNested) {
+      renderTreeStatusNode(container, "Sem subpastas.");
+    } else {
+      const empty = document.createElement("p");
+      empty.className = "muted";
+      empty.textContent = isSharedSection
+        ? "Nenhuma pasta compartilhada encontrada."
+        : "Nenhuma pasta encontrada na raiz do Meu Drive.";
+      container.appendChild(empty);
+    }
     return;
   }
 
@@ -442,7 +475,7 @@ function renderFolderBranch(
         childrenWrap.classList.remove("hidden");
 
         if (!loaded) {
-          childrenWrap.textContent = "Carregando…";
+          renderTreeStatusNode(childrenWrap, "Carregando…");
           try {
             const qs = new URLSearchParams({
               parent_id: folder.drive_id,
@@ -479,7 +512,7 @@ function renderFolderBranch(
             applyFolderSearch();
             loaded = true;
           } catch (err) {
-            childrenWrap.textContent = `Falha ao carregar: ${err.message}`;
+            renderTreeStatusNode(childrenWrap, `Falha ao carregar: ${err.message}`);
           }
         }
       });
@@ -509,7 +542,9 @@ function renderFolderBranch(
     });
 
     const nameSpan = document.createElement("span");
-    nameSpan.textContent = folder.name;
+    nameSpan.className = "tree-folder-name";
+    nameSpan.textContent = smartTruncate(folder.name || "", 44);
+    nameSpan.title = folder.name || "";
 
     label.append(cb, nameSpan);
     if (inherited) {
@@ -678,12 +713,12 @@ async function commitFolderSelection(trashUnselected) {
     showToast(`Erro ao aplicar seleção: ${err.message}`, "error");
   } finally {
     if (el.btnApply) {
-      el.btnApply.disabled = false;
-      el.btnApply.textContent = prevApplyLabel || "Aplicar alterações";
+      el.btnApply.textContent = prevApplyLabel || "Aplicar Seleção";
     }
     if (el.btnDiscard) {
       el.btnDiscard.disabled = false;
     }
+    updateDirtyBar();
   }
 }
 

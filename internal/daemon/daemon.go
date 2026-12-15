@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/ronoaldo/driveway/internal/audit"
@@ -39,6 +41,9 @@ const (
 	maxActivityLimit     = 1000
 	maxActivityOffset    = 100000
 	kvAccountEmail       = "account_email"
+	storageQuotaTTL      = 5 * time.Minute
+	storageQuotaTimeout  = 10 * time.Second
+	localFolderSizeTTL   = 2 * time.Minute
 )
 
 // ErrRestartRequested is returned by Daemon.Start when the daemon exited cleanly
@@ -64,15 +69,37 @@ type Options struct {
 }
 
 type accountRuntime struct {
-	id          string
-	mu          sync.RWMutex
-	email       string
-	authMgr     *auth.Manager
-	store       *store.Store
-	storeClosed bool
-	engine      *syncer.Engine
-	cancel      context.CancelFunc
-	done        chan struct{}
+	id             string
+	mu             sync.RWMutex
+	email          string
+	authMgr        *auth.Manager
+	store          *store.Store
+	storeClosed    bool
+	engine         *syncer.Engine
+	cancel         context.CancelFunc
+	done           chan struct{}
+	quota          *model.StorageQuota
+	quotaFetchedAt time.Time
+	quotaFetching  bool
+}
+
+func (rt *accountRuntime) getStorageQuota() *model.StorageQuota {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if rt.quota == nil {
+		return nil
+	}
+	cp := *rt.quota
+	return &cp
+}
+
+func (rt *accountRuntime) setStorageQuota(q model.StorageQuota, fetchedAt time.Time) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	cp := q
+	rt.quota = &cp
+	rt.quotaFetchedAt = fetchedAt
+	rt.quotaFetching = false
 }
 
 func (rt *accountRuntime) getEmail() string {
@@ -173,6 +200,11 @@ type Daemon struct {
 
 	configMu         sync.Mutex
 	fallbackMu       sync.RWMutex
+	localStorageMu   sync.RWMutex
+	localSyncBytes   int64
+	localSyncRoot    string
+	localSyncAt      time.Time
+	localSyncRunning bool
 	mu               sync.RWMutex
 	cfg              model.Config
 	creds            *auth.Credentials
@@ -946,6 +978,7 @@ func (d *Daemon) completeAuthFlow(ctx context.Context, tempAuthMgr *auth.Manager
 		d.configMu.Unlock()
 		dup.engine.SetDriveClient(driveClient, dupEmail)
 		dup.engine.TriggerSync()
+		d.refreshAccountQuotaAsync(dup, true)
 		d.broadcastStatusSnapshot()
 		return nil
 	}
@@ -965,6 +998,7 @@ func (d *Daemon) completeAuthFlow(ctx context.Context, tempAuthMgr *auth.Manager
 		d.startAccountEngine(rt)
 	}
 	rt.engine.TriggerSync()
+	d.refreshAccountQuotaAsync(rt, true)
 	d.broadcastStatusSnapshot()
 	return nil
 }
@@ -1446,6 +1480,16 @@ func (d *Daemon) newAccountEngine(accountID string, emailFn func() string, cfg m
 				d.broadcastStatusSnapshot()
 				return
 			}
+			if snap.State == model.StateIdle && snap.LastSyncAt != nil {
+				d.mu.RLock()
+				rt := d.accounts[accountID]
+				lr := d.cfg.LocalRoot
+				d.mu.RUnlock()
+				if rt != nil {
+					d.refreshAccountQuotaAsync(rt, false)
+				}
+				d.refreshLocalFolderSizeAsync(lr, false)
+			}
 			d.broadcastStatusFor(accountID, &snap)
 		},
 		OnActivity: func(act model.ActivityEntry) {
@@ -1479,6 +1523,10 @@ func (d *Daemon) startAccountEngine(rt *accountRuntime) {
 			log.Printf("daemon: engine da conta %s encerrou com erro: %v", rt.id, err)
 		}
 	}()
+
+	if rt.getAuthMgr() != nil {
+		d.refreshAccountQuotaAsync(rt, false)
+	}
 }
 
 func (d *Daemon) attachExistingAuth(ctx context.Context) {
@@ -1765,6 +1813,7 @@ func (d *Daemon) buildStatusSnapshot(ctx context.Context, overrideID string, ove
 		LocalRoot:       localRoot,
 		WebUIURL:        webURL,
 		HasCredentials:  hasCreds,
+		LocalStorage:    d.computeLocalStorageInfo(localRoot),
 		AutostartOn:     d.autostartMgr.IsEnabled(),
 		UpdateAvailable: d.updateAvailable.Load(),
 		Accounts:        make([]model.AccountStatus, 0, len(rts)),
@@ -2226,9 +2275,143 @@ func buildAccountStatus(rt *accountRuntime, acctCfg model.AccountConfig, engSnap
 		DiskSpaceWarning:       engSnap.DiskSpaceWarning,
 		EstimatedDownloadBytes: engSnap.EstimatedDownloadBytes,
 		AvailableDiskBytes:     engSnap.AvailableDiskBytes,
+		StorageQuota:           rt.getStorageQuota(),
 		SyncAllMyDrive:         acctCfg.SyncAllMyDrive,
 		SyncRootFiles:          acctCfg.SyncRootFiles,
 	}
+}
+
+func (d *Daemon) nowTime() time.Time {
+	if d.opts.Now != nil {
+		return d.opts.Now()
+	}
+	return time.Now()
+}
+
+func (d *Daemon) refreshAccountQuotaAsync(rt *accountRuntime, force bool) {
+	if rt == nil {
+		return
+	}
+	now := d.nowTime()
+	rt.mu.Lock()
+	if rt.quotaFetching || (!force && !rt.quotaFetchedAt.IsZero() && now.Sub(rt.quotaFetchedAt) < storageQuotaTTL) {
+		rt.mu.Unlock()
+		return
+	}
+	authMgr := rt.authMgr
+	if authMgr == nil {
+		rt.mu.Unlock()
+		return
+	}
+	d.mu.RLock()
+	runCtx := d.runCtx
+	stopping := d.stopping
+	d.mu.RUnlock()
+	if stopping || runCtx == nil {
+		rt.mu.Unlock()
+		return
+	}
+	rt.quotaFetching = true
+	rt.mu.Unlock()
+
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		qCtx, cancel := context.WithTimeout(runCtx, storageQuotaTimeout)
+		defer cancel()
+
+		client := d.newDriveClient(authMgr)
+		q, err := client.AboutQuota(qCtx)
+		if err != nil {
+			rt.mu.Lock()
+			rt.quotaFetching = false
+			rt.mu.Unlock()
+			return
+		}
+		rt.setStorageQuota(q, d.nowTime())
+		d.broadcastStatusSnapshot()
+	}()
+}
+
+func (d *Daemon) computeLocalStorageInfo(localRoot string) *model.LocalStorageInfo {
+	if localRoot == "" {
+		return nil
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(localRoot, &st); err != nil {
+		if err2 := syscall.Statfs(filepath.Dir(localRoot), &st); err2 != nil {
+			return nil
+		}
+	}
+	total := int64(st.Blocks) * int64(st.Bsize)
+	free := int64(st.Bavail) * int64(st.Bsize)
+	used := total - free
+	if used < 0 {
+		used = 0
+	}
+
+	now := d.nowTime()
+	d.localStorageMu.RLock()
+	syncBytes := d.localSyncBytes
+	stale := d.localSyncRoot != localRoot || d.localSyncAt.IsZero() || now.Sub(d.localSyncAt) >= localFolderSizeTTL
+	d.localStorageMu.RUnlock()
+
+	if stale {
+		d.refreshLocalFolderSizeAsync(localRoot, false)
+	}
+
+	return &model.LocalStorageInfo{
+		TotalBytes:      total,
+		FreeBytes:       free,
+		UsedBytes:       used,
+		SyncFolderBytes: syncBytes,
+	}
+}
+
+func (d *Daemon) refreshLocalFolderSizeAsync(localRoot string, force bool) {
+	if localRoot == "" {
+		return
+	}
+	now := d.nowTime()
+	d.localStorageMu.Lock()
+	if d.localSyncRunning || (!force && d.localSyncRoot == localRoot && !d.localSyncAt.IsZero() && now.Sub(d.localSyncAt) < localFolderSizeTTL) {
+		d.localStorageMu.Unlock()
+		return
+	}
+	d.mu.RLock()
+	runCtx := d.runCtx
+	stopping := d.stopping
+	d.mu.RUnlock()
+	if stopping || runCtx == nil {
+		d.localStorageMu.Unlock()
+		return
+	}
+	d.localSyncRunning = true
+	d.localStorageMu.Unlock()
+
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		var sum int64
+		_ = filepath.WalkDir(localRoot, func(_ string, entry fs.DirEntry, err error) error {
+			if runCtx.Err() != nil {
+				return runCtx.Err()
+			}
+			if err != nil || entry.IsDir() {
+				return nil
+			}
+			if info, statErr := entry.Info(); statErr == nil && info.Mode().IsRegular() {
+				sum += info.Size()
+			}
+			return nil
+		})
+		d.localStorageMu.Lock()
+		d.localSyncBytes = sum
+		d.localSyncRoot = localRoot
+		d.localSyncAt = d.nowTime()
+		d.localSyncRunning = false
+		d.localStorageMu.Unlock()
+	}()
 }
 
 func statePriorityRank(state model.SyncState) int {

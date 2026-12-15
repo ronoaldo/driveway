@@ -738,3 +738,41 @@ func TestConcurrentAccess(t *testing.T) {
 		t.Fatalf("PatchCount(base) = %d, want 10", got)
 	}
 }
+
+func TestAboutStorageQuota(t *testing.T) {
+	srv := NewServer()
+	defer srv.Close()
+
+	srv.AddFolder("Docs", "root")
+	srv.AddFile("active.txt", "root", "text/plain", []byte("1234567890")) // 10 bytes
+	trashed := srv.AddFile("old.txt", "root", "text/plain", []byte("12345")) // 5 bytes
+	srv.TrashFileRemote(trashed.ID)
+
+	resp := doReq(t, http.MethodGet, srv.URL()+"/drive/v3/about?fields=storageQuota(limit,usage,usageInDrive,usageInDriveTrash)", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("about status = %d: %s", resp.StatusCode, string(readAllBody(t, resp)))
+	}
+	var out struct {
+		StorageQuota struct {
+			Limit             string `json:"limit"`
+			Usage             string `json:"usage"`
+			UsageInDrive      string `json:"usageInDrive"`
+			UsageInDriveTrash string `json:"usageInDriveTrash"`
+		} `json:"storageQuota"`
+	}
+	if err := json.Unmarshal(readAllBody(t, resp), &out); err != nil {
+		t.Fatalf("unmarshal about: %v", err)
+	}
+	if out.StorageQuota.Limit != "16106127360" {
+		t.Errorf("limit = %q, want 16106127360", out.StorageQuota.Limit)
+	}
+	if out.StorageQuota.UsageInDrive != "10" {
+		t.Errorf("usageInDrive = %q, want 10", out.StorageQuota.UsageInDrive)
+	}
+	if out.StorageQuota.UsageInDriveTrash != "5" {
+		t.Errorf("usageInDriveTrash = %q, want 5", out.StorageQuota.UsageInDriveTrash)
+	}
+	if out.StorageQuota.Usage != "15" {
+		t.Errorf("usage = %q, want 15", out.StorageQuota.Usage)
+	}
+}

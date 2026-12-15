@@ -116,44 +116,62 @@ type RemoteFolderInfo struct {
 	HasKids    bool   `json:"has_kids"`
 }
 
+// StorageQuota reports Google Drive cloud storage quota and usage in bytes.
+type StorageQuota struct {
+	Limit             int64 `json:"limit"`
+	Usage             int64 `json:"usage"`
+	UsageInDrive      int64 `json:"usage_in_drive"`
+	UsageInDriveTrash int64 `json:"usage_in_drive_trash"`
+}
+
+// LocalStorageInfo reports local filesystem capacity and synced folder usage in bytes.
+type LocalStorageInfo struct {
+	TotalBytes      int64 `json:"total_bytes"`
+	FreeBytes       int64 `json:"free_bytes"`
+	UsedBytes       int64 `json:"used_bytes"`
+	SyncFolderBytes int64 `json:"sync_folder_bytes"`
+}
+
 // AccountStatus reports the point-in-time status of a single connected Google account.
 type AccountStatus struct {
-	ID                     string     `json:"id"`
-	Email                  string     `json:"email"`
-	State                  SyncState  `json:"state"`
-	CurrentFile            string     `json:"current_file,omitempty"`
-	ProgressDone           int        `json:"progress_done"`
-	ProgressTotal          int        `json:"progress_total"`
-	PendingCount           int        `json:"pending_count"`
-	LastSyncAt             *time.Time `json:"last_sync_at,omitempty"`
-	LastError              string     `json:"last_error,omitempty"`
-	DiskSpaceWarning       bool       `json:"disk_space_warning,omitempty"`
-	EstimatedDownloadBytes int64      `json:"estimated_download_bytes,omitempty"`
-	AvailableDiskBytes     int64      `json:"available_disk_bytes,omitempty"`
-	SyncAllMyDrive         bool       `json:"sync_all_my_drive"`
-	SyncRootFiles          bool       `json:"sync_root_files"`
+	ID                     string        `json:"id"`
+	Email                  string        `json:"email"`
+	State                  SyncState     `json:"state"`
+	CurrentFile            string        `json:"current_file,omitempty"`
+	ProgressDone           int           `json:"progress_done"`
+	ProgressTotal          int           `json:"progress_total"`
+	PendingCount           int           `json:"pending_count"`
+	LastSyncAt             *time.Time    `json:"last_sync_at,omitempty"`
+	LastError              string        `json:"last_error,omitempty"`
+	DiskSpaceWarning       bool          `json:"disk_space_warning,omitempty"`
+	EstimatedDownloadBytes int64         `json:"estimated_download_bytes,omitempty"`
+	AvailableDiskBytes     int64         `json:"available_disk_bytes,omitempty"`
+	StorageQuota           *StorageQuota `json:"storage_quota,omitempty"`
+	SyncAllMyDrive         bool          `json:"sync_all_my_drive"`
+	SyncRootFiles          bool          `json:"sync_root_files"`
 }
 
 // StatusSnapshot is the point-in-time daemon status broadcast to CLI, Tray, and Web UI.
 type StatusSnapshot struct {
-	State                  SyncState       `json:"state"`
-	AccountEmail           string          `json:"account_email"`
-	LocalRoot              string          `json:"local_root"`
-	WebUIURL               string          `json:"webui_url"`
-	HasCredentials         bool            `json:"has_credentials"`
-	CurrentFile            string          `json:"current_file"`
-	ProgressDone           int             `json:"progress_done"`
-	ProgressTotal          int             `json:"progress_total"`
-	PendingCount           int             `json:"pending_count"`
-	LastSyncAt             *time.Time      `json:"last_sync_at,omitempty"`
-	LastError              string          `json:"last_error,omitempty"`
-	DiskSpaceWarning       bool            `json:"disk_space_warning,omitempty"`
-	EstimatedDownloadBytes int64           `json:"estimated_download_bytes,omitempty"`
-	AvailableDiskBytes     int64           `json:"available_disk_bytes,omitempty"`
-	AutostartOn            bool            `json:"autostart_on"`
-	UpdateAvailable        bool            `json:"update_available,omitempty"`
-	Accounts               []AccountStatus `json:"accounts,omitempty"`
-	RecentActivity         []ActivityEntry `json:"recent_activity"`
+	State                  SyncState         `json:"state"`
+	AccountEmail           string            `json:"account_email"`
+	LocalRoot              string            `json:"local_root"`
+	WebUIURL               string            `json:"webui_url"`
+	HasCredentials         bool              `json:"has_credentials"`
+	CurrentFile            string            `json:"current_file"`
+	ProgressDone           int               `json:"progress_done"`
+	ProgressTotal          int               `json:"progress_total"`
+	PendingCount           int               `json:"pending_count"`
+	LastSyncAt             *time.Time        `json:"last_sync_at,omitempty"`
+	LastError              string            `json:"last_error,omitempty"`
+	DiskSpaceWarning       bool              `json:"disk_space_warning,omitempty"`
+	EstimatedDownloadBytes int64             `json:"estimated_download_bytes,omitempty"`
+	AvailableDiskBytes     int64             `json:"available_disk_bytes,omitempty"`
+	LocalStorage           *LocalStorageInfo `json:"local_storage,omitempty"`
+	AutostartOn            bool              `json:"autostart_on"`
+	UpdateAvailable        bool              `json:"update_available,omitempty"`
+	Accounts               []AccountStatus   `json:"accounts,omitempty"`
+	RecentActivity         []ActivityEntry   `json:"recent_activity"`
 }
 
 // ImportRequest configures importing an already-downloaded local directory into an account's sync root.
