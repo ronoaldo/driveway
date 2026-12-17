@@ -299,6 +299,8 @@ func FormatStatusSubtitle(snap model.StatusSnapshot) string {
 			return "Alerta: espaço em disco insuficiente"
 		}
 		return "Pausado"
+	case model.StateOffline:
+		return "Sem conexão (offline)"
 	case model.StateError:
 		if msg := escapeTooltipField(snap.LastError); msg != "" {
 			return fmt.Sprintf("Erro: %s", msg)

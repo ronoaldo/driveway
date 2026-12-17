@@ -1131,6 +1131,7 @@ func TestStaticAssetsPTBRAndZeroInlineStyles(t *testing.T) {
 		`id="settings-dirty-bar"`,
 		`id="btn-discard-settings"`,
 		`id="btn-save-settings"`,
+		`id="app-version-info"`,
 		`id="toast"`,
 		`id="local-picker-dialog"`,
 		`id="picker-breadcrumbs"`,
@@ -1141,11 +1142,22 @@ func TestStaticAssetsPTBRAndZeroInlineStyles(t *testing.T) {
 		}
 	}
 
-	// Verify autostart toggle is inside #view-settings.
+	// Verify autostart toggle and app version footer are inside #view-settings.
 	settingsIdx := strings.Index(indexHTML, `id="view-settings"`)
 	autostartIdx := strings.Index(indexHTML, `id="autostart-toggle"`)
 	if !(settingsIdx >= 0 && autostartIdx > settingsIdx) {
 		t.Errorf("autostart-toggle must be located inside #view-settings: settings=%d autostart=%d", settingsIdx, autostartIdx)
+	}
+	advancedIdx := strings.Index(indexHTML, `id="settings-advanced-details"`)
+	versionIdx := strings.Index(indexHTML, `id="app-version-info"`)
+	if !(advancedIdx >= 0 && versionIdx > advancedIdx) {
+		t.Errorf("app-version-info must be located after settings-advanced-details inside #view-settings: advanced=%d version=%d", advancedIdx, versionIdx)
+	}
+	if strings.Contains(indexHTML, "Ao vivo") {
+		t.Errorf("index.html should no longer contain legacy label \"Ao vivo\"")
+	}
+	if !strings.Contains(indexHTML, `id="sse-indicator"`) || !strings.Contains(indexHTML, ">Conectando…<") {
+		t.Errorf("index.html sse-indicator should start with \"Conectando…\"")
 	}
 
 	// GET /driveway.svg
@@ -1183,6 +1195,7 @@ func TestStaticAssetsPTBRAndZeroInlineStyles(t *testing.T) {
 		".subtab-bar", ".subtab-btn", ".folder-root-controls",
 		".tree-inherited-badge", ".tree-recursive-btn",
 		".action-folder_upload", ".action-folder_download", ".action-move", ".action-sync",
+		".settings-version-footer",
 	} {
 		if !strings.Contains(css, token) {
 			t.Errorf("styles.css missing expected token %q", token)
@@ -1220,6 +1233,16 @@ func TestStaticAssetsPTBRAndZeroInlineStyles(t *testing.T) {
 		}
 		if strings.Contains(strings.ToLower(js), "style=") {
 			t.Errorf("%s must not contain inline style= attributes", jsPath)
+		}
+		if jsPath == "/js/main.js" {
+			for _, label := range []string{"Conectando…", "Conectado", "Reconectando…", "Desconectado"} {
+				if !strings.Contains(js, label) {
+					t.Errorf("main.js missing expected SSE status label %q", label)
+				}
+			}
+			if strings.Contains(js, "Ao vivo") {
+				t.Errorf("main.js should no longer contain legacy label \"Ao vivo\"")
+			}
 		}
 		if jsPath == "/js/views/overview.js" {
 			if strings.Contains(js, "storage-visual-card") || strings.Contains(js, "storage-cloud-panel") || strings.Contains(js, "renderStorageCard") {

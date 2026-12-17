@@ -220,18 +220,44 @@ function switchView(viewName, options = {}) {
   }
 }
 
-function updateSseIndicator(connected) {
+const SSE_STATES = {
+  connecting: {
+    label: "Conectando…",
+    className: "sse-pill sse-connecting",
+    title: "Conectando ao serviço driveway…",
+  },
+  connected: {
+    label: "Conectado",
+    className: "sse-pill sse-connected",
+    title: "Conectado ao serviço driveway em tempo real",
+  },
+  reconnecting: {
+    label: "Reconectando…",
+    className: "sse-pill sse-disconnected",
+    title: "Conexão interrompida — tentando reconectar ao serviço driveway…",
+  },
+  disconnected: {
+    label: "Desconectado",
+    className: "sse-pill sse-disconnected",
+    title: "Desconectado do serviço driveway",
+  },
+};
+
+function updateSseIndicator(status) {
   const indicator = document.getElementById("sse-indicator");
   if (!indicator) {
     return;
   }
-  if (connected) {
-    indicator.textContent = "Ao vivo";
-    indicator.className = "sse-pill sse-connected";
-  } else {
-    indicator.textContent = "Reconectando…";
-    indicator.className = "sse-pill sse-disconnected";
-  }
+  const key =
+    typeof status === "boolean"
+      ? status
+        ? "connected"
+        : "reconnecting"
+      : status;
+  const meta = SSE_STATES[key] || SSE_STATES.disconnected;
+  indicator.textContent = meta.label;
+  indicator.className = meta.className;
+  indicator.title = meta.title;
 }
 
 function connectEvents() {
@@ -243,12 +269,13 @@ function connectEvents() {
     state.eventSource.close();
   }
 
+  updateSseIndicator("connecting");
   const es = new EventSource("/api/v1/events");
   state.eventSource = es;
 
   es.onopen = () => {
     state.sseReconnectDelay = 1000;
-    updateSseIndicator(true);
+    updateSseIndicator("connected");
     if (state.restarting) {
       state.restarting = false;
       window.location.reload();
@@ -256,11 +283,13 @@ function connectEvents() {
   };
 
   es.onerror = () => {
-    updateSseIndicator(false);
     if (es.readyState === EventSource.CLOSED) {
+      updateSseIndicator("disconnected");
       const delay = state.sseReconnectDelay;
       state.sseReconnectDelay = Math.min(delay * 2, 15000);
       state.sseReconnectTimer = setTimeout(connectEvents, delay);
+    } else {
+      updateSseIndicator("reconnecting");
     }
   };
 

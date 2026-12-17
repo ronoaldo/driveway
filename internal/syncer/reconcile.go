@@ -26,6 +26,7 @@ import (
 	"github.com/ronoaldo/driveway/internal/drive"
 	"github.com/ronoaldo/driveway/internal/fsutil"
 	"github.com/ronoaldo/driveway/internal/model"
+	"github.com/ronoaldo/driveway/internal/netcheck"
 	"github.com/ronoaldo/driveway/internal/store"
 )
 
@@ -39,9 +40,10 @@ const (
 )
 
 type itemError struct {
-	Key     string
-	RelPath string
-	Err     error
+	Key              string
+	RelPath          string
+	Err              error
+	TransientNetwork bool
 }
 
 type reconcileResult struct {
@@ -321,12 +323,16 @@ func (r *reconciler) recordItemError(key, relPath string, err error) {
 	if err == nil {
 		return
 	}
+	transient := netcheck.IsTransientNetworkError(err)
 	r.itemErrors = append(r.itemErrors, itemError{
-		Key:     key,
-		RelPath: relPath,
-		Err:     err,
+		Key:              key,
+		RelPath:          relPath,
+		Err:              err,
+		TransientNetwork: transient,
 	})
-	r.recordActivity("error", relPath, err.Error())
+	if !transient {
+		r.recordActivity("error", relPath, err.Error())
+	}
 }
 
 func (r *reconciler) markSucceeded(key string) {

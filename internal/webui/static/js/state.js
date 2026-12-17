@@ -14,6 +14,11 @@ export const STATE_META = {
     badgeClass: "badge-paused",
     summary: "A sincronização automática está pausada.",
   },
+  offline: {
+    label: "Offline",
+    badgeClass: "badge-paused",
+    summary: "Sem conexão com a rede. Aguardando conectividade para sincronizar.",
+  },
   error: {
     label: "Erro",
     badgeClass: "badge-error",

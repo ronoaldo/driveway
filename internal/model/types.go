@@ -37,6 +37,7 @@ const (
 	StateIdle    SyncState = "idle"
 	StateSyncing SyncState = "syncing"
 	StatePaused  SyncState = "paused"
+	StateOffline SyncState = "offline"
 	StateError   SyncState = "error"
 	StateUnauth  SyncState = "unauthenticated"
 )
@@ -170,6 +171,9 @@ type StatusSnapshot struct {
 	LocalStorage           *LocalStorageInfo `json:"local_storage,omitempty"`
 	AutostartOn            bool              `json:"autostart_on"`
 	UpdateAvailable        bool              `json:"update_available,omitempty"`
+	Version                string            `json:"version,omitempty"`
+	Commit                 string            `json:"commit,omitempty"`
+	BuildDate              string            `json:"build_date,omitempty"`
 	Accounts               []AccountStatus   `json:"accounts,omitempty"`
 	RecentActivity         []ActivityEntry   `json:"recent_activity"`
 }

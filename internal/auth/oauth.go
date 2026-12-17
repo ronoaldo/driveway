@@ -26,6 +26,7 @@ import (
 
 	"github.com/ronoaldo/driveway/internal/fsutil"
 	"github.com/ronoaldo/driveway/internal/model"
+	"github.com/ronoaldo/driveway/internal/netcheck"
 )
 
 const (
@@ -587,71 +588,133 @@ type tokenResponse struct {
 	ErrorDescription string `json:"error_description"`
 }
 
+const (
+	maxRefreshRetries     = 2
+	refreshRetryBaseDelay = 300 * time.Millisecond
+)
+
 func (m *Manager) exchangeTokenForm(ctx context.Context, tokenURI string, form url.Values) (*Token, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURI, strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := m.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, err
+	encodedForm := form.Encode()
+	var tokenHost string
+	if u, parseErr := url.Parse(tokenURI); parseErr == nil {
+		tokenHost = u.Hostname()
 	}
 
-	var tr tokenResponse
-	unmarshalErr := json.Unmarshal(body, &tr)
+	var lastErr error
+	for attempt := 0; attempt <= maxRefreshRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if unmarshalErr == nil && tr.Error != "" {
-			if tr.Error == "invalid_grant" {
-				if tr.ErrorDescription != "" {
-					return nil, fmt.Errorf("%w: token endpoint HTTP %d: %s (%s)", ErrTokenExpired, resp.StatusCode, tr.Error, tr.ErrorDescription)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURI, strings.NewReader(encodedForm))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Accept", "application/json")
+
+		resp, err := m.httpClient.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			lastErr = err
+			if !netcheck.IsTransientNetworkError(err) || !netcheck.HasActiveNetworkInterface(tokenHost) || attempt == maxRefreshRetries {
+				return nil, err
+			}
+			if waitErr := sleepAuthWithContext(ctx, refreshRetryBaseDelay<<attempt); waitErr != nil {
+				return nil, waitErr
+			}
+			continue
+		}
+
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			if netcheck.IsTransientNetworkError(readErr) && netcheck.HasActiveNetworkInterface(tokenHost) && attempt < maxRefreshRetries {
+				if waitErr := sleepAuthWithContext(ctx, refreshRetryBaseDelay<<attempt); waitErr != nil {
+					return nil, waitErr
 				}
-				return nil, fmt.Errorf("%w: token endpoint HTTP %d: %s", ErrTokenExpired, resp.StatusCode, tr.Error)
+				continue
 			}
-			if tr.ErrorDescription != "" {
-				return nil, fmt.Errorf("token endpoint HTTP %d: %s (%s)", resp.StatusCode, tr.Error, tr.ErrorDescription)
+			return nil, readErr
+		}
+
+		var tr tokenResponse
+		unmarshalErr := json.Unmarshal(body, &tr)
+
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			if unmarshalErr == nil && tr.Error != "" {
+				if tr.Error == "invalid_grant" {
+					if tr.ErrorDescription != "" {
+						return nil, fmt.Errorf("%w: token endpoint HTTP %d: %s (%s)", ErrTokenExpired, resp.StatusCode, tr.Error, tr.ErrorDescription)
+					}
+					return nil, fmt.Errorf("%w: token endpoint HTTP %d: %s", ErrTokenExpired, resp.StatusCode, tr.Error)
+				}
+				if tr.ErrorDescription != "" {
+					return nil, fmt.Errorf("token endpoint HTTP %d: %s (%s)", resp.StatusCode, tr.Error, tr.ErrorDescription)
+				}
+				return nil, fmt.Errorf("token endpoint HTTP %d: %s", resp.StatusCode, tr.Error)
 			}
-			return nil, fmt.Errorf("token endpoint HTTP %d: %s", resp.StatusCode, tr.Error)
+			if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) && attempt < maxRefreshRetries {
+				msg := strings.TrimSpace(string(body))
+				if len(msg) > maxTokenErrorBodySize {
+					msg = msg[:maxTokenErrorBodySize] + "..."
+				}
+				lastErr = fmt.Errorf("token endpoint HTTP %d: %s", resp.StatusCode, msg)
+				if waitErr := sleepAuthWithContext(ctx, refreshRetryBaseDelay<<attempt); waitErr != nil {
+					return nil, waitErr
+				}
+				continue
+			}
+			msg := strings.TrimSpace(string(body))
+			if len(msg) > maxTokenErrorBodySize {
+				msg = msg[:maxTokenErrorBodySize] + "..."
+			}
+			return nil, fmt.Errorf("token endpoint HTTP %d: %s", resp.StatusCode, msg)
 		}
-		msg := strings.TrimSpace(string(body))
-		if len(msg) > maxTokenErrorBodySize {
-			msg = msg[:maxTokenErrorBodySize] + "..."
+		if unmarshalErr != nil {
+			return nil, fmt.Errorf("token endpoint invalid JSON response: %w", unmarshalErr)
 		}
-		return nil, fmt.Errorf("token endpoint HTTP %d: %s", resp.StatusCode, msg)
-	}
-	if unmarshalErr != nil {
-		return nil, fmt.Errorf("token endpoint invalid JSON response: %w", unmarshalErr)
+
+		if tr.AccessToken == "" {
+			return nil, errors.New("token endpoint returned empty access_token")
+		}
+
+		tokenType := tr.TokenType
+		if tokenType == "" {
+			tokenType = "Bearer"
+		}
+
+		var expiry time.Time
+		if tr.ExpiresIn > 0 {
+			expiry = m.now().Add(time.Duration(tr.ExpiresIn) * time.Second).UTC()
+		}
+
+		return &Token{
+			AccessToken:  tr.AccessToken,
+			RefreshToken: tr.RefreshToken,
+			TokenType:    tokenType,
+			Expiry:       expiry,
+		}, nil
 	}
 
-	if tr.AccessToken == "" {
-		return nil, errors.New("token endpoint returned empty access_token")
-	}
+	return nil, lastErr
+}
 
-	tokenType := tr.TokenType
-	if tokenType == "" {
-		tokenType = "Bearer"
+func sleepAuthWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
 	}
-
-	var expiry time.Time
-	if tr.ExpiresIn > 0 {
-		expiry = m.now().Add(time.Duration(tr.ExpiresIn) * time.Second).UTC()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-
-	return &Token{
-		AccessToken:  tr.AccessToken,
-		RefreshToken: tr.RefreshToken,
-		TokenType:    tokenType,
-		Expiry:       expiry,
-	}, nil
 }
 
 func buildAuthURL(creds Credentials, redirectURI, state, challenge, loginHint string) (string, error) {

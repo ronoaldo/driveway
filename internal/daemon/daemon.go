@@ -54,6 +54,9 @@ var ErrRestartRequested = errors.New("daemon: restart requested")
 type Options struct {
 	Paths                     config.Paths
 	ExecPath                  string
+	Version                   string
+	Commit                    string
+	BuildDate                 string
 	DriveBaseURL              string
 	DriveUploadURL            string
 	WebUIAddr                 string
@@ -1853,6 +1856,9 @@ func (d *Daemon) buildStatusSnapshot(ctx context.Context, overrideID string, ove
 		LocalStorage:    d.computeLocalStorageInfo(localRoot),
 		AutostartOn:     d.autostartMgr.IsEnabled(),
 		UpdateAvailable: d.updateAvailable.Load(),
+		Version:         d.opts.Version,
+		Commit:          d.opts.Commit,
+		BuildDate:       d.opts.BuildDate,
 		Accounts:        make([]model.AccountStatus, 0, len(rts)),
 		RecentActivity:  []model.ActivityEntry{},
 	}
@@ -2471,7 +2477,7 @@ func statePriorityRank(state model.SyncState) int {
 		return 5
 	case model.StateSyncing:
 		return 4
-	case model.StatePaused:
+	case model.StatePaused, model.StateOffline:
 		return 3
 	case model.StateIdle:
 		return 2

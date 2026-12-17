@@ -333,6 +333,9 @@ Opções:
 
 	return daemon.Options{
 		Paths:             customPaths,
+		Version:           version,
+		Commit:            commit,
+		BuildDate:         buildDate,
 		DriveBaseURL:      strings.TrimSpace(*driveBaseURL),
 		DriveUploadURL:    strings.TrimSpace(*driveUploadURL),
 		WebUIAddr:         strings.TrimSpace(*webUIAddr),
@@ -1402,6 +1405,8 @@ func formatSyncStatePTBR(st model.SyncState) string {
 		return "Sincronizando"
 	case model.StatePaused:
 		return "Pausado"
+	case model.StateOffline:
+		return "Sem conexão (offline)"
 	case model.StateError:
 		return "Erro"
 	case model.StateUnauth:

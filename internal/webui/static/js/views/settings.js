@@ -49,6 +49,7 @@ function getElements() {
     dirtySummary: document.getElementById("settings-dirty-summary"),
     btnDiscard: document.getElementById("btn-discard-settings"),
     btnSave: document.getElementById("btn-save-settings"),
+    appVersionInfo: document.getElementById("app-version-info"),
   };
 }
 
@@ -294,6 +295,32 @@ export function renderSettingsAccounts(accounts = getAccountsList(state.status))
   }
 }
 
+export function renderAppVersion(snapshot = state.status) {
+  const el = getElements();
+  if (!el.appVersionInfo) {
+    return;
+  }
+  const version = (snapshot && snapshot.version) || "";
+  const commit = (snapshot && snapshot.commit) || "";
+  const buildDate = (snapshot && snapshot.build_date) || "";
+
+  if (!version) {
+    el.appVersionInfo.textContent = "driveway";
+    return;
+  }
+
+  const details = [];
+  if (commit && commit !== "none") {
+    details.push(`commit ${commit}`);
+  }
+  if (buildDate && buildDate !== "unknown") {
+    details.push(buildDate);
+  }
+  el.appVersionInfo.textContent = details.length
+    ? `Versão ${version} (${details.join(" • ")})`
+    : `Versão ${version}`;
+}
+
 export function renderSettingsStatus(snapshot = state.status) {
   const el = getElements();
   if (el.autostartToggle && snapshot) {
@@ -301,6 +328,7 @@ export function renderSettingsStatus(snapshot = state.status) {
   }
   renderCredentialsStatus();
   renderSettingsAccounts(getAccountsList(snapshot));
+  renderAppVersion(snapshot);
 }
 
 export function renderSettingsConfig(cfg = state.config) {

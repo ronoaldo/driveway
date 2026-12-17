@@ -783,3 +783,37 @@ func TestValidateHTTPURLAndRedactionAndExchangeErrors(t *testing.T) {
 		_, _ = waitFn(ctx)
 	})
 }
+
+type flakyTokenTransport struct {
+	attempts atomic.Int32
+}
+
+func (f *flakyTokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	n := f.attempts.Add(1)
+	if n == 1 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"access_token":"recovered-tok","token_type":"Bearer","expires_in":3600}`)),
+		Request:    req,
+	}, nil
+}
+
+func TestExchangeTokenForm_RetriesTransientNetworkError(t *testing.T) {
+	transport := &flakyTokenTransport{}
+	hc := &http.Client{Transport: transport}
+	mgr := NewManager(&Credentials{ClientID: "cid", AuthURI: defaultAuthURI, TokenURI: "http://127.0.0.1:9/token"}, "", hc)
+
+	tok, err := mgr.exchangeTokenForm(context.Background(), "http://127.0.0.1:9/token", url.Values{"grant_type": {"refresh_token"}})
+	if err != nil {
+		t.Fatalf("expected transient error retry to succeed, got %v", err)
+	}
+	if tok.AccessToken != "recovered-tok" {
+		t.Fatalf("AccessToken = %q, want recovered-tok", tok.AccessToken)
+	}
+	if got := transport.attempts.Load(); got != 2 {
+		t.Fatalf("attempts = %d, want 2", got)
+	}
+}

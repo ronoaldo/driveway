@@ -138,6 +138,12 @@ func TestRenderStateIconAndPixmaps(t *testing.T) {
 			}
 		}
 	}
+
+	// StateOffline must render gray identically to StatePaused to signal inactive/offline.
+	offlinePix := StateIconPixmaps(model.StateOffline)
+	if !bytes.Equal(offlinePix[1].Data, rendered48[model.StatePaused]) {
+		t.Fatalf("StateOffline 48x48 icon did not render gray matching StatePaused")
+	}
 }
 
 func TestMenuLayoutPropertiesAndEvents(t *testing.T) {
@@ -377,6 +383,11 @@ func TestFormatToolTipAllStates(t *testing.T) {
 			name:     "paused",
 			snap:     model.StatusSnapshot{State: model.StatePaused},
 			wantDesc: "Pausado",
+		},
+		{
+			name:     "offline",
+			snap:     model.StatusSnapshot{State: model.StateOffline},
+			wantDesc: "Sem conexão (offline)",
 		},
 		{
 			name:     "error with detail",

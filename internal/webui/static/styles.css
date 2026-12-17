@@ -1860,3 +1860,10 @@ code,
     width: 100%;
   }
 }
+
+.settings-version-footer {
+  display: flex;
+  justify-content: center;
+  padding: 4px 8px;
+  font-size: 0.82rem;
+}

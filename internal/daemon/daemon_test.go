@@ -523,8 +523,11 @@ func TestDaemonOfflineStartupFallsBackToCachedEmail(t *testing.T) {
 	if snap.AccountEmail != "offline@exemplo.com" {
 		t.Fatalf("expected cached AccountEmail=offline@exemplo.com, got %q", snap.AccountEmail)
 	}
-	if snap.State == model.StateUnauth {
-		t.Fatalf("expected daemon to remain authenticated offline, got %q", snap.State)
+	if snap.State == model.StateUnauth || snap.State == model.StateError {
+		t.Fatalf("expected daemon to remain authenticated offline without error state, got %q (last_error=%q)", snap.State, snap.LastError)
+	}
+	if snap.LastError != "" {
+		t.Fatalf("expected empty LastError while offline, got %q", snap.LastError)
 	}
 }
 
@@ -842,9 +845,15 @@ func TestDaemonMultiAccountWorkflow(t *testing.T) {
 	if err := client.PauseAccount(ctx, bobID); err != nil {
 		t.Fatalf("PauseAccount(bob) failed: %v", err)
 	}
-	snap, err := client.Status(ctx)
-	if err != nil {
-		t.Fatalf("Status failed: %v", err)
+	var snap model.StatusSnapshot
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var sErr error
+		snap, sErr = client.Status(ctx)
+		if sErr == nil && snap.State == model.StatePaused && len(snap.Accounts) == 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 	if snap.State != model.StatePaused || len(snap.Accounts) != 2 {
 		t.Fatalf("expected aggregated StatePaused with 2 accounts, got state=%q accounts=%+v", snap.State, snap.Accounts)
@@ -883,9 +892,18 @@ func TestDaemonMultiAccountWorkflow(t *testing.T) {
 	}
 
 	// Activity query per account and merged.
-	aliceAct, err := client.ListAccountActivity(ctx, aliceID, "", "", 10, 0)
-	if err != nil || aliceAct.Total == 0 {
-		t.Fatalf("expected alice activity entries, got %+v err=%v", aliceAct, err)
+	var aliceAct ipc.ActivityListResponse
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var aErr error
+		aliceAct, aErr = client.ListAccountActivity(ctx, aliceID, "", "", 10, 0)
+		if aErr == nil && aliceAct.Total > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if aliceAct.Total == 0 {
+		t.Fatalf("expected alice activity entries, got %+v", aliceAct)
 	}
 	allAct, err := client.ListAccountActivity(ctx, "", "", "", 10, 0)
 	if err != nil || allAct.Total < aliceAct.Total {
@@ -939,6 +957,9 @@ func TestDaemonQAOptionsWiring(t *testing.T) {
 	const customToken = "qa-daemon-fixed-token"
 	d, cancel, errCh := startTestDaemon(t, daemon.Options{
 		Paths:                     paths,
+		Version:                   "v1.2.3-test",
+		Commit:                    "abc1234",
+		BuildDate:                 "2026-12-17T00:00:00Z",
 		WebUIAddr:                 webAddr,
 		WebUIToken:                customToken,
 		OAuthCallbackAddr:         cbAddr,
@@ -949,6 +970,11 @@ func TestDaemonQAOptionsWiring(t *testing.T) {
 		cancel()
 		waitDaemonStop(t, errCh)
 	}()
+
+	snap := d.Status(context.Background())
+	if snap.Version != "v1.2.3-test" || snap.Commit != "abc1234" || snap.BuildDate != "2026-12-17T00:00:00Z" {
+		t.Fatalf("unexpected build version metadata in Status: version=%q commit=%q buildDate=%q", snap.Version, snap.Commit, snap.BuildDate)
+	}
 
 	if d.WebUIToken() != customToken {
 		t.Fatalf("WebUIToken() = %q, want %q", d.WebUIToken(), customToken)

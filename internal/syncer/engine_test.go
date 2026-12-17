@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -2125,8 +2127,515 @@ func TestEngine_UpdateConfigNonSyncPreservesItemFailuresAndRetry(t *testing.T) {
 	if err := eng.SyncOnce(context.Background()); err != nil {
 		t.Fatalf("expected retry SyncOnce to succeed, got %v", err)
 	}
-	got, err := os.ReadFile(badLocal)
-	if err != nil || string(got) != "recovered-bytes" {
+	if got, err := os.ReadFile(badLocal); err != nil || string(got) != "recovered-bytes" {
 		t.Fatalf("expected bad.txt retried and downloaded after non-sync UpdateConfig, got=%q err=%v", string(got), err)
 	}
+}
+
+type transientPassClient struct {
+	drive.Client
+	mu              sync.Mutex
+	failListChanges bool
+	listErr         error
+	listErrOnce     bool
+	probeFn         func(context.Context) error
+}
+
+func (c *transientPassClient) GetStartPageToken(ctx context.Context) (string, error) {
+	c.mu.Lock()
+	shouldFail := c.failListChanges
+	err := c.listErr
+	once := c.listErrOnce
+	if once && shouldFail {
+		c.failListChanges = false
+	}
+	c.mu.Unlock()
+	if shouldFail {
+		if err == nil {
+			err = &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+		}
+		return "", err
+	}
+	return c.Client.GetStartPageToken(ctx)
+}
+
+func (c *transientPassClient) ListChanges(ctx context.Context, pageToken string) ([]drive.Change, string, string, error) {
+	c.mu.Lock()
+	shouldFail := c.failListChanges
+	err := c.listErr
+	once := c.listErrOnce
+	if once && shouldFail {
+		c.failListChanges = false
+	}
+	c.mu.Unlock()
+	if shouldFail {
+		if err == nil {
+			err = &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+		}
+		return nil, "", "", err
+	}
+	return c.Client.ListChanges(ctx, pageToken)
+}
+
+func (c *transientPassClient) ProbeOnline(ctx context.Context) error {
+	c.mu.Lock()
+	fn := c.probeFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	if p, ok := c.Client.(drive.OnlineProber); ok {
+		return p.ProbeOnline(ctx)
+	}
+	return nil
+}
+
+func TestEngine_TransientNetworkErrorOfflineAndRecovery(t *testing.T) {
+	t.Run("offline_sets_StateOffline_with_zero_error_logs", func(t *testing.T) {
+		srv := fakedrive.NewServer()
+		defer srv.Close()
+		const email = "offline@example.com"
+		srv.SetAccountEmail(email)
+
+		baseClient := drive.NewHTTPClient(nil,
+			drive.WithBaseURL(srv.URL()+"/drive/v3"),
+			drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+			drive.WithRetryBaseDelay(time.Millisecond),
+		)
+
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer st.Close()
+
+		var actMu sync.Mutex
+		var errorActs []model.ActivityEntry
+
+		eng := syncer.NewEngine(syncer.Options{
+			Config: model.Config{
+				LocalRoot:           t.TempDir(),
+				PollIntervalSec:     30,
+				FullScanIntervalMin: 360,
+				WorkspaceMode:       model.WorkspaceDownloadOnly,
+				ExportFormat:        model.FormatODF,
+				SyncAllMyDrive:      true,
+			},
+			Drive:         baseClient,
+			Store:         st,
+			TrashDataHome: t.TempDir(),
+			OnActivity: func(a model.ActivityEntry) {
+				if a.Action == "error" {
+					actMu.Lock()
+					errorActs = append(errorActs, a)
+					actMu.Unlock()
+				}
+			},
+		})
+		eng.SetDriveClient(baseClient, email)
+
+		// Initial sync establishes baseline & start_page_token.
+		if err := eng.SyncOnce(context.Background()); err != nil {
+			t.Fatalf("initial SyncOnce: %v", err)
+		}
+
+		// Close server to simulate full network loss.
+		srv.Close()
+
+		if err := eng.SyncOnce(context.Background()); err != nil {
+			t.Fatalf("expected SyncOnce while offline to return nil, got %v", err)
+		}
+		snap := eng.Status()
+		if snap.State != model.StateOffline {
+			t.Fatalf("State = %q, want %q", snap.State, model.StateOffline)
+		}
+		if snap.LastError != "" {
+			t.Fatalf("LastError = %q, want empty while offline", snap.LastError)
+		}
+
+		actMu.Lock()
+		gotErrCount := len(errorActs)
+		actMu.Unlock()
+		if gotErrCount != 0 {
+			t.Fatalf("expected 0 error activities while offline, got %d (%+v)", gotErrCount, errorActs)
+		}
+		if recent, listErr := st.ListRecentActivity(context.Background(), 20); listErr == nil {
+			for _, act := range recent {
+				if act.Action == "error" {
+					t.Fatalf("unexpected persisted error activity while offline: %+v", act)
+				}
+			}
+		}
+	})
+
+	t.Run("ephemeral_blip_with_online_probe_retries_and_succeeds_without_error", func(t *testing.T) {
+		srv := fakedrive.NewServer()
+		defer srv.Close()
+		const email = "blip@example.com"
+		srv.SetAccountEmail(email)
+
+		baseClient := drive.NewHTTPClient(nil,
+			drive.WithBaseURL(srv.URL()+"/drive/v3"),
+			drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+			drive.WithRetryBaseDelay(time.Millisecond),
+		)
+		tc := &transientPassClient{Client: baseClient}
+
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer st.Close()
+
+		var actMu sync.Mutex
+		var errorActs []model.ActivityEntry
+
+		eng := syncer.NewEngine(syncer.Options{
+			Config: model.Config{
+				LocalRoot:           t.TempDir(),
+				PollIntervalSec:     30,
+				FullScanIntervalMin: 360,
+				WorkspaceMode:       model.WorkspaceDownloadOnly,
+				ExportFormat:        model.FormatODF,
+				SyncAllMyDrive:      true,
+			},
+			Drive:         tc,
+			Store:         st,
+			TrashDataHome: t.TempDir(),
+			OnActivity: func(a model.ActivityEntry) {
+				if a.Action == "error" {
+					actMu.Lock()
+					errorActs = append(errorActs, a)
+					actMu.Unlock()
+				}
+			},
+		})
+		eng.SetDriveClient(tc, email)
+		if err := eng.SyncOnce(context.Background()); err != nil {
+			t.Fatalf("initial SyncOnce: %v", err)
+		}
+
+		// Simulate post-connection DNS blip on first ListChanges call, while probe succeeds.
+		tc.mu.Lock()
+		tc.failListChanges = true
+		tc.listErrOnce = true
+		tc.listErr = &net.DNSError{Err: "no such host", Name: "www.googleapis.com"}
+		tc.mu.Unlock()
+
+		if err := eng.SyncOnce(context.Background()); err != nil {
+			t.Fatalf("expected SyncOnce to recover silently after online probe, got %v", err)
+		}
+		snap := eng.Status()
+		if snap.State != model.StateIdle {
+			t.Fatalf("State = %q, want %q", snap.State, model.StateIdle)
+		}
+		if snap.LastError != "" {
+			t.Fatalf("LastError = %q, want empty", snap.LastError)
+		}
+		actMu.Lock()
+		gotErrCount := len(errorActs)
+		actMu.Unlock()
+		if gotErrCount != 0 {
+			t.Fatalf("expected 0 error activities on ephemeral blip, got %d", gotErrCount)
+		}
+	})
+
+	t.Run("confirmed_online_persistent_failure_logs_error", func(t *testing.T) {
+		srv := fakedrive.NewServer()
+		defer srv.Close()
+		const email = "realerr@example.com"
+		srv.SetAccountEmail(email)
+
+		baseClient := drive.NewHTTPClient(nil,
+			drive.WithBaseURL(srv.URL()+"/drive/v3"),
+			drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+			drive.WithRetryBaseDelay(time.Millisecond),
+		)
+		tc := &transientPassClient{Client: baseClient}
+
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer st.Close()
+
+		var actMu sync.Mutex
+		var errorActs []model.ActivityEntry
+
+		eng := syncer.NewEngine(syncer.Options{
+			Config: model.Config{
+				LocalRoot:           t.TempDir(),
+				PollIntervalSec:     30,
+				FullScanIntervalMin: 360,
+				WorkspaceMode:       model.WorkspaceDownloadOnly,
+				ExportFormat:        model.FormatODF,
+				SyncAllMyDrive:      true,
+			},
+			Drive:         tc,
+			Store:         st,
+			TrashDataHome: t.TempDir(),
+			OnActivity: func(a model.ActivityEntry) {
+				if a.Action == "error" {
+					actMu.Lock()
+					errorActs = append(errorActs, a)
+					actMu.Unlock()
+				}
+			},
+		})
+		eng.SetDriveClient(tc, email)
+		if err := eng.SyncOnce(context.Background()); err != nil {
+			t.Fatalf("initial SyncOnce: %v", err)
+		}
+
+		// ListChanges keeps failing even though ProbeOnline succeeds.
+		tc.mu.Lock()
+		tc.failListChanges = true
+		tc.listErrOnce = false
+		tc.listErr = &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
+		tc.mu.Unlock()
+
+		if err := eng.SyncOnce(context.Background()); err == nil {
+			t.Fatal("expected SyncOnce error when confirmed online and failing persistently")
+		}
+		if snap := eng.Status(); snap.State != model.StateError {
+			t.Fatalf("State = %q, want %q", snap.State, model.StateError)
+		}
+		actMu.Lock()
+		gotErrCount := len(errorActs)
+		actMu.Unlock()
+		if gotErrCount == 0 {
+			t.Fatal("expected error activity when confirmed online and persistently failing")
+		}
+	})
+
+	t.Run("start_loop_probes_with_backoff_and_recovers_automatically", func(t *testing.T) {
+		srv := fakedrive.NewServer()
+		defer srv.Close()
+		const email = "backoff@example.com"
+		srv.SetAccountEmail(email)
+
+		baseClient := drive.NewHTTPClient(nil,
+			drive.WithBaseURL(srv.URL()+"/drive/v3"),
+			drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+			drive.WithRetryBaseDelay(time.Millisecond),
+		)
+
+		var online atomic.Bool
+		var probeCalls atomic.Int32
+		tc := &transientPassClient{
+			Client:          baseClient,
+			failListChanges: true,
+			listErr:         &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ENETUNREACH},
+			probeFn: func(context.Context) error {
+				probeCalls.Add(1)
+				if !online.Load() {
+					return &net.OpError{Op: "probe", Net: "ip", Err: syscall.ENETUNREACH}
+				}
+				return nil
+			},
+		}
+
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer st.Close()
+
+		localRoot := t.TempDir()
+		var stateMu sync.Mutex
+		var observedStates []model.SyncState
+		var errorActs int
+
+		eng := syncer.NewEngine(syncer.Options{
+			Config: model.Config{
+				LocalRoot:           localRoot,
+				PollIntervalSec:     60,
+				FullScanIntervalMin: 360,
+				WorkspaceMode:       model.WorkspaceDownloadOnly,
+				ExportFormat:        model.FormatODF,
+				SyncAllMyDrive:      true,
+			},
+			Drive:                 tc,
+			Store:                 st,
+			TrashDataHome:         t.TempDir(),
+			OfflineRetryBaseDelay: 15 * time.Millisecond,
+			OnStatus: func(s model.StatusSnapshot) {
+				stateMu.Lock()
+				observedStates = append(observedStates, s.State)
+				stateMu.Unlock()
+			},
+			OnActivity: func(a model.ActivityEntry) {
+				if a.Action == "error" {
+					stateMu.Lock()
+					errorActs++
+					stateMu.Unlock()
+				}
+			},
+		})
+		eng.SetDriveClient(tc, email)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- eng.Start(ctx)
+		}()
+
+		// Wait until engine enters StateOffline and runs at least 2 backoff probes.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if eng.Status().State == model.StateOffline && probeCalls.Load() >= 2 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if eng.Status().State != model.StateOffline || probeCalls.Load() < 2 {
+			cancel()
+			<-done
+			t.Fatalf("expected StateOffline with >=2 probes, got state=%q probes=%d", eng.Status().State, probeCalls.Load())
+		}
+
+		// Record how many StateSyncing transitions happened so far; offline probes must NOT flash StateSyncing.
+		stateMu.Lock()
+		syncingCountBefore := 0
+		for _, s := range observedStates {
+			if s == model.StateSyncing {
+				syncingCountBefore++
+			}
+		}
+		stateMu.Unlock()
+		time.Sleep(40 * time.Millisecond)
+		stateMu.Lock()
+		syncingCountAfterWait := 0
+		for _, s := range observedStates {
+			if s == model.StateSyncing {
+				syncingCountAfterWait++
+			}
+		}
+		stateMu.Unlock()
+		if syncingCountAfterWait != syncingCountBefore {
+			cancel()
+			<-done
+			t.Fatalf("offline backoff probes must not flash StateSyncing: before=%d after=%d", syncingCountBefore, syncingCountAfterWait)
+		}
+
+		// Bring network back online and add a remote file.
+		srv.AddFile("recuperado.txt", "root", "text/plain", []byte("online again"))
+		tc.mu.Lock()
+		tc.failListChanges = false
+		tc.mu.Unlock()
+		online.Store(true)
+
+		deadline = time.Now().Add(3 * time.Second)
+		targetPath := filepath.Join(localRoot, email, "Drive", "recuperado.txt")
+		for time.Now().Before(deadline) {
+			if eng.Status().State == model.StateIdle {
+				if data, readErr := os.ReadFile(targetPath); readErr == nil && string(data) == "online again" {
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		cancel()
+		<-done
+
+		got, readErr := os.ReadFile(targetPath)
+		if readErr != nil || string(got) != "online again" {
+			t.Fatalf("expected automatic recovery sync of recuperado.txt, got=%q err=%v", string(got), readErr)
+		}
+		stateMu.Lock()
+		gotErrs := errorActs
+		stateMu.Unlock()
+		if gotErrs != 0 {
+			t.Fatalf("expected 0 error activities across offline -> online recovery, got %d", gotErrs)
+		}
+	})
+
+	t.Run("transient_download_item_error_while_offline_defers_without_cooldown_or_error_log", func(t *testing.T) {
+		srv := fakedrive.NewServer()
+		defer srv.Close()
+		const email = "itemoffline@example.com"
+		srv.SetAccountEmail(email)
+		f := srv.AddFile("doc.txt", "root", "text/plain", []byte("hello world"))
+
+		baseClient := drive.NewHTTPClient(nil,
+			drive.WithBaseURL(srv.URL()+"/drive/v3"),
+			drive.WithUploadURL(srv.URL()+"/upload/drive/v3"),
+			drive.WithRetryBaseDelay(time.Millisecond),
+		)
+		var online atomic.Bool
+		fc := &failOnceDownloadClient{
+			Client: baseClient,
+			failID: f.ID,
+			err:    &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET},
+		}
+
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer st.Close()
+
+		localRoot := t.TempDir()
+		var actMu sync.Mutex
+		var errorActs int
+
+		eng := syncer.NewEngine(syncer.Options{
+			Config: model.Config{
+				LocalRoot:           localRoot,
+				PollIntervalSec:     30,
+				FullScanIntervalMin: 360,
+				WorkspaceMode:       model.WorkspaceDownloadOnly,
+				ExportFormat:        model.FormatODF,
+				SyncAllMyDrive:      true,
+			},
+			Drive:         fc,
+			Store:         st,
+			TrashDataHome: t.TempDir(),
+			OnlineProbeFn: func(context.Context) error {
+				if !online.Load() {
+					return &net.OpError{Op: "probe", Net: "ip", Err: syscall.ENETUNREACH}
+				}
+				return nil
+			},
+			OnActivity: func(a model.ActivityEntry) {
+				if a.Action == "error" {
+					actMu.Lock()
+					errorActs++
+					actMu.Unlock()
+				}
+			},
+		})
+		eng.SetDriveClient(fc, email)
+
+		if err := eng.SyncOnce(context.Background()); err != nil {
+			t.Fatalf("expected SyncOnce to enter StateOffline cleanly, got %v", err)
+		}
+		if snap := eng.Status(); snap.State != model.StateOffline || snap.LastError != "" {
+			t.Fatalf("expected StateOffline with empty LastError, got state=%q err=%q", snap.State, snap.LastError)
+		}
+
+		// Recover immediately (without advancing fake clock past 1m cooldown).
+		fc.mu.Lock()
+		fc.err = nil
+		fc.mu.Unlock()
+		online.Store(true)
+
+		if err := eng.SyncOnce(context.Background()); err != nil {
+			t.Fatalf("recovery SyncOnce failed: %v", err)
+		}
+		if snap := eng.Status(); snap.State != model.StateIdle {
+			t.Fatalf("expected StateIdle after recovery, got %q", snap.State)
+		}
+		got, readErr := os.ReadFile(filepath.Join(localRoot, email, "Drive", "doc.txt"))
+		if readErr != nil || string(got) != "hello world" {
+			t.Fatalf("expected doc.txt downloaded immediately on recovery, got=%q err=%v", string(got), readErr)
+		}
+		actMu.Lock()
+		gotErrs := errorActs
+		actMu.Unlock()
+		if gotErrs != 0 {
+			t.Fatalf("expected 0 error activities, got %d", gotErrs)
+		}
+	})
 }

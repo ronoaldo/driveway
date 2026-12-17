@@ -62,7 +62,7 @@ func StateBadgeColor(state model.SyncState) color.NRGBA {
 		return ColorStateIdle
 	case model.StateSyncing:
 		return ColorBrandBlue
-	case model.StatePaused:
+	case model.StatePaused, model.StateOffline:
 		return ColorStatePaused
 	case model.StateUnauth, model.StateError:
 		return ColorStateError
@@ -225,7 +225,7 @@ func tintLogoSample(r, g, b float64, state model.SyncState, warning bool) (float
 	case state == model.StateSyncing:
 		tint = ColorBrandBlue
 		strength = 0.80
-	case state == model.StatePaused:
+	case state == model.StatePaused || state == model.StateOffline:
 		tint = ColorStatePaused
 		strength = 0.95
 	default:

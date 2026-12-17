@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,17 +19,20 @@ import (
 	"github.com/ronoaldo/driveway/internal/drive"
 	"github.com/ronoaldo/driveway/internal/fsutil"
 	"github.com/ronoaldo/driveway/internal/model"
+	"github.com/ronoaldo/driveway/internal/netcheck"
 	"github.com/ronoaldo/driveway/internal/store"
 )
 
 const (
-	defaultDebounce     = 1500 * time.Millisecond
-	minSuppressTTL      = 200 * time.Millisecond
-	defaultPollSec      = 30
-	defaultFullScanMin  = 360
-	kvStartPageToken    = "start_page_token"
-	kvScopeSignature    = "scope_signature"
-	recentActivityLimit = 25
+	defaultDebounce              = 1500 * time.Millisecond
+	minSuppressTTL               = 200 * time.Millisecond
+	defaultPollSec               = 30
+	defaultFullScanMin           = 360
+	defaultOfflineRetryBaseDelay = 5 * time.Second
+	maxOfflineRetryDelay         = 5 * time.Minute
+	kvStartPageToken             = "start_page_token"
+	kvScopeSignature             = "scope_signature"
+	recentActivityLimit          = 25
 )
 
 // ErrUnauthenticated is returned when a Drive operation is attempted before authentication.
@@ -46,6 +50,10 @@ type Options struct {
 	OnStatus      func(model.StatusSnapshot)
 	OnActivity    func(model.ActivityEntry)
 	DiskSpaceFn   func(dir string) (int64, error)
+	// OnlineProbeFn optionally overrides provider connectivity checks (for tests).
+	OnlineProbeFn func(ctx context.Context) error
+	// OfflineRetryBaseDelay optionally overrides the initial exponential backoff delay while offline.
+	OfflineRetryBaseDelay time.Duration
 }
 
 const (
@@ -61,14 +69,16 @@ type itemFailure struct {
 // Engine orchestrates filesystem watching, incremental Drive Changes API polling,
 // periodic full scans, selective folder management, and 3-way reconciliation.
 type Engine struct {
-	store         *store.Store
-	dataDir       string
-	trashDataHome string
-	debounce      time.Duration
-	nowFn         func() time.Time
-	onStatus      func(model.StatusSnapshot)
-	onActivity    func(model.ActivityEntry)
-	diskSpaceFn   func(dir string) (int64, error)
+	store            *store.Store
+	dataDir          string
+	trashDataHome    string
+	debounce         time.Duration
+	nowFn            func() time.Time
+	onStatus         func(model.StatusSnapshot)
+	onActivity       func(model.ActivityEntry)
+	diskSpaceFn      func(dir string) (int64, error)
+	onlineProbeFn    func(ctx context.Context) error
+	offlineRetryBase time.Duration
 
 	syncMu sync.Mutex
 
@@ -88,6 +98,8 @@ type Engine struct {
 	pendingCount           int
 	lastSyncAt             *time.Time
 	lastError              string
+	offlineAttempts        int
+	offlineNextRetry       time.Time
 	diskSpaceWarning       bool
 	estimatedDownloadBytes int64
 	availableDiskBytes     int64
@@ -111,6 +123,10 @@ func NewEngine(opts Options) *Engine {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	offlineRetryBase := opts.OfflineRetryBaseDelay
+	if offlineRetryBase <= 0 {
+		offlineRetryBase = defaultOfflineRetryBaseDelay
+	}
 
 	initState := model.StateIdle
 	if opts.Drive == nil {
@@ -126,6 +142,8 @@ func NewEngine(opts Options) *Engine {
 		onStatus:         opts.OnStatus,
 		onActivity:       opts.OnActivity,
 		diskSpaceFn:      opts.DiskSpaceFn,
+		onlineProbeFn:    opts.OnlineProbeFn,
+		offlineRetryBase: offlineRetryBase,
 		cfg:              cloneConfig(opts.Config),
 		drive:            opts.Drive,
 		state:            initState,
@@ -146,6 +164,8 @@ func (e *Engine) SetDriveClient(client drive.Client, accountEmail string) {
 	if client == nil {
 		e.state = model.StateUnauth
 		e.lastError = ""
+		e.offlineAttempts = 0
+		e.offlineNextRetry = time.Time{}
 		e.currentFile = ""
 		e.progressDone = 0
 		e.progressTotal = 0
@@ -156,6 +176,8 @@ func (e *Engine) SetDriveClient(client drive.Client, accountEmail string) {
 			e.scanGen++
 		}
 		e.lastError = ""
+		e.offlineAttempts = 0
+		e.offlineNextRetry = time.Time{}
 		if e.paused {
 			e.state = model.StatePaused
 		} else {
@@ -190,6 +212,8 @@ func (e *Engine) UpdateConfig(cfg model.Config) {
 		e.itemFailures = nil
 		e.needsFullScan = true
 		e.scanGen++
+		e.offlineAttempts = 0
+		e.offlineNextRetry = time.Time{}
 	}
 	e.mu.Unlock()
 
@@ -222,13 +246,43 @@ func (e *Engine) Start(ctx context.Context) error {
 	fullScanTicker := time.NewTicker(fullScanInterval)
 	defer fullScanTicker.Stop()
 
+	var (
+		offlineTimer *time.Timer
+		offlineCh    <-chan time.Time
+	)
+	defer func() {
+		if offlineTimer != nil {
+			offlineTimer.Stop()
+		}
+	}()
+	syncOfflineTimer := func() {
+		delay, offline := e.offlineDelayRemaining()
+		if !offline {
+			if offlineTimer != nil {
+				offlineTimer.Stop()
+			}
+			offlineCh = nil
+			return
+		}
+		if offlineTimer == nil {
+			offlineTimer = time.NewTimer(delay)
+		} else {
+			offlineTimer.Reset(delay)
+		}
+		offlineCh = offlineTimer.C
+	}
+	syncAndUpdate := func() {
+		_ = e.SyncOnce(ctx)
+		syncOfflineTimer()
+	}
+
 	// Run an initial sync pass on startup when authenticated and not paused,
 	// draining any pre-start TriggerSync signal so startup does not run twice.
 	select {
 	case <-e.syncNowCh:
 	default:
 	}
-	_ = e.SyncOnce(ctx)
+	syncAndUpdate()
 
 	watchEvents := w.Events()
 	for {
@@ -255,17 +309,28 @@ func (e *Engine) Start(ctx context.Context) error {
 					break drainLoop
 				}
 			}
-			_ = e.SyncOnce(ctx)
+			if !e.isOffline() {
+				syncAndUpdate()
+			}
+
+		case <-offlineCh:
+			offlineCh = nil
+			e.probeAndRecover(ctx)
+			syncOfflineTimer()
 
 		case <-e.syncNowCh:
-			_ = e.SyncOnce(ctx)
+			syncAndUpdate()
 
 		case <-pollTicker.C:
-			_ = e.SyncOnce(ctx)
+			if !e.isOffline() {
+				syncAndUpdate()
+			}
 
 		case <-fullScanTicker.C:
 			e.markNeedsFullScan()
-			_ = e.SyncOnce(ctx)
+			if !e.isOffline() {
+				syncAndUpdate()
+			}
 
 		case <-e.configChangedCh:
 			e.mu.Lock()
@@ -293,7 +358,9 @@ func (e *Engine) Start(ctx context.Context) error {
 				}
 			}
 			curCfg = newCfg
-			_ = e.SyncOnce(ctx)
+			if !e.isOffline() {
+				syncAndUpdate()
+			}
 		}
 	}
 }
@@ -312,6 +379,7 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 	client := e.drive
 	cfg := cloneConfig(e.cfg)
 	paused := e.paused
+	wasOffline := e.state == model.StateOffline
 	needFull := e.needsFullScan
 	startGen := e.scanGen
 	email := e.accountEmail
@@ -327,8 +395,41 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 		e.emitStatus()
 		return nil
 	}
+	e.mu.Unlock()
+
+	if wasOffline {
+		if probeErr := e.probeOnline(ctx, client); probeErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			e.setOffline()
+			return nil
+		}
+	}
+
+	e.mu.Lock()
+	client = e.drive
+	cfg = cloneConfig(e.cfg)
+	paused = e.paused
+	needFull = e.needsFullScan
+	startGen = e.scanGen
+	email = e.accountEmail
+	if client == nil {
+		e.state = model.StateUnauth
+		e.mu.Unlock()
+		e.emitStatus()
+		return nil
+	}
+	if paused {
+		e.state = model.StatePaused
+		e.mu.Unlock()
+		e.emitStatus()
+		return nil
+	}
 	e.state = model.StateSyncing
 	e.lastError = ""
+	e.offlineAttempts = 0
+	e.offlineNextRetry = time.Time{}
 	e.diskSpaceWarning = false
 	e.estimatedDownloadBytes = 0
 	e.availableDiskBytes = 0
@@ -359,28 +460,92 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 		}
 	}
 
-	now := e.nowFn().UTC()
-	skipKeys, retryReady := e.prepareFailureState(now)
-	res, err := e.runSyncPass(passCtx, client, cfg, email, needFull || retryReady, skipKeys)
+	res, err, handledOffline := e.executeSyncPassWithOnlineCheck(passCtx, ctx, client, cfg, email, needFull)
+	if handledOffline {
+		return nil
+	}
 	if err != nil {
-		if ctx.Err() != nil {
-			e.finishCancelled()
-			return ctx.Err()
-		}
-		if passCtx.Err() != nil {
-			e.finishCancelled()
-			return passCtx.Err()
-		}
-		var diskErr *InsufficientDiskSpaceError
-		if errors.As(err, &diskErr) {
-			e.setDiskSpaceWarning(diskErr)
-			return err
-		}
-		e.setError(err)
 		return err
 	}
 
 	doneAt := e.nowFn().UTC()
+	persistentErrs, transientErrs := splitItemErrors(res.ItemErrors)
+	if len(transientErrs) > 0 && len(persistentErrs) == 0 {
+		if probeErr := e.probeOnline(passCtx, client); probeErr != nil {
+			if ctx.Err() != nil {
+				e.finishCancelled()
+				return ctx.Err()
+			}
+			if passCtx.Err() != nil {
+				e.finishCancelled()
+				return passCtx.Err()
+			}
+			e.mu.Lock()
+			if e.scanGen == startGen {
+				e.applyOfflineTransientFailuresLocked(doneAt, res.SucceededKeys, transientErrs)
+				e.needsFullScan = false
+			}
+			e.mu.Unlock()
+			e.setOffline()
+			return nil
+		}
+
+		// Provider responded online after transient item errors: retry failed items once immediately.
+		e.mu.Lock()
+		if e.scanGen == startGen {
+			e.applyOfflineTransientFailuresLocked(doneAt, res.SucceededKeys, transientErrs)
+		}
+		e.mu.Unlock()
+
+		res, err, handledOffline = e.executeSyncPassWithOnlineCheck(passCtx, ctx, client, cfg, email, needFull)
+		if handledOffline {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		doneAt = e.nowFn().UTC()
+		persistentErrs, transientErrs = splitItemErrors(res.ItemErrors)
+		if len(transientErrs) > 0 {
+			if probeErr := e.probeOnline(passCtx, client); probeErr != nil {
+				if ctx.Err() != nil {
+					e.finishCancelled()
+					return ctx.Err()
+				}
+				if passCtx.Err() != nil {
+					e.finishCancelled()
+					return passCtx.Err()
+				}
+				e.mu.Lock()
+				if e.scanGen == startGen {
+					e.applyOfflineTransientFailuresLocked(doneAt, res.SucceededKeys, transientErrs)
+					e.needsFullScan = false
+				}
+				e.mu.Unlock()
+				e.setOffline()
+				return nil
+			}
+			// Confirmed online and still failing: record deferred transient item errors as real errors.
+			for _, ie := range transientErrs {
+				e.recordActivity(context.Background(), "error", ie.RelPath, ie.Err.Error())
+			}
+		}
+	} else if len(transientErrs) > 0 {
+		if probeErr := e.probeOnline(passCtx, client); probeErr != nil {
+			// Offline dropped mid-pass alongside persistent errors: keep transient ones ready for recovery without logging them as errors.
+			e.mu.Lock()
+			if e.scanGen == startGen {
+				e.applyOfflineTransientFailuresLocked(doneAt, res.SucceededKeys, transientErrs)
+			}
+			e.mu.Unlock()
+			res.ItemErrors = persistentErrs
+		} else {
+			for _, ie := range transientErrs {
+				e.recordActivity(context.Background(), "error", ie.RelPath, ie.Err.Error())
+			}
+		}
+	}
+
 	e.mu.Lock()
 	if e.scanGen == startGen {
 		e.applyPassFailuresLocked(doneAt, res)
@@ -412,6 +577,8 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 		return res.ItemErrors[0].Err
 	}
 	e.lastError = ""
+	e.offlineAttempts = 0
+	e.offlineNextRetry = time.Time{}
 	switch {
 	case e.drive == nil:
 		e.state = model.StateUnauth
@@ -615,6 +782,8 @@ func (e *Engine) Pause() {
 	e.mu.Lock()
 	if e.paused && e.drive != nil {
 		e.state = model.StatePaused
+		e.offlineAttempts = 0
+		e.offlineNextRetry = time.Time{}
 	}
 	e.mu.Unlock()
 	e.syncMu.Unlock()
@@ -630,6 +799,8 @@ func (e *Engine) Resume() {
 	e.estimatedDownloadBytes = 0
 	e.availableDiskBytes = 0
 	e.lastError = ""
+	e.offlineAttempts = 0
+	e.offlineNextRetry = time.Time{}
 	if e.drive != nil {
 		e.state = model.StateIdle
 	} else {
@@ -1022,6 +1193,8 @@ func (e *Engine) setError(err error) {
 	e.mu.Lock()
 	e.state = state
 	e.lastError = msg
+	e.offlineAttempts = 0
+	e.offlineNextRetry = time.Time{}
 	e.currentFile = ""
 	e.progressDone = 0
 	e.progressTotal = 0
@@ -1030,6 +1203,187 @@ func (e *Engine) setError(err error) {
 
 	e.recordActivity(context.Background(), "error", "", msg)
 	e.emitStatus()
+}
+
+func (e *Engine) setOffline() {
+	now := e.nowFn().UTC()
+	e.mu.Lock()
+	switch {
+	case e.drive == nil:
+		e.state = model.StateUnauth
+		e.offlineAttempts = 0
+		e.offlineNextRetry = time.Time{}
+	case e.paused:
+		e.state = model.StatePaused
+		e.offlineAttempts = 0
+		e.offlineNextRetry = time.Time{}
+	default:
+		e.state = model.StateOffline
+		e.offlineAttempts++
+		delay := e.offlineBackoffDelayLocked(e.offlineAttempts)
+		e.offlineNextRetry = now.Add(delay)
+	}
+	e.lastError = ""
+	e.currentFile = ""
+	e.progressDone = 0
+	e.progressTotal = 0
+	e.pendingCount = 0
+	e.mu.Unlock()
+
+	e.emitStatus()
+}
+
+func (e *Engine) offlineBackoffDelayLocked(attempts int) time.Duration {
+	base := e.offlineRetryBase
+	if base <= 0 {
+		base = defaultOfflineRetryBaseDelay
+	}
+	shift := max(0, min(attempts-1, 10))
+	delay := base << shift
+	if delay <= 0 || delay > maxOfflineRetryDelay {
+		delay = maxOfflineRetryDelay
+	}
+	if jitterRange := int64(delay / 4); jitterRange > 0 {
+		delay += time.Duration(rand.Int64N(jitterRange))
+	}
+	if delay > maxOfflineRetryDelay {
+		delay = maxOfflineRetryDelay
+	}
+	return delay
+}
+
+func (e *Engine) isOffline() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.state == model.StateOffline
+}
+
+func (e *Engine) offlineDelayRemaining() (time.Duration, bool) {
+	now := e.nowFn().UTC()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.state != model.StateOffline || e.paused || e.drive == nil {
+		return 0, false
+	}
+	if e.offlineNextRetry.IsZero() || !e.offlineNextRetry.After(now) {
+		return e.offlineBackoffDelayLocked(max(1, e.offlineAttempts)), true
+	}
+	return e.offlineNextRetry.Sub(now), true
+}
+
+func (e *Engine) probeOnline(ctx context.Context, client drive.Client) error {
+	if e.onlineProbeFn != nil {
+		return e.onlineProbeFn(ctx)
+	}
+	if prober, ok := client.(drive.OnlineProber); ok {
+		return prober.ProbeOnline(ctx)
+	}
+	return nil
+}
+
+func (e *Engine) probeAndRecover(ctx context.Context) {
+	e.syncMu.Lock()
+	e.mu.Lock()
+	client := e.drive
+	paused := e.paused
+	offline := e.state == model.StateOffline
+	e.mu.Unlock()
+	if !offline || paused || client == nil {
+		e.syncMu.Unlock()
+		return
+	}
+	probeErr := e.probeOnline(ctx, client)
+	e.syncMu.Unlock()
+
+	if probeErr != nil {
+		if ctx.Err() == nil {
+			e.setOffline()
+		}
+		return
+	}
+	_ = e.SyncOnce(ctx)
+}
+
+func (e *Engine) executeSyncPassWithOnlineCheck(
+	passCtx context.Context,
+	rootCtx context.Context,
+	client drive.Client,
+	cfg model.Config,
+	email string,
+	needFull bool,
+) (reconcileResult, error, bool) {
+	for attempt := 0; attempt < 2; attempt++ {
+		now := e.nowFn().UTC()
+		skipKeys, retryReady := e.prepareFailureState(now)
+		res, err := e.runSyncPass(passCtx, client, cfg, email, needFull || retryReady, skipKeys)
+		if err == nil {
+			return res, nil, false
+		}
+		if rootCtx.Err() != nil {
+			e.finishCancelled()
+			return reconcileResult{}, rootCtx.Err(), false
+		}
+		if passCtx.Err() != nil {
+			e.finishCancelled()
+			return reconcileResult{}, passCtx.Err(), false
+		}
+		var diskErr *InsufficientDiskSpaceError
+		if errors.As(err, &diskErr) {
+			e.setDiskSpaceWarning(diskErr)
+			return reconcileResult{}, err, false
+		}
+		if netcheck.IsTransientNetworkError(err) {
+			if probeErr := e.probeOnline(passCtx, client); probeErr != nil {
+				if rootCtx.Err() != nil {
+					e.finishCancelled()
+					return reconcileResult{}, rootCtx.Err(), false
+				}
+				if passCtx.Err() != nil {
+					e.finishCancelled()
+					return reconcileResult{}, passCtx.Err(), false
+				}
+				e.setOffline()
+				return reconcileResult{}, nil, true
+			}
+			// Provider responded online: retry once before reporting a real error.
+			if attempt == 0 {
+				continue
+			}
+		}
+		e.setError(err)
+		return reconcileResult{}, err, false
+	}
+	return reconcileResult{}, nil, false
+}
+
+func splitItemErrors(errs []itemError) (persistent, transient []itemError) {
+	for _, ie := range errs {
+		if ie.TransientNetwork {
+			transient = append(transient, ie)
+		} else {
+			persistent = append(persistent, ie)
+		}
+	}
+	return persistent, transient
+}
+
+func (e *Engine) applyOfflineTransientFailuresLocked(now time.Time, succeededKeys []string, transient []itemError) {
+	if e.itemFailures == nil {
+		e.itemFailures = make(map[string]itemFailure)
+	}
+	for _, k := range succeededKeys {
+		delete(e.itemFailures, k)
+	}
+	for _, ie := range transient {
+		if ie.Key == "" {
+			continue
+		}
+		e.itemFailures[ie.Key] = itemFailure{
+			Attempts:  0,
+			NextRetry: now,
+			LastErr:   ie.Err.Error(),
+		}
+	}
 }
 
 func (e *Engine) setDiskSpaceWarning(diskErr *InsufficientDiskSpaceError) {

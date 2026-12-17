@@ -13,9 +13,11 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ronoaldo/driveway/internal/model"
+	"github.com/ronoaldo/driveway/internal/netcheck"
 )
 
 const (
@@ -174,6 +176,12 @@ type BatchFolderLister interface {
 // Google Drive storage quota via GET /drive/v3/about.
 type QuotaClient interface {
 	AboutQuota(ctx context.Context) (model.StorageQuota, error)
+}
+
+// OnlineProber is an optional extension of Client that checks whether the Drive
+// API endpoint is reachable over the network.
+type OnlineProber interface {
+	ProbeOnline(ctx context.Context) error
 }
 
 // Option configures an HTTPClient.
@@ -832,6 +840,54 @@ func isRetryableStatus(code int) bool {
 	return code == http.StatusTooManyRequests || (code >= 500 && code <= 599)
 }
 
+const probeOnlineTimeout = 5 * time.Second
+
+// ProbeOnline performs a lightweight network reachability check against the configured
+// Drive API base URL without requiring an OAuth token refresh.
+func (c *HTTPClient) ProbeOnline(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	var host string
+	if u, err := url.Parse(c.baseURL); err == nil {
+		host = u.Hostname()
+	}
+	if !netcheck.HasActiveNetworkInterface(host) {
+		return &net.OpError{Op: "probe", Net: "ip", Err: syscall.ENETUNREACH}
+	}
+
+	probeCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		probeCtx, cancel = context.WithTimeout(ctx, probeOnlineTimeout)
+		defer cancel()
+	}
+
+	endpoint := strings.TrimRight(c.baseURL, "/") + "/about?fields=user(emailAddress)"
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodHead, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
+	_ = resp.Body.Close()
+
+	if resp.StatusCode >= 500 {
+		return &APIError{
+			StatusCode: resp.StatusCode,
+			Message:    http.StatusText(resp.StatusCode),
+		}
+	}
+	return nil
+}
+
 func (c *HTTPClient) doWithRetry(
 	ctx context.Context,
 	buildReq func() (*http.Request, error),
@@ -848,11 +904,23 @@ func (c *HTTPClient) doWithRetry(
 		if err != nil {
 			return nil, err
 		}
+		reqHost := req.URL.Hostname()
 
 		if c.tokens != nil {
 			tok, err := c.tokens.AccessToken(ctx)
 			if err != nil {
-				return nil, fmt.Errorf("drive: get access token: %w", err)
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				wrapped := fmt.Errorf("drive: get access token: %w", err)
+				if netcheck.IsTransientNetworkError(err) && netcheck.HasActiveNetworkInterface(reqHost) && attempt < c.maxRetries {
+					lastErr = wrapped
+					if waitErr := sleepWithContext(ctx, c.backoffDelay(attempt, "")); waitErr != nil {
+						return nil, waitErr
+					}
+					continue
+				}
+				return nil, wrapped
 			}
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
@@ -863,7 +931,7 @@ func (c *HTTPClient) doWithRetry(
 				return nil, ctx.Err()
 			}
 			lastErr = err
-			if attempt == c.maxRetries {
+			if !netcheck.HasActiveNetworkInterface(reqHost) || attempt == c.maxRetries {
 				return nil, err
 			}
 			if waitErr := sleepWithContext(ctx, c.backoffDelay(attempt, "")); waitErr != nil {

@@ -30,6 +30,14 @@ func (s staticTokenProvider) AccessToken(context.Context) (string, error) {
 	return s.token, s.err
 }
 
+type fakeTokenProvider struct {
+	fn func(context.Context) (string, error)
+}
+
+func (f *fakeTokenProvider) AccessToken(ctx context.Context) (string, error) {
+	return f.fn(ctx)
+}
+
 func newTestClient(srv *httptest.Server, opts ...Option) *HTTPClient {
 	baseOpts := []Option{
 		WithBaseURL(srv.URL + "/drive/v3"),
@@ -1156,5 +1164,97 @@ func TestAboutQuota(t *testing.T) {
 	}
 	if q.UsageInDriveTrash != 1073741824 {
 		t.Errorf("UsageInDriveTrash = %d, want 1073741824", q.UsageInDriveTrash)
+	}
+}
+
+func TestProbeOnline(t *testing.T) {
+	t.Run("401_without_token_refresh_proves_online", func(t *testing.T) {
+		var tokenCalls atomic.Int32
+		tp := &fakeTokenProvider{fn: func(context.Context) (string, error) {
+			tokenCalls.Add(1)
+			return "tok", nil
+		}}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodHead {
+				t.Errorf("expected HEAD probe, got %s", r.Method)
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+
+		c := NewHTTPClient(tp, WithBaseURL(srv.URL+"/drive/v3"), WithRetryBaseDelay(time.Millisecond))
+		if err := c.ProbeOnline(context.Background()); err != nil {
+			t.Fatalf("ProbeOnline failed on 401: %v", err)
+		}
+		if tokenCalls.Load() != 0 {
+			t.Fatalf("expected 0 AccessToken calls during ProbeOnline, got %d", tokenCalls.Load())
+		}
+	})
+
+	t.Run("503_and_closed_server_report_offline", func(t *testing.T) {
+		srv503 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer srv503.Close()
+		c503 := newTestClient(srv503)
+		if err := c503.ProbeOnline(context.Background()); err == nil {
+			t.Fatal("expected ProbeOnline error on 503")
+		}
+
+		dead := httptest.NewServer(http.NotFoundHandler())
+		dead.Close()
+		cDead := newTestClient(dead)
+		if err := cDead.ProbeOnline(context.Background()); err == nil {
+			t.Fatal("expected ProbeOnline error on closed server")
+		}
+	})
+
+	t.Run("captive_portal_redirect_reports_offline", func(t *testing.T) {
+		portal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer portal.Close()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, portal.URL+"/login", http.StatusFound)
+		}))
+		defer srv.Close()
+
+		c := NewHTTPClient(nil, WithBaseURL(srv.URL+"/drive/v3"))
+		if err := c.ProbeOnline(context.Background()); err == nil {
+			t.Fatal("expected ProbeOnline error on untrusted cross-host redirect")
+		}
+	})
+}
+
+func TestClient_RetriesTransientAccessTokenError(t *testing.T) {
+	var tokenCalls atomic.Int32
+	tp := &fakeTokenProvider{fn: func(context.Context) (string, error) {
+		if tokenCalls.Add(1) == 1 {
+			return "", io.ErrUnexpectedEOF
+		}
+		return "recovered-token", nil
+	}}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer recovered-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "root-ok"})
+	}))
+	defer srv.Close()
+
+	c := NewHTTPClient(tp, WithBaseURL(srv.URL+"/drive/v3"), WithRetryBaseDelay(time.Millisecond))
+	id, err := c.GetRootID(context.Background())
+	if err != nil {
+		t.Fatalf("GetRootID failed after transient token error: %v", err)
+	}
+	if id != "root-ok" {
+		t.Fatalf("id = %q, want root-ok", id)
+	}
+	if tokenCalls.Load() != 2 {
+		t.Fatalf("tokenCalls = %d, want 2", tokenCalls.Load())
 	}
 }

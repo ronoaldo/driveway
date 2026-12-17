@@ -467,6 +467,9 @@ func TestParseDaemonOptions_FlagsAndEnvPrecedence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseDaemonOptions failed: %v", err)
 		}
+		if opts.Version != version || opts.Commit != commit || opts.BuildDate != buildDate {
+			t.Fatalf("expected build version metadata (%q,%q,%q), got (%q,%q,%q)", version, commit, buildDate, opts.Version, opts.Commit, opts.BuildDate)
+		}
 		if opts.DriveBaseURL != "" || opts.DriveUploadURL != "" ||
 			opts.WebUIAddr != "" || opts.WebUIToken != "" ||
 			opts.OAuthCallbackAddr != "" || opts.OAuthRedirectHost != "" ||
