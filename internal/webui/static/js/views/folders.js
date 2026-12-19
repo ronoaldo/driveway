@@ -1,4 +1,5 @@
 import { apiJSON, apiRequest } from "../api.js";
+import { openFolderConflictRenameDialog } from "../modals/folder-conflict.js";
 import { openUnselectDialog } from "../modals/unselect-folders.js";
 import {
   findAccountById,
@@ -10,11 +11,17 @@ import { reconnectTargetAccount, showToast, smartTruncate } from "../ui.js";
 
 let callbacks = {
   onConfigUpdated: () => {},
+  onRefreshStatus: async () => {},
 };
+
+let lastRenderedConflictsKey = "";
 
 function getElements() {
   return {
     accountPills: document.getElementById("folders-account-pills"),
+    folderConflictsCard: document.getElementById("folder-conflicts-card"),
+    folderConflictsBadge: document.getElementById("folder-conflicts-badge"),
+    folderConflictsList: document.getElementById("folder-conflicts-list"),
     emptyState: document.getElementById("folders-empty-state"),
     workspace: document.getElementById("folders-workspace"),
 
@@ -54,6 +61,151 @@ function setSyncMode(syncAll, el = getElements()) {
   if (el.modeSelective) {
     el.modeSelective.checked = !syncAll;
   }
+}
+
+async function resolveFolderConflictRequest(conflict, action, newName = "") {
+  const endpoint = conflict.account_id
+    ? `/api/v1/accounts/${encodeURIComponent(conflict.account_id)}/folder-conflicts/${encodeURIComponent(conflict.id)}/resolve`
+    : `/api/v1/folder-conflicts/${encodeURIComponent(conflict.id)}/resolve`;
+  const payload = { action };
+  if (newName) {
+    payload.new_name = newName;
+  }
+  await apiRequest(endpoint, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function renderFolderConflicts(snapshot = state.status) {
+  const el = getElements();
+  if (!el.folderConflictsCard || !el.folderConflictsList) {
+    return;
+  }
+  const allConflicts = Array.isArray(snapshot?.folder_conflicts)
+    ? snapshot.folder_conflicts
+    : [];
+  const activeAccountId = state.foldersAccountId || "";
+  const conflicts = activeAccountId
+    ? allConflicts.filter(
+        (c) => !c.account_id || c.account_id === activeAccountId
+      )
+    : allConflicts;
+
+  const hasConflicts = conflicts.length > 0;
+  el.folderConflictsCard.classList.toggle("hidden", !hasConflicts);
+  if (!hasConflicts) {
+    if (lastRenderedConflictsKey !== "") {
+      lastRenderedConflictsKey = "";
+      el.folderConflictsList.replaceChildren();
+    }
+    return;
+  }
+
+  const renderKey = conflicts
+    .map(
+      (c) =>
+        `${c.id}|${c.account_id || ""}|${c.local_subdir || ""}|${c.remote_drive_id || ""}`
+    )
+    .join(";");
+  if (renderKey === lastRenderedConflictsKey) {
+    return;
+  }
+  lastRenderedConflictsKey = renderKey;
+
+  if (el.folderConflictsBadge) {
+    el.folderConflictsBadge.textContent =
+      conflicts.length === 1
+        ? "1 pendente"
+        : `${conflicts.length} pendentes`;
+  }
+
+  const fragment = document.createDocumentFragment();
+  for (const conflict of conflicts) {
+    const item = document.createElement("div");
+    item.className = "folder-conflict-item";
+
+    const header = document.createElement("div");
+    header.className = "folder-conflict-header";
+
+    const title = document.createElement("strong");
+    title.className = "folder-conflict-title";
+    title.textContent = conflict.folder_name || conflict.local_subdir;
+    header.appendChild(title);
+
+    if (conflict.account_email) {
+      const acctBadge = document.createElement("span");
+      acctBadge.className = "badge badge-neutral";
+      acctBadge.textContent = conflict.account_email;
+      header.appendChild(acctBadge);
+    }
+
+    const pathEl = document.createElement("div");
+    pathEl.className = "folder-conflict-path";
+    pathEl.textContent = conflict.local_subdir || conflict.local_rel_path;
+
+    const desc = document.createElement("p");
+    desc.className = "folder-conflict-desc";
+    desc.textContent =
+      "Já existe uma pasta com este nome no Google Drive (não selecionada). Renomeie a pasta local para criá-la como nova pasta na nuvem ou sincronize a pasta remota existente.";
+
+    const actions = document.createElement("div");
+    actions.className = "folder-conflict-actions";
+
+    const btnRename = document.createElement("button");
+    btnRename.type = "button";
+    btnRename.className = "btn btn-secondary btn-sm";
+    btnRename.textContent = "Renomear pasta local";
+    btnRename.addEventListener("click", () => {
+      openFolderConflictRenameDialog(conflict, {
+        onConfirmRename: async (targetConflict, newName) => {
+          await resolveFolderConflictRequest(
+            targetConflict,
+            "rename_local",
+            newName
+          );
+          showToast(
+            `Pasta renomeada para "${newName}". Sincronização iniciada.`,
+            "success"
+          );
+          await callbacks.onRefreshStatus();
+          setTimeout(() => {
+            loadFoldersView({ force: true }).catch(() => {});
+          }, 600);
+        },
+      });
+    });
+
+    const btnSyncExisting = document.createElement("button");
+    btnSyncExisting.type = "button";
+    btnSyncExisting.className = "btn btn-primary btn-sm";
+    btnSyncExisting.textContent = "Sincronizar pasta existente";
+    btnSyncExisting.addEventListener("click", async () => {
+      btnSyncExisting.disabled = true;
+      btnRename.disabled = true;
+      btnSyncExisting.textContent = "Sincronizando…";
+      try {
+        await resolveFolderConflictRequest(conflict, "sync_existing");
+        showToast(
+          `Pasta existente "${conflict.folder_name}" adicionada à sincronização.`,
+          "success"
+        );
+        await callbacks.onRefreshStatus();
+        await loadFoldersView({ force: true });
+      } catch (err) {
+        btnSyncExisting.disabled = false;
+        btnRename.disabled = false;
+        btnSyncExisting.textContent = "Sincronizar pasta existente";
+        showToast(`Erro ao resolver conflito: ${err.message}`, "error");
+      }
+    });
+
+    actions.append(btnRename, btnSyncExisting);
+    item.append(header, pathEl, desc, actions);
+    fragment.appendChild(item);
+  }
+
+  el.folderConflictsList.replaceChildren(fragment);
 }
 
 export function switchFolderTab(folderTab) {
@@ -789,6 +941,7 @@ export async function loadFoldersView() {
     findAccountById(state.foldersAccountId) || accounts[0];
   state.foldersAccountId = targetAccount.id;
   const targetAccountId = targetAccount.id;
+  renderFolderConflicts(state.status);
 
   state.foldersLoaded = false;
   state.savedSelected.clear();

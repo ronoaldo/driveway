@@ -1542,22 +1542,24 @@ func TestShallowSelectiveSyncAndSyncRootFiles(t *testing.T) {
 		}
 		h.assertNotExists(myDriveRel("Work/ClientB"))
 
-		// Create an unselected local subfolder inside shallow Work -> must NOT upload!
-		h.writeLocal(myDriveRel("Work/LocalOnlyDir/secret.txt"), "local only")
+		// Create a new local subfolder inside shallow Work -> must auto-promote as recursive selected folder and upload!
+		h.writeLocal(myDriveRel("Work/NewLocalDir/notes.txt"), "synced local dir")
 		h.writeLocal(myDriveRel("Work/direct_upload.txt"), "uploaded")
 		h.syncOnce()
 
 		if h.findRemoteByName("direct_upload.txt", false) == nil {
 			t.Fatalf("expected direct_upload.txt uploaded to Drive")
 		}
-		if h.findRemoteByName("LocalOnlyDir", false) != nil {
-			t.Fatalf("unselected local subfolder LocalOnlyDir inside shallow parent must NOT be uploaded")
+		if h.findRemoteByName("NewLocalDir", false) == nil {
+			t.Fatalf("expected new local subfolder NewLocalDir inside shallow parent to be created remotely")
 		}
-		if h.findRemoteByName("secret.txt", false) != nil {
-			t.Fatalf("file inside unselected local subfolder must NOT be uploaded")
+		if h.findRemoteByName("notes.txt", false) == nil {
+			t.Fatalf("expected file inside new local subfolder to be uploaded")
 		}
+		// Unselected remote subfolder ClientB must still remain undownloaded while Work is shallow.
+		h.assertNotExists(myDriveRel("Work/ClientB"))
 
-		// Toggle Work to Recursive: true -> downloads ClientB and uploads LocalOnlyDir.
+		// Toggle Work to Recursive: true -> downloads ClientB.
 		if err := h.engine.SetSelectedFolders(ctx, []model.SelectedFolder{
 			{DriveID: parent.ID, Name: "Work", LocalSubdir: "Work", Recursive: true},
 		}, false); err != nil {
@@ -1567,9 +1569,6 @@ func TestShallowSelectiveSyncAndSyncRootFiles(t *testing.T) {
 
 		if got := h.readLocal(myDriveRel("Work/ClientB/skip.txt")); got != "skip" {
 			t.Fatalf("ClientB/skip.txt = %q after Recursive=true", got)
-		}
-		if h.findRemoteByName("LocalOnlyDir", false) == nil {
-			t.Fatalf("expected LocalOnlyDir uploaded after Recursive=true")
 		}
 	})
 

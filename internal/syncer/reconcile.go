@@ -295,6 +295,9 @@ func reconcileWithResult(ctx context.Context, params reconcileParams) (reconcile
 	if err := r.ensureScopeRoots(); err != nil {
 		return reconcileResult{}, err
 	}
+	if err := r.reconcileShallowLocalSubfolders(); err != nil {
+		return reconcileResult{}, err
+	}
 	if err := r.reconcileFolders(); err != nil {
 		return reconcileResult{}, err
 	}
@@ -308,7 +311,7 @@ func reconcileWithResult(ctx context.Context, params reconcileParams) (reconcile
 	}
 	var updatedScopes []syncScope
 	if r.scopesModified {
-		updatedScopes = slices.Clone(r.scopes)
+		updatedScopes = deduplicateScopes(r.scopes)
 	}
 	return reconcileResult{
 		ItemErrors:      r.itemErrors,
@@ -2484,6 +2487,329 @@ func (r *reconciler) replaceSelectedFolderIDAfterRecovery(oldID, oldShortcutID, 
 			return fmt.Errorf("syncer: update selected folders after recovery: %w", err)
 		}
 	}
+	return nil
+}
+
+// --- Step 1.5: Shallow-scope new local subfolder promotion & conflict detection ---
+
+type shallowLocalCandidate struct {
+	name    string
+	relPath string
+	absPath string
+}
+
+type remoteFolderChildMatch struct {
+	driveID    string
+	shortcutID string
+	name       string
+}
+
+func folderConflictID(localRelPath string) string {
+	sum := sha256.Sum256([]byte("folder-conflict:" + localRelPath))
+	return hex.EncodeToString(sum[:12])
+}
+
+func isSelfOrAncestorOfAny(candidate string, active []string) bool {
+	for _, a := range active {
+		if a == candidate || strings.HasPrefix(a, candidate+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *reconciler) reconcileShallowLocalSubfolders() error {
+	existingConflicts, err := r.store.ListFolderConflicts(r.ctx)
+	if err != nil {
+		return fmt.Errorf("syncer: list folder conflicts: %w", err)
+	}
+	conflictsByPath := make(map[string]model.FolderConflict, len(existingConflicts))
+	for _, c := range existingConflicts {
+		conflictsByPath[c.LocalRelPath] = c
+	}
+
+	ignoredPaths, err := r.store.ListIgnoredLocalFolders(r.ctx)
+	if err != nil {
+		return fmt.Errorf("syncer: list ignored local folders: %w", err)
+	}
+
+	activeScopePaths := make([]string, 0, len(r.scopes))
+	recursiveScopePaths := make([]string, 0, len(r.scopes))
+	shallowParentIDs := make(map[string]bool)
+	shallowScopes := make([]syncScope, 0)
+	for _, sc := range r.scopes {
+		if sc.RemotelyTrashed {
+			continue
+		}
+		if sc.LocalSubdir != "" {
+			activeScopePaths = append(activeScopePaths, sc.LocalSubdir)
+			if sc.Recursive {
+				recursiveScopePaths = append(recursiveScopePaths, sc.LocalSubdir)
+			}
+		}
+		if !sc.IsRoot && !sc.Recursive && sc.DriveID != "" {
+			shallowParentIDs[sc.DriveID] = true
+			shallowScopes = append(shallowScopes, sc)
+		}
+	}
+
+	// Clean up stale folder conflicts whose local dir was removed/moved or is now covered by an active scope.
+	for _, c := range existingConflicts {
+		stale := !shallowParentIDs[c.ParentDriveID] ||
+			isCoveredByAny(c.LocalRelPath, recursiveScopePaths) ||
+			isSelfOrAncestorOfAny(c.LocalRelPath, activeScopePaths)
+		if !stale {
+			abs, pathErr := r.safeAbsPath(c.LocalRelPath)
+			if pathErr != nil {
+				stale = true
+			} else if info, statErr := os.Lstat(abs); statErr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+				stale = true
+			}
+		}
+		if stale {
+			if err := r.store.DeleteFolderConflict(r.ctx, c.ID); err != nil {
+				return fmt.Errorf("syncer: delete stale folder conflict %q: %w", c.ID, err)
+			}
+			delete(conflictsByPath, c.LocalRelPath)
+		}
+	}
+
+	// Clean up stale ignored_local_folders whose local directory no longer exists on disk.
+	for p := range ignoredPaths {
+		abs, pathErr := r.safeAbsPath(p)
+		if pathErr != nil {
+			continue
+		}
+		if info, statErr := os.Lstat(abs); errors.Is(statErr, os.ErrNotExist) || (statErr == nil && !info.IsDir()) {
+			_ = r.store.DeleteIgnoredLocalFolder(r.ctx, p)
+			delete(ignoredPaths, p)
+		}
+	}
+
+	if len(shallowScopes) == 0 {
+		return nil
+	}
+
+	for _, scope := range shallowScopes {
+		var scopeAbs string
+		if scope.LocalSubdir == "" {
+			scopeAbs = filepath.Clean(r.cfg.LocalRoot)
+		} else {
+			scopeAbs, err = r.safeAbsPath(scope.LocalSubdir)
+			if err != nil {
+				return err
+			}
+		}
+
+		entries, err := os.ReadDir(scopeAbs)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("syncer: read shallow scope %q: %w", scope.LocalSubdir, err)
+		}
+
+		var candidates []shallowLocalCandidate
+		for _, d := range entries {
+			if err := r.ctx.Err(); err != nil {
+				return err
+			}
+			if d.Type()&os.ModeSymlink != 0 || !d.IsDir() {
+				continue
+			}
+			name := d.Name()
+			candRel := joinRel(scope.LocalSubdir, name)
+			if candRel == "" || r.matcher.Match(candRel, true) {
+				continue
+			}
+			if ignoredPaths[candRel] {
+				continue
+			}
+			if _, exists := r.localDirs[candRel]; exists {
+				continue
+			}
+			if _, hasID := r.pathToFolderID[candRel]; hasID {
+				continue
+			}
+			if r.baseByPath[candRel] != nil {
+				continue
+			}
+			if r.remote != nil && r.remote.byPath[candRel] != nil {
+				continue
+			}
+			if isCoveredByAny(candRel, recursiveScopePaths) || isSelfOrAncestorOfAny(candRel, activeScopePaths) {
+				continue
+			}
+			candAbs, err := r.safeAbsPath(candRel)
+			if err != nil {
+				return err
+			}
+			candidates = append(candidates, shallowLocalCandidate{
+				name:    name,
+				relPath: candRel,
+				absPath: candAbs,
+			})
+		}
+
+		if len(candidates) == 0 {
+			continue
+		}
+
+		sort.Slice(candidates, func(i, j int) bool {
+			return candidates[i].name < candidates[j].name
+		})
+
+		remoteChildren, err := r.client.ListFolderChildren(r.ctx, scope.DriveID)
+		if err != nil {
+			return fmt.Errorf("syncer: list remote children of shallow scope %q: %w", scope.LocalSubdir, err)
+		}
+		remoteByName := make(map[string]remoteFolderChildMatch)
+		for _, child := range remoteChildren {
+			if child.Trashed {
+				continue
+			}
+			var match remoteFolderChildMatch
+			switch child.MimeType {
+			case drive.FolderMimeType:
+				match = remoteFolderChildMatch{
+					driveID: child.ID,
+					name:    child.Name,
+				}
+			case drive.ShortcutMimeType:
+				if child.ShortcutTarget != nil &&
+					child.ShortcutTarget.TargetMimeType == drive.FolderMimeType &&
+					child.ShortcutTarget.TargetID != "" {
+					match = remoteFolderChildMatch{
+						driveID:    child.ShortcutTarget.TargetID,
+						shortcutID: child.ID,
+						name:       child.Name,
+					}
+				}
+			}
+			if match.driveID == "" {
+				continue
+			}
+			sanitized := fsutil.SanitizeFilename(child.Name)
+			if _, exists := remoteByName[sanitized]; !exists {
+				remoteByName[sanitized] = match
+			}
+			if _, exists := remoteByName[child.Name]; !exists {
+				remoteByName[child.Name] = match
+			}
+		}
+
+		rawParent := scope.RawLocalSubdir
+		if rawParent == "" && !scope.IsRoot {
+			rawParent = stripOriginPrefix(scope.LocalSubdir, r.accountEmail, scope.IsShared)
+		}
+
+		for _, cand := range candidates {
+			if err := r.ctx.Err(); err != nil {
+				return err
+			}
+			rawSubdir := normalizeScopeSubdir(joinRel(rawParent, cand.name), cand.name)
+
+			match, existsRemotely := remoteByName[cand.name]
+			if !existsRemotely {
+				match, existsRemotely = remoteByName[fsutil.SanitizeFilename(cand.name)]
+			}
+
+			if existsRemotely {
+				conflict := model.FolderConflict{
+					ID:               folderConflictID(cand.relPath),
+					LocalRelPath:     cand.relPath,
+					LocalSubdir:      rawSubdir,
+					FolderName:       cand.name,
+					ParentDriveID:    scope.DriveID,
+					RemoteDriveID:    match.driveID,
+					RemoteShortcutID: match.shortcutID,
+					IsShared:         scope.IsShared,
+					DetectedAt:       r.now(),
+				}
+				prev, hadPrev := conflictsByPath[cand.relPath]
+				if err := r.store.UpsertFolderConflict(r.ctx, conflict); err != nil {
+					return fmt.Errorf("syncer: persist folder conflict %q: %w", cand.relPath, err)
+				}
+				conflictsByPath[cand.relPath] = conflict
+				if !hadPrev || prev.RemoteDriveID != match.driveID {
+					r.recordActivity("conflict", cand.relPath,
+						fmt.Sprintf("Conflito de pasta: %q já existe no Google Drive. Resolva manualmente renomeando a pasta local ou sincronizando a pasta existente.", cand.name))
+				}
+				continue
+			}
+
+			// No remote folder with this name exists: clear any stale conflict, create remotely,
+			// register as a recursive SelectedFolder, and scan its subtree for immediate upload.
+			if prev, hadPrev := conflictsByPath[cand.relPath]; hadPrev {
+				if err := r.store.DeleteFolderConflict(r.ctx, prev.ID); err != nil {
+					return fmt.Errorf("syncer: clear resolved folder conflict %q: %w", prev.ID, err)
+				}
+				delete(conflictsByPath, cand.relPath)
+			}
+
+			created, err := r.client.CreateFolder(r.ctx, cand.name, scope.DriveID)
+			if err != nil {
+				r.recordItemError("folder:"+cand.relPath, cand.relPath, fmt.Errorf("syncer: create remote subfolder %q: %w", cand.relPath, err))
+				continue
+			}
+
+			sf := model.SelectedFolder{
+				DriveID:     created.ID,
+				Name:        created.Name,
+				ParentID:    scope.DriveID,
+				IsShared:    scope.IsShared,
+				LocalSubdir: rawSubdir,
+				Recursive:   true,
+			}
+			if err := r.store.UpsertSelectedFolder(r.ctx, sf); err != nil {
+				return fmt.Errorf("syncer: persist promoted subfolder %q: %w", cand.relPath, err)
+			}
+
+			node := model.SyncNode{
+				DriveID:       created.ID,
+				ParentDriveID: scope.DriveID,
+				LocalRelPath:  cand.relPath,
+				Name:          created.Name,
+				MimeType:      drive.FolderMimeType,
+				IsFolder:      true,
+				RemoteMtime:   created.ModifiedTime,
+				RemoteVersion: created.Version,
+				LastSyncedAt:  r.now(),
+			}
+			if err := r.upsertBaseline(node); err != nil {
+				return err
+			}
+
+			r.scopes = append(r.scopes, syncScope{
+				DriveID:        created.ID,
+				Name:           created.Name,
+				LocalSubdir:    cand.relPath,
+				RawLocalSubdir: rawSubdir,
+				RemoteName:     created.Name,
+				RemoteParentID: scope.DriveID,
+				IsShared:       scope.IsShared,
+				Recursive:      true,
+			})
+			r.scopesModified = true
+			activeScopePaths = append(activeScopePaths, cand.relPath)
+			recursiveScopePaths = append(recursiveScopePaths, cand.relPath)
+
+			r.pathToFolderID[cand.relPath] = created.ID
+			r.handledDriveIDs[created.ID] = true
+			r.handledLocalPaths[cand.relPath] = true
+			if r.remote != nil {
+				r.remote.scopeRootIDs[created.ID] = true
+			}
+
+			if err := r.scanLocalDir(cand.absPath, r.localDirs, r.localFiles); err != nil {
+				return fmt.Errorf("syncer: scan promoted local subfolder %q: %w", cand.relPath, err)
+			}
+
+			r.recordActivity("folder_upload", cand.relPath,
+				"Nova subpasta local criada no Google Drive e incluída na sincronização (com subpastas)")
+		}
+	}
+
 	return nil
 }
 

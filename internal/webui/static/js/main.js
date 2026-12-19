@@ -1,4 +1,5 @@
 import { apiRequest } from "./api.js";
+import { initFolderConflictDialog } from "./modals/folder-conflict.js";
 import { initLocalPicker } from "./modals/local-picker.js";
 import { initUnselectDialog } from "./modals/unselect-folders.js";
 import { MAX_ACTIVITY_ROWS, state } from "./state.js";
@@ -15,6 +16,7 @@ import {
   initFolders,
   loadFoldersView,
   renderFolderAccountPills,
+  renderFolderConflicts,
 } from "./views/folders.js";
 import {
   initOverview,
@@ -121,6 +123,7 @@ function renderStatus(snapshot) {
   renderOverview(snapshot);
   renderActivityAccountFilter();
   renderFolderAccountPills();
+  renderFolderConflicts(snapshot);
   renderSettingsStatus(snapshot);
 
   if (state.auditUsingFallback) {
@@ -312,11 +315,13 @@ async function init() {
   initUpdateBanner();
   initLocalPicker();
   initUnselectDialog();
+  initFolderConflictDialog();
   initOverview({
     onNavigate: switchView,
     onRefreshStatus: refreshStatus,
   });
   initFolders({
+    onRefreshStatus: refreshStatus,
     onConfigUpdated: (cfg) => {
       state.config = cfg;
       renderOverview(state.status);

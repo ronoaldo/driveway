@@ -341,6 +341,203 @@ func (s *Store) ReplaceSelectedFolders(ctx context.Context, folders []model.Sele
 	return nil
 }
 
+// UpsertSelectedFolder inserts or updates a single selected_folders entry by drive_id.
+func (s *Store) UpsertSelectedFolder(ctx context.Context, f model.SelectedFolder) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO selected_folders (drive_id, name, parent_id, is_shared, shortcut_id, local_subdir, recursive)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(drive_id) DO UPDATE SET
+			name         = excluded.name,
+			parent_id    = excluded.parent_id,
+			is_shared    = excluded.is_shared,
+			shortcut_id  = excluded.shortcut_id,
+			local_subdir = excluded.local_subdir,
+			recursive    = excluded.recursive`,
+		f.DriveID, f.Name, f.ParentID, boolToInt(f.IsShared), f.ShortcutID, f.LocalSubdir, boolToInt(f.Recursive),
+	)
+	if err != nil {
+		return fmt.Errorf("store: upsert selected folder %q: %w", f.DriveID, err)
+	}
+	return nil
+}
+
+// UpsertFolderConflict inserts or updates a pending manual folder conflict keyed by local_rel_path.
+func (s *Store) UpsertFolderConflict(ctx context.Context, c model.FolderConflict) error {
+	if c.DetectedAt.IsZero() {
+		c.DetectedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO folder_conflicts (
+			id, local_rel_path, local_subdir, folder_name, parent_drive_id,
+			remote_drive_id, remote_shortcut_id, is_shared, detected_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(local_rel_path) DO UPDATE SET
+			local_subdir       = excluded.local_subdir,
+			folder_name        = excluded.folder_name,
+			parent_drive_id    = excluded.parent_drive_id,
+			remote_drive_id    = excluded.remote_drive_id,
+			remote_shortcut_id = excluded.remote_shortcut_id,
+			is_shared          = excluded.is_shared`,
+		c.ID, c.LocalRelPath, c.LocalSubdir, c.FolderName, c.ParentDriveID,
+		c.RemoteDriveID, c.RemoteShortcutID, boolToInt(c.IsShared), formatTime(c.DetectedAt),
+	)
+	if err != nil {
+		return fmt.Errorf("store: upsert folder conflict %q: %w", c.LocalRelPath, err)
+	}
+	return nil
+}
+
+// ListFolderConflicts returns all pending manual folder conflicts ordered by detection time.
+func (s *Store) ListFolderConflicts(ctx context.Context) ([]model.FolderConflict, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, local_rel_path, local_subdir, folder_name, parent_drive_id,
+		        remote_drive_id, remote_shortcut_id, is_shared, detected_at
+		 FROM folder_conflicts
+		 ORDER BY detected_at ASC, local_rel_path ASC`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store: list folder conflicts: %w", err)
+	}
+	defer rows.Close()
+
+	var out []model.FolderConflict
+	for rows.Next() {
+		var (
+			c          model.FolderConflict
+			isShared   int
+			detectedAt string
+		)
+		if err := rows.Scan(
+			&c.ID, &c.LocalRelPath, &c.LocalSubdir, &c.FolderName, &c.ParentDriveID,
+			&c.RemoteDriveID, &c.RemoteShortcutID, &isShared, &detectedAt,
+		); err != nil {
+			return nil, fmt.Errorf("store: scan folder conflict: %w", err)
+		}
+		c.IsShared = intToBool(isShared)
+		if ts, err := parseTime(detectedAt); err == nil {
+			c.DetectedAt = ts
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate folder conflicts: %w", err)
+	}
+	return out, nil
+}
+
+// GetFolderConflict retrieves a single pending folder conflict by ID, returning (nil, nil) if not found.
+func (s *Store) GetFolderConflict(ctx context.Context, id string) (*model.FolderConflict, error) {
+	var (
+		c          model.FolderConflict
+		isShared   int
+		detectedAt string
+	)
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, local_rel_path, local_subdir, folder_name, parent_drive_id,
+		        remote_drive_id, remote_shortcut_id, is_shared, detected_at
+		 FROM folder_conflicts
+		 WHERE id = ?`,
+		id,
+	).Scan(
+		&c.ID, &c.LocalRelPath, &c.LocalSubdir, &c.FolderName, &c.ParentDriveID,
+		&c.RemoteDriveID, &c.RemoteShortcutID, &isShared, &detectedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get folder conflict %q: %w", id, err)
+	}
+	c.IsShared = intToBool(isShared)
+	if ts, err := parseTime(detectedAt); err == nil {
+		c.DetectedAt = ts
+	}
+	return &c, nil
+}
+
+// DeleteFolderConflict deletes a folder conflict by its ID.
+func (s *Store) DeleteFolderConflict(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM folder_conflicts WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("store: delete folder conflict %q: %w", id, err)
+	}
+	return nil
+}
+
+// DeleteFolderConflictByPath deletes a folder conflict by its local relative path.
+func (s *Store) DeleteFolderConflictByPath(ctx context.Context, localRelPath string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM folder_conflicts WHERE local_rel_path = ?`, localRelPath)
+	if err != nil {
+		return fmt.Errorf("store: delete folder conflict by path %q: %w", localRelPath, err)
+	}
+	return nil
+}
+
+// AddIgnoredLocalFolder marks a deselected kept-local folder path so shallow-scope scanning
+// does not immediately re-create or flag a conflict for it.
+func (s *Store) AddIgnoredLocalFolder(ctx context.Context, localRelPath string) error {
+	if strings.TrimSpace(localRelPath) == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO ignored_local_folders (local_rel_path, created_at) VALUES (?, ?)
+		 ON CONFLICT(local_rel_path) DO NOTHING`,
+		localRelPath, formatTime(time.Now().UTC()),
+	)
+	if err != nil {
+		return fmt.Errorf("store: add ignored local folder %q: %w", localRelPath, err)
+	}
+	return nil
+}
+
+// DeleteIgnoredLocalFolder removes an ignored local folder entry by exact path.
+func (s *Store) DeleteIgnoredLocalFolder(ctx context.Context, localRelPath string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM ignored_local_folders WHERE local_rel_path = ?`, localRelPath)
+	if err != nil {
+		return fmt.Errorf("store: delete ignored local folder %q: %w", localRelPath, err)
+	}
+	return nil
+}
+
+// DeleteIgnoredLocalFoldersByPrefix removes ignored local folder entries matching prefix or under prefix/.
+func (s *Store) DeleteIgnoredLocalFoldersByPrefix(ctx context.Context, prefix string) error {
+	prefix = strings.TrimSuffix(prefix, "/")
+	if prefix == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM ignored_local_folders
+		 WHERE local_rel_path = ? OR local_rel_path LIKE ? ESCAPE '\'`,
+		prefix, escapeLikePattern(prefix)+"/%",
+	)
+	if err != nil {
+		return fmt.Errorf("store: delete ignored local folders by prefix %q: %w", prefix, err)
+	}
+	return nil
+}
+
+// ListIgnoredLocalFolders returns the set of ignored kept-local folder paths.
+func (s *Store) ListIgnoredLocalFolders(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT local_rel_path FROM ignored_local_folders`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list ignored local folders: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]bool)
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, fmt.Errorf("store: scan ignored local folder: %w", err)
+		}
+		out[p] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate ignored local folders: %w", err)
+	}
+	return out, nil
+}
+
 // UpsertNode inserts a new SyncNode or updates an existing one matched by drive_id.
 // If a different drive_id already occupies local_rel_path, the UNIQUE constraint returns an error.
 func (s *Store) UpsertNode(ctx context.Context, node model.SyncNode) error {

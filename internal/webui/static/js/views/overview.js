@@ -28,6 +28,9 @@ let callbacks = {
 function getElements() {
   return {
     onboardingCard: document.getElementById("onboarding-card"),
+    folderConflictsBanner: document.getElementById("folder-conflicts-banner"),
+    folderConflictsBannerTitle: document.getElementById("folder-conflicts-banner-title"),
+    btnGoFolderConflicts: document.getElementById("btn-go-folder-conflicts"),
     stepCreds: document.getElementById("step-creds"),
     stepAccount: document.getElementById("step-account"),
     stepFolder: document.getElementById("step-folder"),
@@ -442,10 +445,29 @@ export function renderOverviewActivity() {
   }
 }
 
+function renderFolderConflictsBanner(el, snapshot) {
+  if (!el.folderConflictsBanner) {
+    return;
+  }
+  const conflicts = Array.isArray(snapshot?.folder_conflicts)
+    ? snapshot.folder_conflicts
+    : [];
+  const count = conflicts.length;
+  el.folderConflictsBanner.classList.toggle("hidden", count === 0);
+  if (count > 0 && el.folderConflictsBannerTitle) {
+    el.folderConflictsBannerTitle.textContent =
+      count === 1
+        ? "1 conflito de pasta pendente"
+        : `${count} conflitos de pasta pendentes`;
+  }
+}
+
 export function renderOverview(snapshot = state.status) {
   const el = getElements();
   const accounts = getAccountsList(snapshot);
   const hasAccounts = accounts.length > 0;
+
+  renderFolderConflictsBanner(el, snapshot);
 
   el.onboardingCard?.classList.toggle("hidden", hasAccounts);
   el.statusHeroCard?.classList.toggle("hidden", !hasAccounts);
@@ -570,6 +592,19 @@ export function initOverview(opts = {}) {
     } catch (err) {
       showToast(`Não foi possível abrir a pasta local: ${err.message}`, "error");
     }
+  });
+
+  el.btnGoFolderConflicts?.addEventListener("click", () => {
+    const firstConflict = state.status?.folder_conflicts?.[0];
+    if (firstConflict?.account_id) {
+      state.foldersAccountId = firstConflict.account_id;
+    }
+    callbacks.onNavigate("folders");
+    requestAnimationFrame(() => {
+      document
+        .getElementById("folder-conflicts-card")
+        ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
   });
 
   el.btnViewFullActivity?.addEventListener("click", () => {

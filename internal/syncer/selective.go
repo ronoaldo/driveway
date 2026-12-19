@@ -204,6 +204,25 @@ func applySelectedFolders(
 		return nil, fmt.Errorf("syncer: replace selected folders: %w", err)
 	}
 
+	for _, nf := range normalizedNext {
+		eff := scopePrefixedSubdir(accountEmail, nf.IsShared, nf.LocalSubdir)
+		if eff == "" {
+			continue
+		}
+		if nf.Recursive {
+			if err := st.DeleteIgnoredLocalFoldersByPrefix(ctx, eff); err != nil {
+				return nil, fmt.Errorf("syncer: clear ignored local folders under %q: %w", eff, err)
+			}
+		} else {
+			if err := st.DeleteIgnoredLocalFolder(ctx, eff); err != nil {
+				return nil, fmt.Errorf("syncer: clear ignored local folder %q: %w", eff, err)
+			}
+		}
+		if err := st.DeleteFolderConflictByPath(ctx, eff); err != nil {
+			return nil, fmt.Errorf("syncer: clear folder conflict for %q: %w", eff, err)
+		}
+	}
+
 	var deselected []deselectedFolderInfo
 	for _, p := range prev {
 		prevSubdir := normalizeScopeSubdir(p.LocalSubdir, p.Name)
@@ -213,6 +232,21 @@ func applySelectedFolders(
 			if p.Recursive && !nextFolder.Recursive {
 				if err := clearUncoveredBaselineNodes(ctx, st, accountEmail, prevEffective, prevSubdir, normalizedNext); err != nil {
 					return nil, fmt.Errorf("syncer: clear deep baseline for shallow folder %q: %w", prevEffective, err)
+				}
+				if !trashUnselected && prevEffective != "" && localRoot != "" {
+					if absDir, pathErr := safeAbsPath(localRoot, prevEffective); pathErr == nil {
+						if entries, readErr := os.ReadDir(absDir); readErr == nil {
+							for _, d := range entries {
+								if d.Type()&os.ModeSymlink != 0 || !d.IsDir() {
+									continue
+								}
+								childEff := joinRel(prevEffective, d.Name())
+								if !isSelfOrAncestorOfAny(childEff, nextEffectiveSubdirs) && !isCoveredByAny(childEff, nextRecursiveEffectiveSubdirs) {
+									_ = st.AddIgnoredLocalFolder(ctx, childEff)
+								}
+							}
+						}
+					}
 				}
 			}
 			continue
@@ -271,6 +305,10 @@ func applySelectedFolders(
 				trashed = true
 			} else if !errors.Is(statErr, os.ErrNotExist) {
 				return nil, fmt.Errorf("syncer: stat deselected folder %q: %w", prevEffective, statErr)
+			}
+		} else if !trashUnselected && prevEffective != "" && !coveredByParent && !isSelfOrAncestorOfAny(prevEffective, nextEffectiveSubdirs) {
+			if err := st.AddIgnoredLocalFolder(ctx, prevEffective); err != nil {
+				return nil, fmt.Errorf("syncer: mark kept local folder %q ignored: %w", prevEffective, err)
 			}
 		}
 

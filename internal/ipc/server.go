@@ -261,6 +261,8 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("GET /v1/folders/remote", s.handleListRemoteFolders)
 	mux.HandleFunc("GET /v1/folders/selected", s.handleGetSelectedFolders)
 	mux.HandleFunc("PUT /v1/folders/selected", s.handleSetSelectedFolders)
+	mux.HandleFunc("POST /v1/folder-conflicts/{id}/resolve", s.handleResolveFolderConflict)
+	mux.HandleFunc("POST /v1/accounts/{accountId}/folder-conflicts/{id}/resolve", s.handleResolveFolderConflict)
 	mux.HandleFunc("POST /v1/import", s.handleImport)
 	mux.HandleFunc("GET /v1/activity", s.handleListActivity)
 	mux.HandleFunc("POST /v1/autostart", s.handleSetAutostart)
@@ -765,6 +767,33 @@ func writeError(w http.ResponseWriter, code int, err error) {
 		msg = err.Error()
 	}
 	writeJSON(w, code, ErrorResponse{Error: msg})
+}
+
+func (s *Server) handleResolveFolderConflict(w http.ResponseWriter, r *http.Request) {
+	fc, ok := s.ctrl.(FolderConflictController)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, errors.New("resolução de conflitos de pasta não suportada"))
+		return
+	}
+	conflictID := strings.TrimSpace(r.PathValue("id"))
+	if conflictID == "" {
+		writeError(w, http.StatusBadRequest, errors.New("identificador do conflito ausente"))
+		return
+	}
+	accountID := strings.TrimSpace(r.PathValue("accountId"))
+	if accountID == "" {
+		accountID = strings.TrimSpace(r.URL.Query().Get("account"))
+	}
+	var req ResolveFolderConflictRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := fc.ResolveAccountFolderConflict(r.Context(), accountID, conflictID, req.Action, req.NewName); err != nil {
+		writeControllerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, OKResponse{OK: true})
 }
 
 func writeControllerError(w http.ResponseWriter, err error) {

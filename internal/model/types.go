@@ -133,23 +133,50 @@ type LocalStorageInfo struct {
 	SyncFolderBytes int64 `json:"sync_folder_bytes"`
 }
 
+// FolderConflictAction specifies how a user resolves a local-vs-remote folder conflict.
+type FolderConflictAction string
+
+const (
+	// FolderConflictRenameLocal renames the local directory so it syncs as a new folder on Drive.
+	FolderConflictRenameLocal FolderConflictAction = "rename_local"
+	// FolderConflictSyncExisting enables syncing of the already-existing remote folder on Drive.
+	FolderConflictSyncExisting FolderConflictAction = "sync_existing"
+)
+
+// FolderConflict represents a local subfolder created inside a shallow-synced parent
+// whose name collides with an already-existing unselected remote folder on Drive.
+type FolderConflict struct {
+	ID               string    `json:"id"`
+	AccountID        string    `json:"account_id,omitempty"`
+	AccountEmail     string    `json:"account_email,omitempty"`
+	LocalRelPath     string    `json:"local_rel_path"`
+	LocalSubdir      string    `json:"local_subdir"`
+	FolderName       string    `json:"folder_name"`
+	ParentDriveID    string    `json:"parent_drive_id"`
+	RemoteDriveID    string    `json:"remote_drive_id"`
+	RemoteShortcutID string    `json:"remote_shortcut_id,omitempty"`
+	IsShared         bool      `json:"is_shared"`
+	DetectedAt       time.Time `json:"detected_at"`
+}
+
 // AccountStatus reports the point-in-time status of a single connected Google account.
 type AccountStatus struct {
-	ID                     string        `json:"id"`
-	Email                  string        `json:"email"`
-	State                  SyncState     `json:"state"`
-	CurrentFile            string        `json:"current_file,omitempty"`
-	ProgressDone           int           `json:"progress_done"`
-	ProgressTotal          int           `json:"progress_total"`
-	PendingCount           int           `json:"pending_count"`
-	LastSyncAt             *time.Time    `json:"last_sync_at,omitempty"`
-	LastError              string        `json:"last_error,omitempty"`
-	DiskSpaceWarning       bool          `json:"disk_space_warning,omitempty"`
-	EstimatedDownloadBytes int64         `json:"estimated_download_bytes,omitempty"`
-	AvailableDiskBytes     int64         `json:"available_disk_bytes,omitempty"`
-	StorageQuota           *StorageQuota `json:"storage_quota,omitempty"`
-	SyncAllMyDrive         bool          `json:"sync_all_my_drive"`
-	SyncRootFiles          bool          `json:"sync_root_files"`
+	ID                     string           `json:"id"`
+	Email                  string           `json:"email"`
+	State                  SyncState        `json:"state"`
+	CurrentFile            string           `json:"current_file,omitempty"`
+	ProgressDone           int              `json:"progress_done"`
+	ProgressTotal          int              `json:"progress_total"`
+	PendingCount           int              `json:"pending_count"`
+	LastSyncAt             *time.Time       `json:"last_sync_at,omitempty"`
+	LastError              string           `json:"last_error,omitempty"`
+	DiskSpaceWarning       bool             `json:"disk_space_warning,omitempty"`
+	EstimatedDownloadBytes int64            `json:"estimated_download_bytes,omitempty"`
+	AvailableDiskBytes     int64            `json:"available_disk_bytes,omitempty"`
+	StorageQuota           *StorageQuota    `json:"storage_quota,omitempty"`
+	SyncAllMyDrive         bool             `json:"sync_all_my_drive"`
+	SyncRootFiles          bool             `json:"sync_root_files"`
+	FolderConflicts        []FolderConflict `json:"folder_conflicts,omitempty"`
 }
 
 // StatusSnapshot is the point-in-time daemon status broadcast to CLI, Tray, and Web UI.
@@ -175,6 +202,7 @@ type StatusSnapshot struct {
 	Commit                 string            `json:"commit,omitempty"`
 	BuildDate              string            `json:"build_date,omitempty"`
 	Accounts               []AccountStatus   `json:"accounts,omitempty"`
+	FolderConflicts        []FolderConflict  `json:"folder_conflicts,omitempty"`
 	RecentActivity         []ActivityEntry   `json:"recent_activity"`
 }
 

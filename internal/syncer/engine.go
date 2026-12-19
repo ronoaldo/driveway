@@ -862,8 +862,165 @@ func (e *Engine) Status() model.StatusSnapshot {
 		if recent, err := e.store.ListRecentActivity(context.Background(), recentActivityLimit); err == nil {
 			snap.RecentActivity = recent
 		}
+		if conflicts, err := e.store.ListFolderConflicts(context.Background()); err == nil && len(conflicts) > 0 {
+			for i := range conflicts {
+				conflicts[i].AccountEmail = snap.AccountEmail
+			}
+			snap.FolderConflicts = conflicts
+		}
 	}
 	return snap
+}
+
+// Sentinel errors for manual folder conflict resolution.
+var (
+	ErrFolderConflictNotFound      = errors.New("syncer: folder conflict not found")
+	ErrInvalidFolderConflictAction = errors.New("syncer: invalid folder conflict action")
+	ErrInvalidFolderName           = errors.New("syncer: invalid folder name")
+	ErrFolderNameCollision         = errors.New("syncer: folder name already exists")
+)
+
+// ListFolderConflicts returns all pending manual folder conflicts for this engine.
+func (e *Engine) ListFolderConflicts(ctx context.Context) ([]model.FolderConflict, error) {
+	if e.store == nil {
+		return nil, nil
+	}
+	conflicts, err := e.store.ListFolderConflicts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	e.mu.Lock()
+	email := e.accountEmail
+	e.mu.Unlock()
+	for i := range conflicts {
+		conflicts[i].AccountEmail = email
+	}
+	return conflicts, nil
+}
+
+// ResolveFolderConflict resolves a pending manual folder conflict either by renaming the local
+// directory so it syncs as a new folder on Drive, or by enabling sync on the existing remote folder.
+func (e *Engine) ResolveFolderConflict(ctx context.Context, conflictID string, action model.FolderConflictAction, newName string) error {
+	if e.store == nil {
+		return errors.New("syncer: store must not be nil")
+	}
+	conflictID = strings.TrimSpace(conflictID)
+	if conflictID == "" {
+		return ErrFolderConflictNotFound
+	}
+	if action != model.FolderConflictRenameLocal && action != model.FolderConflictSyncExisting {
+		return fmt.Errorf("%w: %q", ErrInvalidFolderConflictAction, action)
+	}
+
+	e.cancelActiveSync()
+	e.syncMu.Lock()
+	defer e.syncMu.Unlock()
+
+	e.mu.Lock()
+	localRoot := e.cfg.LocalRoot
+	client := e.drive
+	e.itemFailures = nil
+	e.mu.Unlock()
+
+	conflict, err := e.store.GetFolderConflict(ctx, conflictID)
+	if err != nil {
+		return err
+	}
+	if conflict == nil {
+		return ErrFolderConflictNotFound
+	}
+
+	switch action {
+	case model.FolderConflictRenameLocal:
+		trimmed := strings.TrimSpace(newName)
+		if trimmed == "" || trimmed == "." || trimmed == ".." ||
+			strings.ContainsAny(trimmed, "/\\") ||
+			fsutil.SanitizeFilename(trimmed) != trimmed {
+			return fmt.Errorf("%w: informe um nome de pasta válido sem barras", ErrInvalidFolderName)
+		}
+
+		oldAbs, err := safeAbsPath(localRoot, conflict.LocalRelPath)
+		if err != nil {
+			return err
+		}
+		if info, statErr := os.Lstat(oldAbs); statErr != nil || !info.IsDir() {
+			_ = e.store.DeleteFolderConflict(ctx, conflict.ID)
+			return fmt.Errorf("%w: a pasta local não existe mais", ErrFolderConflictNotFound)
+		}
+
+		parentRelPath := parentRel(conflict.LocalRelPath)
+		newRelPath := joinRel(parentRelPath, trimmed)
+		newAbs, err := safeAbsPath(localRoot, newRelPath)
+		if err != nil {
+			return err
+		}
+		if _, statErr := os.Lstat(newAbs); statErr == nil {
+			return fmt.Errorf("%w: já existe uma pasta ou arquivo local chamado %q", ErrFolderNameCollision, trimmed)
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("syncer: inspect target local path %q: %w", newRelPath, statErr)
+		}
+
+		if client != nil && conflict.ParentDriveID != "" {
+			remoteChildren, listErr := client.ListFolderChildren(ctx, conflict.ParentDriveID)
+			if listErr != nil {
+				return fmt.Errorf("syncer: check remote folder name collision: %w", listErr)
+			}
+			for _, child := range remoteChildren {
+				if child.Trashed {
+					continue
+				}
+				isFolder := child.MimeType == drive.FolderMimeType ||
+					(child.MimeType == drive.ShortcutMimeType && child.ShortcutTarget != nil && child.ShortcutTarget.TargetMimeType == drive.FolderMimeType)
+				if !isFolder {
+					continue
+				}
+				if child.Name == trimmed || fsutil.SanitizeFilename(child.Name) == trimmed {
+					return fmt.Errorf("%w: já existe uma pasta remota chamada %q no Google Drive", ErrFolderNameCollision, trimmed)
+				}
+			}
+		}
+
+		e.suppressPath(conflict.LocalRelPath)
+		e.suppressPath(newRelPath)
+		if err := os.Rename(oldAbs, newAbs); err != nil {
+			return fmt.Errorf("syncer: rename conflicted local folder %q -> %q: %w", conflict.LocalRelPath, newRelPath, err)
+		}
+		if err := e.store.DeleteFolderConflict(ctx, conflict.ID); err != nil {
+			return err
+		}
+		_ = e.store.DeleteIgnoredLocalFolder(ctx, newRelPath)
+		e.recordActivity(ctx, "sync", newRelPath,
+			fmt.Sprintf("Conflito resolvido: pasta local renomeada de %q para %q para sincronizar como nova pasta", conflict.FolderName, trimmed))
+		e.emitStatus()
+		e.TriggerSync()
+		return nil
+
+	case model.FolderConflictSyncExisting:
+		sf := model.SelectedFolder{
+			DriveID:     conflict.RemoteDriveID,
+			Name:        conflict.FolderName,
+			ParentID:    conflict.ParentDriveID,
+			IsShared:    conflict.IsShared,
+			ShortcutID:  conflict.RemoteShortcutID,
+			LocalSubdir: conflict.LocalSubdir,
+			Recursive:   true,
+		}
+		if err := e.store.UpsertSelectedFolder(ctx, sf); err != nil {
+			return err
+		}
+		if err := e.store.DeleteFolderConflict(ctx, conflict.ID); err != nil {
+			return err
+		}
+		_ = e.store.DeleteIgnoredLocalFoldersByPrefix(ctx, conflict.LocalRelPath)
+		e.recordActivity(ctx, "sync", conflict.LocalRelPath,
+			fmt.Sprintf("Conflito resolvido: pasta remota existente %q incluída na sincronização (com subpastas)", conflict.FolderName))
+		e.markNeedsFullScan()
+		e.emitStatus()
+		e.TriggerSync()
+		return nil
+	}
+
+	return ErrInvalidFolderConflictAction
 }
 
 // ListRemoteFolders lists remote Drive folders using the engine's active Drive client.

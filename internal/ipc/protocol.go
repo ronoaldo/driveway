@@ -93,6 +93,17 @@ type ReconnectController interface {
 	ReconnectAccount(ctx context.Context, accountID string) (string, error)
 }
 
+// FolderConflictController optionally extends Controller to resolve manual folder conflicts.
+type FolderConflictController interface {
+	ResolveAccountFolderConflict(ctx context.Context, accountID, conflictID string, action model.FolderConflictAction, newName string) error
+}
+
+// ResolveFolderConflictRequest is the JSON request body for POST /v1/folder-conflicts/{id}/resolve.
+type ResolveFolderConflictRequest struct {
+	Action  model.FolderConflictAction `json:"action"`
+	NewName string                     `json:"new_name,omitempty"`
+}
+
 // AccountSyncSettingsRequest is the JSON request body for PUT /v1/accounts/{id}/sync-settings.
 type AccountSyncSettingsRequest struct {
 	SyncAllMyDrive bool `json:"sync_all_my_drive"`

@@ -1179,6 +1179,19 @@ func (d *Daemon) SetAccountSelectedFolders(ctx context.Context, accountID string
 	return nil
 }
 
+// ResolveAccountFolderConflict resolves a pending manual folder conflict for accountID (or primary when empty).
+func (d *Daemon) ResolveAccountFolderConflict(ctx context.Context, accountID, conflictID string, action model.FolderConflictAction, newName string) error {
+	eng, err := d.resolveAccountEngine(accountID)
+	if err != nil {
+		return err
+	}
+	if err := eng.ResolveFolderConflict(ctx, conflictID, action, newName); err != nil {
+		return mapControllerErr(err)
+	}
+	d.broadcastStatusSnapshot()
+	return nil
+}
+
 // ImportAccountLocal runs a dry-run or applied local folder import for accountID (or primary when empty).
 func (d *Daemon) ImportAccountLocal(ctx context.Context, accountID string, req model.ImportRequest) (model.ImportReport, error) {
 	eng, err := d.resolveAccountEngineByIDOrEmail(accountID)
@@ -1901,6 +1914,9 @@ func (d *Daemon) buildStatusSnapshot(ctx context.Context, overrideID string, ove
 		if acctStatus.DiskSpaceWarning {
 			snap.DiskSpaceWarning = true
 		}
+		if len(acctStatus.FolderConflicts) > 0 {
+			snap.FolderConflicts = append(snap.FolderConflicts, acctStatus.FolderConflicts...)
+		}
 		snap.EstimatedDownloadBytes += acctStatus.EstimatedDownloadBytes
 		if acctStatus.AvailableDiskBytes > 0 && (snap.AvailableDiskBytes == 0 || acctStatus.AvailableDiskBytes < snap.AvailableDiskBytes) {
 			snap.AvailableDiskBytes = acctStatus.AvailableDiskBytes
@@ -2152,6 +2168,12 @@ func mapControllerErr(err error) error {
 		return &ipc.APIError{StatusCode: http.StatusUnauthorized, Message: err.Error()}
 	case errors.Is(err, auth.ErrNoCredentials):
 		return &ipc.APIError{StatusCode: http.StatusConflict, Message: err.Error()}
+	case errors.Is(err, syncer.ErrFolderConflictNotFound):
+		return &ipc.APIError{StatusCode: http.StatusNotFound, Message: err.Error()}
+	case errors.Is(err, syncer.ErrInvalidFolderConflictAction), errors.Is(err, syncer.ErrInvalidFolderName):
+		return &ipc.APIError{StatusCode: http.StatusBadRequest, Message: err.Error()}
+	case errors.Is(err, syncer.ErrFolderNameCollision):
+		return &ipc.APIError{StatusCode: http.StatusConflict, Message: err.Error()}
 	default:
 		return err
 	}
@@ -2306,6 +2328,18 @@ func buildAccountStatus(rt *accountRuntime, acctCfg model.AccountConfig, engSnap
 		state = model.StateUnauth
 	}
 
+	var conflicts []model.FolderConflict
+	if len(engSnap.FolderConflicts) > 0 {
+		conflicts = make([]model.FolderConflict, len(engSnap.FolderConflicts))
+		copy(conflicts, engSnap.FolderConflicts)
+		for i := range conflicts {
+			conflicts[i].AccountID = rt.id
+			if conflicts[i].AccountEmail == "" {
+				conflicts[i].AccountEmail = email
+			}
+		}
+	}
+
 	return model.AccountStatus{
 		ID:                     rt.id,
 		Email:                  email,
@@ -2322,6 +2356,7 @@ func buildAccountStatus(rt *accountRuntime, acctCfg model.AccountConfig, engSnap
 		StorageQuota:           rt.getStorageQuota(),
 		SyncAllMyDrive:         acctCfg.SyncAllMyDrive,
 		SyncRootFiles:          acctCfg.SyncRootFiles,
+		FolderConflicts:        conflicts,
 	}
 }
 

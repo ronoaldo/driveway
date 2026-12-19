@@ -968,3 +968,75 @@ func TestOpenEnforces0600PermissionsAndRejectsInvalidIdentifier(t *testing.T) {
 		t.Fatal("expected error for invalid SQL identifier in ensureColumn")
 	}
 }
+
+func TestFolderConflictsAndIgnoredLocalFolders(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// UpsertSelectedFolder inserts and updates a single folder without clobbering others.
+	if err := st.UpsertSelectedFolder(ctx, model.SelectedFolder{
+		DriveID: "d1", Name: "Imagens", LocalSubdir: "Imagens", Recursive: false,
+	}); err != nil {
+		t.Fatalf("UpsertSelectedFolder d1: %v", err)
+	}
+	if err := st.UpsertSelectedFolder(ctx, model.SelectedFolder{
+		DriveID: "d2", Name: "Personagens", ParentID: "d1", LocalSubdir: "Imagens/Personagens", Recursive: true,
+	}); err != nil {
+		t.Fatalf("UpsertSelectedFolder d2: %v", err)
+	}
+	folders, err := st.ListSelectedFolders(ctx)
+	if err != nil || len(folders) != 2 {
+		t.Fatalf("ListSelectedFolders = (%+v, %v), want 2 folders", folders, err)
+	}
+
+	// Folder conflicts CRUD.
+	conflict := model.FolderConflict{
+		ID:            "c1",
+		LocalRelPath:  "user@example.com/Drive/Imagens/Fotos",
+		LocalSubdir:   "Imagens/Fotos",
+		FolderName:    "Fotos",
+		ParentDriveID: "d1",
+		RemoteDriveID: "r-fotos",
+		DetectedAt:    time.Date(2026, 12, 19, 17, 0, 0, 0, time.UTC),
+	}
+	if err := st.UpsertFolderConflict(ctx, conflict); err != nil {
+		t.Fatalf("UpsertFolderConflict: %v", err)
+	}
+	got, err := st.GetFolderConflict(ctx, "c1")
+	if err != nil || got == nil || got.RemoteDriveID != "r-fotos" {
+		t.Fatalf("GetFolderConflict = (%+v, %v)", got, err)
+	}
+	list, err := st.ListFolderConflicts(ctx)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("ListFolderConflicts = (%+v, %v), want 1", list, err)
+	}
+	if err := st.DeleteFolderConflict(ctx, "c1"); err != nil {
+		t.Fatalf("DeleteFolderConflict: %v", err)
+	}
+	if gotAfter, _ := st.GetFolderConflict(ctx, "c1"); gotAfter != nil {
+		t.Fatalf("expected conflict deleted, got %+v", gotAfter)
+	}
+
+	// Ignored local folders CRUD.
+	if err := st.AddIgnoredLocalFolder(ctx, "user@example.com/Drive/Imagens/Wallpapers"); err != nil {
+		t.Fatalf("AddIgnoredLocalFolder: %v", err)
+	}
+	if err := st.AddIgnoredLocalFolder(ctx, "user@example.com/Drive/Imagens/Wallpapers/4K"); err != nil {
+		t.Fatalf("AddIgnoredLocalFolder nested: %v", err)
+	}
+	ignored, err := st.ListIgnoredLocalFolders(ctx)
+	if err != nil || len(ignored) != 2 {
+		t.Fatalf("ListIgnoredLocalFolders = (%+v, %v), want 2", ignored, err)
+	}
+	if err := st.DeleteIgnoredLocalFoldersByPrefix(ctx, "user@example.com/Drive/Imagens/Wallpapers"); err != nil {
+		t.Fatalf("DeleteIgnoredLocalFoldersByPrefix: %v", err)
+	}
+	ignoredAfter, err := st.ListIgnoredLocalFolders(ctx)
+	if err != nil || len(ignoredAfter) != 0 {
+		t.Fatalf("expected 0 ignored folders after prefix delete, got %+v", ignoredAfter)
+	}
+}

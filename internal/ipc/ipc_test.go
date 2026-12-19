@@ -1250,3 +1250,55 @@ func TestServerAndClientImportLocal(t *testing.T) {
 		t.Fatalf("legacy POST /v1/import status = %d, want 501", resp.StatusCode)
 	}
 }
+
+type mockFolderConflictController struct {
+	mockAccountController
+	lastAccount  string
+	lastConflict string
+	lastAction   model.FolderConflictAction
+	lastNewName  string
+	err          error
+}
+
+func (m *mockFolderConflictController) ResolveAccountFolderConflict(_ context.Context, accountID, conflictID string, action model.FolderConflictAction, newName string) error {
+	m.lastAccount = accountID
+	m.lastConflict = conflictID
+	m.lastAction = action
+	m.lastNewName = newName
+	return m.err
+}
+
+func TestServerResolveFolderConflictRoutes(t *testing.T) {
+	ctrl := &mockFolderConflictController{}
+	srv := NewServer("", ctrl, NewBroadcaster())
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/v1/accounts/alice/folder-conflicts/c-123/resolve", "application/json",
+		strings.NewReader(`{"action":"rename_local","new_name":"Fotos (local)"}`))
+	if err != nil {
+		t.Fatalf("POST account folder conflict resolve: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if ctrl.lastAccount != "alice" || ctrl.lastConflict != "c-123" || ctrl.lastAction != model.FolderConflictRenameLocal || ctrl.lastNewName != "Fotos (local)" {
+		t.Fatalf("unexpected controller args: account=%q conflict=%q action=%q newName=%q",
+			ctrl.lastAccount, ctrl.lastConflict, ctrl.lastAction, ctrl.lastNewName)
+	}
+
+	resp2, err := http.Post(ts.URL+"/v1/folder-conflicts/c-456/resolve", "application/json",
+		strings.NewReader(`{"action":"sync_existing"}`))
+	if err != nil {
+		t.Fatalf("POST primary folder conflict resolve: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp2.StatusCode)
+	}
+	if ctrl.lastAccount != "" || ctrl.lastConflict != "c-456" || ctrl.lastAction != model.FolderConflictSyncExisting {
+		t.Fatalf("unexpected primary controller args: account=%q conflict=%q action=%q",
+			ctrl.lastAccount, ctrl.lastConflict, ctrl.lastAction)
+	}
+}

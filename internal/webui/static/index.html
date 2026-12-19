@@ -78,6 +78,14 @@
 
       <!-- View 1: Visão Geral -->
       <section id="view-overview" class="view-panel" aria-labelledby="nav-overview">
+        <div id="folder-conflicts-banner" class="folder-conflicts-banner hidden" role="alert">
+          <div class="folder-conflicts-banner-copy">
+            <strong id="folder-conflicts-banner-title">Conflitos de pasta pendentes</strong>
+            <span class="muted">Pastas criadas localmente cujo nome já existe na nuvem aguardam resolução manual.</span>
+          </div>
+          <button type="button" id="btn-go-folder-conflicts" class="btn btn-primary btn-sm">Resolver em Pastas →</button>
+        </div>
+
         <article id="onboarding-card" class="card onboarding-card hidden">
           <div class="card-header">
             <div>
@@ -263,6 +271,17 @@
               </div>
             </div>
           </div>
+        </article>
+
+        <article id="folder-conflicts-card" class="card folder-conflicts-card hidden" aria-live="polite">
+          <div class="card-header">
+            <div>
+              <h2>Conflitos de Pasta Pendentes</h2>
+              <p class="muted">Uma ou mais pastas criadas localmente já existem no Google Drive fora da sincronização seletiva. Escolha como resolver manualmente.</p>
+            </div>
+            <span id="folder-conflicts-badge" class="badge badge-warning">0 pendentes</span>
+          </div>
+          <div id="folder-conflicts-list" class="folder-conflicts-list"></div>
         </article>
 
         <div id="folders-dirty-bar" class="dirty-bar hidden" role="region" aria-label="Alterações pendentes de pastas">
@@ -533,6 +552,26 @@
         <button type="button" id="btn-unselect-cancel" class="btn btn-secondary">Cancelar</button>
       </div>
     </div>
+  </dialog>
+  <!-- Modal: Resolver conflito de pasta (renomear local) -->
+  <dialog id="folder-conflict-dialog" class="modal-dialog" aria-labelledby="folder-conflict-title">
+    <form id="folder-conflict-form" class="modal-content" novalidate>
+      <div class="modal-header">
+        <h2 id="folder-conflict-title">Renomear pasta local</h2>
+      </div>
+      <p class="modal-text">
+        A pasta <code id="folder-conflict-path"></code> já existe no Google Drive. Informe um novo nome para a cópia local; ela será sincronizada como uma nova pasta na nuvem (com todas as subpastas).
+      </p>
+      <div class="form-group">
+        <label for="folder-conflict-new-name" class="field-label">Novo nome da pasta local</label>
+        <input type="text" id="folder-conflict-new-name" class="text-input" autocomplete="off" required>
+      </div>
+      <div id="folder-conflict-error" class="alert alert-danger hidden" role="alert"></div>
+      <div class="modal-footer">
+        <button type="button" id="btn-folder-conflict-cancel" class="btn btn-secondary">Cancelar</button>
+        <button type="submit" id="btn-folder-conflict-confirm" class="btn btn-primary">Renomear e sincronizar</button>
+      </div>
+    </form>
   </dialog>
 </body>
 </html>
