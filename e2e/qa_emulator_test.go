@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1515,5 +1516,222 @@ func TestQA_ManySelectedFoldersSimultaneousSync(t *testing.T) {
 
 	if _, err := os.Stat(h.accountDrivePath(h.account, "NaoSelecionada")); !os.IsNotExist(err) {
 		t.Fatalf("expected NaoSelecionada not to be synced, stat err = %v", err)
+	}
+}
+
+// 11. TestQA_SharedFolderIncrementalNoBatchLoss reproduces the real-world Drive API v3
+// behavior where multi-parent OR queries (('a' in parents or 'b' in parents) and trashed = false)
+// return empty results for recently created items inside shared folders, while single-parent
+// queries and changes.list still see them.
+func TestQA_SharedFolderIncrementalNoBatchLoss(t *testing.T) {
+	if os.Getenv("QA_EMULATOR_URL") != "" {
+		t.Skip("uses in-process reverse proxy to simulate flaky multi-parent OR queries")
+	}
+
+	acctEmail := qaDefaultAccount
+	emuDir := t.TempDir()
+	emuSrv, err := fakedrive.NewHandler(fakedrive.Options{
+		DataDir:        emuDir,
+		DefaultAccount: acctEmail,
+	})
+	if err != nil {
+		t.Fatalf("fakedrive.NewHandler: %v", err)
+	}
+	t.Cleanup(func() { emuSrv.Close() })
+
+	// Proxy that drops multi-parent OR queries (returning empty files list) while
+	// forwarding all single-parent queries and other Drive endpoints normally.
+	var droppedBatch atomic.Int32
+	proxy := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/drive/v3/files") {
+				q := r.URL.Query().Get("q")
+				if strings.Contains(q, " in parents or ") {
+					droppedBatch.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"files":[]}`))
+					return
+				}
+			}
+			emuSrv.Handler().ServeHTTP(w, r)
+		}),
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen proxy: %v", err)
+	}
+	go func() { _ = proxy.Serve(ln) }()
+	t.Cleanup(func() { _ = proxy.Close() })
+	proxyURL := "http://" + ln.Addr().String()
+
+	syncDir := t.TempDir()
+	trashHome := t.TempDir()
+	dataDir := t.TempDir()
+	cfgDir := t.TempDir()
+	runDir := t.TempDir()
+	paths := config.Paths{
+		ConfigDir:       cfgDir,
+		DataDir:         dataDir,
+		RuntimeDir:      runDir,
+		ConfigFile:      filepath.Join(cfgDir, "config.json"),
+		TokenFile:       filepath.Join(cfgDir, "token.json"),
+		CredentialsFile: filepath.Join(cfgDir, "credentials.json"),
+		DBFile:          filepath.Join(dataDir, "state.db"),
+		AuditLogFile:    filepath.Join(dataDir, "audit.log"),
+		SocketFile:      filepath.Join(runDir, "driveway.sock"),
+	}
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatalf("mkdir cfgDir: %v", err)
+	}
+	rawCreds := fmt.Sprintf(`{
+  "installed": {
+    "client_id": "qa-client-id",
+    "client_secret": "qa-client-secret",
+    "auth_uri": "%s/oauth/authorize",
+    "token_uri": "%s/oauth/token",
+    "redirect_uris": ["http://127.0.0.1"]
+  }
+}`, proxyURL, proxyURL)
+	if _, err := auth.SaveCredentials(paths.CredentialsFile, []byte(rawCreds)); err != nil {
+		t.Fatalf("auth.SaveCredentials: %v", err)
+	}
+	acctID := config.AccountIDForEmail(acctEmail)
+	if err := os.MkdirAll(paths.AccountConfigDir(acctID), 0o700); err != nil {
+		t.Fatalf("mkdir acctCfgDir: %v", err)
+	}
+	if err := auth.SaveToken(paths.AccountTokenFile(acctID), &auth.Token{
+		AccessToken:  "tok-qa-shared",
+		RefreshToken: "ref-qa-shared",
+		TokenType:    "Bearer",
+		Expiry:       time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("auth.SaveToken: %v", err)
+	}
+	emuSrv.EnsureAccount(acctEmail, "tok-qa-shared", "ref-qa-shared")
+
+	if err := config.Save(paths.ConfigFile, model.Config{
+		LocalRoot:           syncDir,
+		CredentialsPath:     paths.CredentialsFile,
+		PollIntervalSec:     5,
+		FullScanIntervalMin: 360,
+		WorkspaceMode:       model.WorkspaceDownloadOnly,
+		ExportFormat:        model.FormatODF,
+		SyncAllMyDrive:      false,
+		SyncRootFiles:       false,
+		Accounts: []model.AccountConfig{
+			{ID: acctID, Email: acctEmail, SyncAllMyDrive: false, SyncRootFiles: false},
+		},
+	}); err != nil {
+		t.Fatalf("config.Save: %v", err)
+	}
+
+	d, err := daemon.New(daemon.Options{
+		Paths:                     paths,
+		ExecPath:                  "/usr/local/bin/driveway",
+		DriveBaseURL:              proxyURL + "/drive/v3",
+		DriveUploadURL:            proxyURL + "/upload/drive/v3",
+		WebUIAddr:                 "127.0.0.1:0",
+		WebUIToken:                qaWebUIToken,
+		TrashDataHome:             trashHome,
+		Debounce:                  100 * time.Millisecond,
+		DisableAutostartSystemctl: true,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- d.Start(ctx) }()
+	select {
+	case <-d.Ready():
+	case err := <-doneCh:
+		cancel()
+		t.Fatalf("daemon exited before ready: %v", err)
+	case <-time.After(10 * time.Second):
+		cancel()
+		t.Fatalf("timed out waiting for daemon Ready()")
+	}
+	defer func() {
+		cancel()
+		select {
+		case <-doneCh:
+		case <-time.After(10 * time.Second):
+		}
+	}()
+
+	ipcClient := ipc.NewClient(d.SocketPath())
+	defer func() { _ = ipcClient.Close() }()
+
+	// Create and select a shared root folder (like Workspace).
+	workspace := emuSrv.AddSharedFolder("Workspace")
+	if err := ipcClient.SetSelectedFolders(ctx, []model.SelectedFolder{
+		{DriveID: workspace.ID, Name: workspace.Name, IsShared: true, LocalSubdir: "Workspace", Recursive: true},
+	}, false); err != nil {
+		t.Fatalf("SetSelectedFolders: %v", err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(filepath.Join(syncDir, acctEmail, "Shared", "Workspace")); err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Seed Skills + 14 subfolders + nested references/ + character_media_continuity files.
+	skills := emuSrv.AddFolder("Skills", workspace.ID)
+	for i := 0; i < 14; i++ {
+		name := fmt.Sprintf("skill_%02d", i)
+		if i == 1 {
+			name = "character_media_continuity"
+		}
+		sub := emuSrv.AddFolder(name, skills.ID)
+		emuSrv.AddFile(".write-lock", sub.ID, "application/octet-stream", nil)
+		emuSrv.AddFile("SKILL.md", sub.ID, "text/markdown", []byte("skill-"+name))
+		emuSrv.AddFile("skill.yaml", sub.ID, "application/yaml", []byte("name: "+name))
+		if i == 10 {
+			refs := emuSrv.AddFolder("references", sub.ID)
+			emuSrv.AddFile("style-guide.md", refs.ID, "text/markdown", []byte("style-guide"))
+		}
+	}
+
+	_ = ipcClient.SyncNow(ctx)
+
+	deadline = time.Now().Add(20 * time.Second)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		lastErr = nil
+		for i := 0; i < 14; i++ {
+			name := fmt.Sprintf("skill_%02d", i)
+			if i == 1 {
+				name = "character_media_continuity"
+			}
+			base := filepath.Join(syncDir, acctEmail, "Shared", "Workspace", "Skills", name)
+			for _, f := range []string{".write-lock", "SKILL.md", "skill.yaml"} {
+				if _, err := os.Stat(filepath.Join(base, f)); err != nil {
+					lastErr = err
+					break
+				}
+			}
+			if lastErr != nil {
+				break
+			}
+			if i == 10 {
+				if b, err := os.ReadFile(filepath.Join(base, "references", "style-guide.md")); err != nil || string(b) != "style-guide" {
+					lastErr = fmt.Errorf("references/style-guide.md: err=%v data=%q", err, string(b))
+					break
+				}
+			}
+		}
+		if lastErr == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if lastErr != nil {
+		t.Fatalf("shared folder incremental sync lost files: %v (droppedBatch=%d)", lastErr, droppedBatch.Load())
+	}
+	if got := droppedBatch.Load(); got != 0 {
+		t.Fatalf("expected 0 multi-parent OR queries during incremental sync, got %d", got)
 	}
 }

@@ -519,10 +519,11 @@ func (r *reconciler) buildRemoteTree(changes []drive.Change, fullScan bool) (*re
 				parentPath:     scope.LocalSubdir,
 				recursive:      scope.Recursive,
 				isNonRootScope: !scope.IsRoot,
+				isShared:       scope.IsShared,
 			})
 		}
 		allowBulk := r.importAllowedDirs == nil
-		if err := r.walkRemoteFoldersBFS(queue, 0, allowBulk, visited, tree); err != nil {
+		if err := r.walkRemoteFoldersBFS(queue, 0, allowBulk, true, visited, tree); err != nil {
 			return nil, err
 		}
 		return tree, nil
@@ -536,6 +537,7 @@ type remoteWalkTask struct {
 	parentPath     string
 	recursive      bool
 	isNonRootScope bool
+	isShared       bool
 }
 
 type remoteWalkResult struct {
@@ -551,7 +553,7 @@ func scanProgressLabel(parentPath string) string {
 	return "Verificando pasta: " + parentPath
 }
 
-func (r *reconciler) walkRemoteFoldersBFS(queue []remoteWalkTask, startDepth int, allowBulk bool, visited map[string]bool, tree *remoteTree) error {
+func (r *reconciler) walkRemoteFoldersBFS(queue []remoteWalkTask, startDepth int, allowBulk, allowBatch bool, visited map[string]bool, tree *remoteTree) error {
 	scannedFolders := 0
 	totalQueued := len(queue)
 	if r.progressFn != nil && totalQueued > 0 {
@@ -572,11 +574,31 @@ func (r *reconciler) walkRemoteFoldersBFS(queue []remoteWalkTask, startDepth int
 
 		if allowBulk {
 			if bl, ok := r.client.(drive.BulkLister); ok && (r.cfg.SyncAllMyDrive || len(queue) >= bulkListFolderThreshold) {
-				return r.walkRemoteFromBulkList(bl, queue, depth, visited, tree, scannedFolders, totalQueued)
+				var bulkQueue, sharedQueue []remoteWalkTask
+				for _, task := range queue {
+					if task.isShared {
+						sharedQueue = append(sharedQueue, task)
+					} else {
+						bulkQueue = append(bulkQueue, task)
+					}
+				}
+				if len(bulkQueue) > 0 && (r.cfg.SyncAllMyDrive || len(bulkQueue) >= bulkListFolderThreshold) {
+					if err := r.walkRemoteFromBulkList(bl, bulkQueue, depth, visited, tree, scannedFolders, totalQueued); err != nil {
+						return err
+					}
+					if len(sharedQueue) > 0 {
+						// Walk shared scopes explicitly via 'id' in parents rather than
+						// relying on global ListAllFiles (which may omit shared items).
+						return r.walkRemoteFoldersBFS(sharedQueue, depth, false, allowBatch, visited, tree)
+					}
+					return nil
+				}
+				// Only shared scopes remain in queue: stay on explicit BFS.
+				allowBulk = false
 			}
 		}
 
-		results, err := r.fetchRemoteLevel(queue, &scannedFolders, totalQueued)
+		results, err := r.fetchRemoteLevel(queue, allowBatch, &scannedFolders, totalQueued)
 		if err != nil {
 			return err
 		}
@@ -656,7 +678,7 @@ func (r *reconciler) walkRemoteFromBulkList(
 
 	if startDepth == 0 {
 		for _, task := range queue {
-			if !task.isNonRootScope {
+			if !task.isNonRootScope || task.isShared {
 				continue
 			}
 			if rf, ok := fileByID[task.folderID]; !ok || rf.Trashed {
@@ -792,6 +814,7 @@ func (r *reconciler) processRemoteFolderChildren(
 					folderID:   child.ID,
 					parentPath: rel,
 					recursive:  task.recursive,
+					isShared:   task.isShared,
 				})
 			}
 
@@ -835,6 +858,7 @@ func (r *reconciler) processRemoteFolderChildren(
 					folderID:   targetID,
 					parentPath: rel,
 					recursive:  task.recursive,
+					isShared:   task.isShared,
 				})
 			}
 
@@ -853,8 +877,8 @@ func (r *reconciler) shouldDescendImportDir(rel string) bool {
 	return r.importAllowedDirs[rel]
 }
 
-func (r *reconciler) fetchRemoteLevel(queue []remoteWalkTask, scannedFolders *int, totalQueued int) ([]remoteWalkResult, error) {
-	if len(queue) >= 2 {
+func (r *reconciler) fetchRemoteLevel(queue []remoteWalkTask, allowBatch bool, scannedFolders *int, totalQueued int) ([]remoteWalkResult, error) {
+	if allowBatch && len(queue) >= 2 {
 		if bl, ok := r.client.(drive.BatchFolderLister); ok {
 			return r.fetchRemoteLevelBatched(bl, queue, scannedFolders, totalQueued)
 		}
@@ -1080,7 +1104,21 @@ func (r *reconciler) buildIncrementalRemoteTree(changes []drive.Change, tree *re
 	}
 
 	foldersToCrawl := make(map[string]bool)
+	foldersToRefresh := make(map[string]bool)
 	hasFolderTrash := false
+	folderMetaChanged := func(prevBase *model.SyncNode, rf drive.RemoteFile, isScopeRoot bool) bool {
+		if prevBase == nil || !prevBase.IsFolder {
+			return false
+		}
+		if prevBase.RemoteVersion > 0 && rf.Version > prevBase.RemoteVersion {
+			return true
+		}
+		if !isScopeRoot && !rf.ModifiedTime.IsZero() && !prevBase.RemoteMtime.IsZero() &&
+			!rf.ModifiedTime.UTC().Equal(prevBase.RemoteMtime.UTC()) {
+			return true
+		}
+		return false
+	}
 	for _, id := range changeOrder {
 		ch := latestChange[id]
 		if ch.Removed || ch.File == nil || ch.File.Trashed {
@@ -1125,14 +1163,18 @@ func (r *reconciler) buildIncrementalRemoteTree(changes []drive.Change, tree *re
 					IsFolder:   true,
 				}
 				shortcutToTarget[rf.ID] = targetID
-				if _, existed := r.baseByID[targetID]; !existed {
+				if prevBase, existed := r.baseByID[targetID]; !existed || (!tree.scopeRootIDs[targetID] && !slices.Contains(rf.Parents, prevBase.ParentDriveID)) {
 					foldersToCrawl[targetID] = true
+				} else if folderMetaChanged(prevBase, rf, tree.scopeRootIDs[targetID]) {
+					foldersToRefresh[targetID] = true
 				}
 			}
 
 		case drive.FolderMimeType:
 			if prevBase, existed := r.baseByID[rf.ID]; !existed || (!tree.scopeRootIDs[rf.ID] && !slices.Contains(rf.Parents, prevBase.ParentDriveID)) {
 				foldersToCrawl[rf.ID] = true
+			} else if folderMetaChanged(prevBase, rf, tree.scopeRootIDs[rf.ID]) {
+				foldersToRefresh[rf.ID] = true
 			}
 			rawByID[rf.ID] = &rawRemoteNode{
 				File:     rf,
@@ -1167,18 +1209,63 @@ func (r *reconciler) buildIncrementalRemoteTree(changes []drive.Change, tree *re
 	}
 
 	visited := make(map[string]bool)
-	var walkMemory func(folderID, parentPath string, recursive bool, depth int) error
-	walkMemory = func(folderID, parentPath string, recursive bool, depth int) error {
+	folderRecursive := make(map[string]bool, len(r.scopes))
+	folderIsShared := make(map[string]bool, len(r.scopes))
+	var walkMemory func(folderID, parentPath string, recursive, isShared bool, depth int) error
+	walkMemory = func(folderID, parentPath string, recursive, isShared bool, depth int) error {
 		if depth >= maxHierarchyDepth {
 			return fmt.Errorf("syncer: remote folder hierarchy exceeded max depth (%d) at %q", maxHierarchyDepth, parentPath)
 		}
+		folderRecursive[folderID] = recursive
+		folderIsShared[folderID] = isShared
 		if foldersToCrawl[folderID] {
-			// Newly discovered or newly moved-in folder: fetch its real children from Drive.
+			// Newly discovered or newly moved-in folder: fetch its children with
+			// single-parent queries (allowBatch=false) so Drive's multi-parent OR
+			// search index cannot silently omit recently created items.
 			return r.walkRemoteFoldersBFS([]remoteWalkTask{{
 				folderID:   folderID,
 				parentPath: parentPath,
 				recursive:  recursive,
-			}}, depth, false, visited, tree)
+				isShared:   isShared,
+			}}, depth, false, false, visited, tree)
+		}
+		if foldersToRefresh[folderID] {
+			// Existing folder whose version or modifiedTime changed: list its direct
+			// children once (single-parent query) and merge any item missed by changes.list.
+			directChildren, err := r.client.ListFolderChildren(r.ctx, folderID)
+			if err != nil {
+				if !drive.IsNotFound(err) {
+					return fmt.Errorf("syncer: refresh remote folder %q: %w", folderID, err)
+				}
+			} else {
+				shortcutLookup := func(child drive.RemoteFile) (string, *drive.RemoteFile, bool, error) {
+					return resolveFolderShortcut(r.ctx, r.client, child, visited)
+				}
+				subQueue, err := r.processRemoteFolderChildren(remoteWalkTask{
+					folderID:   folderID,
+					parentPath: parentPath,
+					recursive:  recursive,
+					isShared:   isShared,
+				}, directChildren, visited, tree, shortcutLookup)
+				if err != nil {
+					return err
+				}
+				var newSubQueue []remoteWalkTask
+				for _, sub := range subQueue {
+					folderRecursive[sub.folderID] = sub.recursive
+					folderIsShared[sub.folderID] = sub.isShared
+					if _, existed := r.baseByID[sub.folderID]; !existed || foldersToCrawl[sub.folderID] {
+						newSubQueue = append(newSubQueue, sub)
+					} else if err := walkMemory(sub.folderID, sub.parentPath, sub.recursive, sub.isShared, depth+1); err != nil {
+						return err
+					}
+				}
+				if len(newSubQueue) > 0 {
+					if err := r.walkRemoteFoldersBFS(newSubQueue, depth+1, false, false, visited, tree); err != nil {
+						return err
+					}
+				}
+			}
 		}
 		for _, child := range childrenByParent[folderID] {
 			if child.IsFolder {
@@ -1206,7 +1293,7 @@ func (r *reconciler) buildIncrementalRemoteTree(changes []drive.Change, tree *re
 				tree.foldersByID[child.File.ID] = item
 				tree.byPath[rel] = item
 
-				if err := walkMemory(child.File.ID, rel, recursive, depth+1); err != nil {
+				if err := walkMemory(child.File.ID, rel, recursive, isShared, depth+1); err != nil {
 					return err
 				}
 			} else {
@@ -1253,12 +1340,365 @@ func (r *reconciler) buildIncrementalRemoteTree(changes []drive.Change, tree *re
 		if scope.LocalSubdir != "" {
 			tree.byPath[scope.LocalSubdir] = rootItem
 		}
-		if err := walkMemory(scope.DriveID, scope.LocalSubdir, scope.Recursive, 0); err != nil {
+		if err := walkMemory(scope.DriveID, scope.LocalSubdir, scope.Recursive, scope.IsShared, 0); err != nil {
 			return nil, err
 		}
 	}
 
+	// Merge any live items returned by ListChanges that BFS missed (e.g. due to
+	// Drive eventual consistency between changes.list and files.list), and recover
+	// orphaned items whose intermediate parent folders were missed earlier.
+	if err := r.mergeAndRecoverIncrementalChanges(changeOrder, latestChange, visited, folderRecursive, folderIsShared, tree); err != nil {
+		return nil, err
+	}
+
 	return tree, nil
+}
+
+func (r *reconciler) mergeAndRecoverIncrementalChanges(
+	changeOrder []string,
+	latestChange map[string]drive.Change,
+	visited map[string]bool,
+	folderRecursive map[string]bool,
+	folderIsShared map[string]bool,
+	tree *remoteTree,
+) error {
+	lookupFolderMeta := func(id string) (recursive, isShared bool) {
+		if rec, ok := folderRecursive[id]; ok {
+			return rec, folderIsShared[id]
+		}
+		if item := tree.foldersByID[id]; item != nil {
+			for _, sc := range r.scopes {
+				if isUnderPrefix(item.RelPath, sc.LocalSubdir) {
+					return sc.Recursive, sc.IsShared
+				}
+			}
+		}
+		return true, false
+	}
+
+	mergeOnce := func() (bool, error) {
+		progress := false
+		var toCrawl []remoteWalkTask
+
+		for _, id := range changeOrder {
+			ch := latestChange[id]
+			if ch.Removed || ch.File == nil || ch.File.Trashed {
+				continue
+			}
+			rf := *ch.File
+			switch rf.MimeType {
+			case drive.FolderMimeType:
+				if tree.scopeRootIDs[rf.ID] || tree.foldersByID[rf.ID] != nil || visited[rf.ID] {
+					continue
+				}
+				for _, pid := range rf.Parents {
+					parent := tree.foldersByID[pid]
+					if parent == nil {
+						continue
+					}
+					rec, isShared := lookupFolderMeta(pid)
+					if !rec {
+						break
+					}
+					safeName := fsutil.SanitizeFilename(rf.Name)
+					candidateRel := joinRel(parent.RelPath, safeName)
+					if r.matcher.Match(candidateRel, true) {
+						break
+					}
+					visited[rf.ID] = true
+					rel := r.allocateRemotePath(parent.RelPath, safeName, rf.ID, tree)
+					item := &remoteItem{
+						File:          rf,
+						RelPath:       rel,
+						ParentDriveID: pid,
+						IsFolder:      true,
+					}
+					tree.foldersByID[rf.ID] = item
+					tree.byPath[rel] = item
+					folderRecursive[rf.ID] = rec
+					folderIsShared[rf.ID] = isShared
+					toCrawl = append(toCrawl, remoteWalkTask{
+						folderID:   rf.ID,
+						parentPath: rel,
+						recursive:  rec,
+						isShared:   isShared,
+					})
+					progress = true
+					break
+				}
+
+			case drive.ShortcutMimeType:
+				if rf.ShortcutTarget == nil ||
+					rf.ShortcutTarget.TargetMimeType != drive.FolderMimeType ||
+					rf.ShortcutTarget.TargetID == "" {
+					continue
+				}
+				targetID := rf.ShortcutTarget.TargetID
+				if tree.scopeRootIDs[targetID] || tree.foldersByID[targetID] != nil || visited[targetID] {
+					continue
+				}
+				for _, pid := range rf.Parents {
+					parent := tree.foldersByID[pid]
+					if parent == nil {
+						continue
+					}
+					rec, isShared := lookupFolderMeta(pid)
+					if !rec {
+						break
+					}
+					safeName := fsutil.SanitizeFilename(rf.Name)
+					candidateRel := joinRel(parent.RelPath, safeName)
+					if r.matcher.Match(candidateRel, true) {
+						break
+					}
+					visited[targetID] = true
+					rel := r.allocateRemotePath(parent.RelPath, safeName, targetID, tree)
+					folderMeta := drive.RemoteFile{
+						ID:           targetID,
+						Name:         rf.Name,
+						MimeType:     drive.FolderMimeType,
+						Parents:      rf.Parents,
+						ModifiedTime: rf.ModifiedTime,
+						Version:      rf.Version,
+					}
+					item := &remoteItem{
+						File:          folderMeta,
+						RelPath:       rel,
+						ParentDriveID: pid,
+						IsFolder:      true,
+						ShortcutID:    rf.ID,
+					}
+					tree.foldersByID[targetID] = item
+					tree.byPath[rel] = item
+					folderRecursive[targetID] = rec
+					folderIsShared[targetID] = isShared
+					toCrawl = append(toCrawl, remoteWalkTask{
+						folderID:   targetID,
+						parentPath: rel,
+						recursive:  rec,
+						isShared:   isShared,
+					})
+					progress = true
+					break
+				}
+
+			default:
+				if tree.filesByID[rf.ID] != nil {
+					continue
+				}
+				for _, pid := range rf.Parents {
+					parent := tree.foldersByID[pid]
+					if parent == nil {
+						continue
+					}
+					r.addRemoteFileToTree(rf, pid, parent.RelPath, tree)
+					progress = true
+					break
+				}
+			}
+		}
+
+		if len(toCrawl) > 0 {
+			if err := r.walkRemoteFoldersBFS(toCrawl, 0, false, false, visited, tree); err != nil {
+				return false, err
+			}
+			for _, t := range toCrawl {
+				folderRecursive[t.folderID] = t.recursive
+				folderIsShared[t.folderID] = t.isShared
+			}
+		}
+		return progress, nil
+	}
+
+	// Fixed-point merge for any changes already attachable to tree.foldersByID.
+	for iter := 0; iter < maxHierarchyDepth; iter++ {
+		prog, err := mergeOnce()
+		if err != nil {
+			return err
+		}
+		if !prog {
+			break
+		}
+	}
+
+	// Orphan recovery: check live changes whose parents are absent from tree.foldersByID
+	// (for example, a file uploaded into a subfolder missed during an earlier poll).
+	var orphans []drive.Change
+	for _, id := range changeOrder {
+		ch := latestChange[id]
+		if ch.Removed || ch.File == nil || ch.File.Trashed || len(ch.File.Parents) == 0 {
+			continue
+		}
+		rf := *ch.File
+		switch rf.MimeType {
+		case drive.FolderMimeType:
+			if tree.scopeRootIDs[rf.ID] || tree.foldersByID[rf.ID] != nil || visited[rf.ID] {
+				continue
+			}
+		case drive.ShortcutMimeType:
+			if rf.ShortcutTarget == nil ||
+				rf.ShortcutTarget.TargetMimeType != drive.FolderMimeType ||
+				rf.ShortcutTarget.TargetID == "" {
+				continue
+			}
+			if tree.scopeRootIDs[rf.ShortcutTarget.TargetID] || tree.foldersByID[rf.ShortcutTarget.TargetID] != nil || visited[rf.ShortcutTarget.TargetID] {
+				continue
+			}
+		default:
+			if tree.filesByID[rf.ID] != nil {
+				continue
+			}
+		}
+		// Skip changes already directly under a known folder (e.g. ignored by matcher or shallow scope).
+		underKnown := false
+		for _, pid := range rf.Parents {
+			if tree.foldersByID[pid] != nil {
+				underKnown = true
+				break
+			}
+		}
+		if underKnown {
+			continue
+		}
+		orphans = append(orphans, ch)
+	}
+	if len(orphans) == 0 {
+		return nil
+	}
+
+	cachedClient := &cachedGetFileClient{
+		Client: r.client,
+		cache:  make(map[string]cachedGetFileEntry),
+	}
+	outOfScope := make(map[string]bool)
+	for _, sc := range r.scopes {
+		if sc.IsRoot && !sc.Recursive {
+			outOfScope[sc.DriveID] = true
+		}
+	}
+	grafted := false
+	var crawlGrafted []remoteWalkTask
+
+	for _, ch := range orphans {
+		rf := *ch.File
+		for _, startParent := range rf.Parents {
+			if startParent == "" || outOfScope[startParent] {
+				continue
+			}
+			var chain []*drive.RemoteFile
+			curID := startParent
+			seen := make(map[string]bool)
+			var anchor *remoteItem
+			anchorFailed := false
+
+			for depth := 0; depth < maxHierarchyDepth; depth++ {
+				if curID == "" || outOfScope[curID] || seen[curID] || tree.trashedScopeIDs[curID] {
+					anchorFailed = true
+					break
+				}
+				if existing := tree.foldersByID[curID]; existing != nil {
+					rec, _ := lookupFolderMeta(curID)
+					if !rec {
+						anchorFailed = true
+						break
+					}
+					anchor = existing
+					break
+				}
+				seen[curID] = true
+
+				pf, err := cachedClient.GetFile(r.ctx, curID)
+				if err != nil {
+					if isNotFoundOrForbidden(err) {
+						anchorFailed = true
+						break
+					}
+					return fmt.Errorf("syncer: resolve orphan parent %q: %w", curID, err)
+				}
+				if pf.Trashed || pf.MimeType != drive.FolderMimeType {
+					anchorFailed = true
+					break
+				}
+				pfCopy := *pf
+				chain = append(chain, &pfCopy)
+				curID = firstParent(pf.Parents)
+				if curID == "" {
+					anchorFailed = true
+					break
+				}
+			}
+
+			if anchorFailed || anchor == nil {
+				for _, node := range chain {
+					outOfScope[node.ID] = true
+				}
+				continue
+			}
+
+			// Graft missing ancestor folders top-down from anchor.
+			parent := anchor
+			rec, isShared := lookupFolderMeta(anchor.File.ID)
+			blocked := false
+			for i := len(chain) - 1; i >= 0; i-- {
+				node := chain[i]
+				if existing := tree.foldersByID[node.ID]; existing != nil {
+					parent = existing
+					continue
+				}
+				safeName := fsutil.SanitizeFilename(node.Name)
+				candidateRel := joinRel(parent.RelPath, safeName)
+				if r.matcher.Match(candidateRel, true) {
+					blocked = true
+					for j := i; j >= 0; j-- {
+						outOfScope[chain[j].ID] = true
+					}
+					break
+				}
+				visited[node.ID] = true
+				rel := r.allocateRemotePath(parent.RelPath, safeName, node.ID, tree)
+				item := &remoteItem{
+					File:          *node,
+					RelPath:       rel,
+					ParentDriveID: parent.File.ID,
+					IsFolder:      true,
+				}
+				tree.foldersByID[node.ID] = item
+				tree.byPath[rel] = item
+				folderRecursive[node.ID] = rec
+				folderIsShared[node.ID] = isShared
+				crawlGrafted = append(crawlGrafted, remoteWalkTask{
+					folderID:   node.ID,
+					parentPath: rel,
+					recursive:  rec,
+					isShared:   isShared,
+				})
+				parent = item
+				grafted = true
+			}
+			if !blocked {
+				break
+			}
+		}
+	}
+
+	if len(crawlGrafted) > 0 {
+		if err := r.walkRemoteFoldersBFS(crawlGrafted, 0, false, false, visited, tree); err != nil {
+			return err
+		}
+	}
+	if grafted {
+		for iter := 0; iter < maxHierarchyDepth; iter++ {
+			prog, err := mergeOnce()
+			if err != nil {
+				return err
+			}
+			if !prog {
+				break
+			}
+		}
+	}
+	return nil
 }
 
 func (r *reconciler) addRemoteFileToTree(child drive.RemoteFile, parentID, parentPath string, tree *remoteTree) {

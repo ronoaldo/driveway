@@ -304,6 +304,14 @@ func TestClient_CoreEndpointsAndPagination(t *testing.T) {
 	})
 
 	mux.HandleFunc("/drive/v3/changes", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("restrictToMyDrive") != "false" {
+			http.Error(w, "missing restrictToMyDrive=false", http.StatusBadRequest)
+			return
+		}
+		if r.URL.Query().Get("includeItemsFromAllDrives") != "true" {
+			http.Error(w, "missing includeItemsFromAllDrives=true", http.StatusBadRequest)
+			return
+		}
 		switch r.URL.Query().Get("pageToken") {
 		case "100":
 			_ = json.NewEncoder(w).Encode(map[string]any{

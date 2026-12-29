@@ -744,6 +744,7 @@ func (c *HTTPClient) ListChanges(ctx context.Context, pageToken string) (changes
 			"pageToken":                 {curToken},
 			"pageSize":                  {"1000"},
 			"includeRemoved":            {"true"},
+			"restrictToMyDrive":         {"false"},
 			"supportsAllDrives":         {"true"},
 			"includeItemsFromAllDrives": {"true"},
 			"fields":                    {"nextPageToken,newStartPageToken,changes(fileId,removed,file(" + fileFields + "))"},
